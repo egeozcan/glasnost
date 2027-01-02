@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use glasnost_ini::Document;
 use glasnost_mapgen::{
-    Pack, Palette, Recipe, SIZES, STARTS, THEATERS, generate_with_logs, generators,
+    Pack, Palette, Recipe, SIZES, STARTS, THEATERS, generate_linked_with_logs, generate_with_logs,
+    generators,
 };
 use glasnost_net::lobby::content::FileInfo;
 use glasnost_ui::mapgen::{GenHit, GeneratorView};
@@ -20,12 +21,17 @@ use super::{Client, Job, Key, mod_package::Design};
 
 pub(super) const SEED_LEN: usize = 10;
 
+enum Script<'a> {
+    Bundled(&'static str),
+    Mod(&'a Arc<Design>),
+    Custom,
+}
+
 /// An owned snapshot for the loader. No shared Lua state or match RNG.
 pub struct Generation {
     ticket: Arc<()>,
     recipe: Recipe,
-    name: String,
-    source: String,
+    design: Arc<Design>,
     palette: Option<Palette>,
 }
 
@@ -64,9 +70,13 @@ impl Generation {
         let Some(palette) = &self.palette else {
             return self.failed("Load a game folder first".into());
         };
-        let result = generate_with_logs(self.recipe, &self.source, palette).map(|(bytes, logs)| {
+        let result = match &self.design.linked {
+            Some(linked) => generate_linked_with_logs(self.recipe, linked, palette),
+            None => generate_with_logs(self.recipe, &self.design.source, palette),
+        };
+        let result = result.map(|(bytes, logs)| {
             for line in &logs {
-                log::info!("[mod-mapgen] {}: {line}", self.name);
+                log::info!("[mod-mapgen] {}: {line}", self.design.name);
             }
             let (info, starts, sharing) = match super::mod_package::check_layout(&bytes) {
                 Ok((info, starts)) => (info, starts, Ok(FileInfo::of(&bytes))),
@@ -79,7 +89,7 @@ impl Generation {
                 hash: glasnost_net::start::content_hash(&bytes),
                 info,
                 entry: MapEntry {
-                    label: format!("{} #{}", self.name, self.recipe.seed),
+                    label: format!("{} #{}", self.design.name, self.recipe.seed),
                     starts,
                 },
                 bytes,
@@ -161,7 +171,7 @@ impl State {
         }
     }
 
-    fn script(&self) -> (&str, &str, Option<&str>) {
+    fn script(&self) -> (&str, &str, Script<'_>) {
         let builtins = generators(self.pack);
         if let Some(i) = self.design.checked_sub(builtins.len())
             && let Some(g) = self.designs.get(i)
@@ -169,15 +179,15 @@ impl State {
             return (
                 &g.name,
                 "From your mod. Choose 2 to 8 starts.",
-                Some(&g.source),
+                Script::Mod(g),
             );
         }
         match builtins.get(self.design) {
-            Some(g) => (g.name, g.description, Some(g.source)),
+            Some(g) => (g.name, g.description, Script::Bundled(g.source)),
             None => (
                 "Custom",
                 "Your desktop Lua file. Restart the game to load edits.",
-                None,
+                Script::Custom,
             ),
         }
     }
@@ -243,11 +253,18 @@ impl State {
             .seed
             .parse::<u32>()
             .map_err(|_| "Enter a seed from 0 to 4294967295")?;
-        let (name, _, source) = self.script();
-        let name = name.to_owned();
-        let source = match source {
-            Some(s) => s.to_owned(),
-            None => custom.ok_or("Choose a Lua file with --lua-map")?.clone()?,
+        let (name, _, script) = self.script();
+        let plain = |source| {
+            Arc::new(Design {
+                name: name.to_owned(),
+                source,
+                linked: None,
+            })
+        };
+        let design = match script {
+            Script::Mod(design) => Arc::clone(design),
+            Script::Bundled(s) => plain(s.to_owned()),
+            Script::Custom => plain(custom.ok_or("Choose a Lua file with --lua-map")?.clone()?),
         };
         let ticket = Arc::new(());
         self.pending = Some(ticket.clone());
@@ -261,8 +278,7 @@ impl State {
         Ok(Generation {
             ticket,
             recipe,
-            name,
-            source,
+            design,
             palette: self.palettes[self.theater].clone(),
         })
     }

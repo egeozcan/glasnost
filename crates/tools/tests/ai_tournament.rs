@@ -7,6 +7,8 @@ use glasnost_sim::save::Replay;
 use glasnost_sim::world::{AiDifficulty, AiSeat};
 use glasnost_tools::ai_tournament::{self, GameResult, Options};
 
+mod linked_mods;
+
 fn options(threads: usize, out: &std::path::Path) -> Options {
     Options {
         game: "fixture".into(),
@@ -629,4 +631,66 @@ fn tournament_and_ai_replay_support_mod_and_mod_dir_with_gameplay_and_named_ais(
     assert!(rep_eq.mods.is_some());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tournament_replay_binds_each_linked_ai_and_gameplay_leaf() {
+    let mods = linked_mods::Mods::new("tournament");
+    let mut args = mods.record().to_vec();
+    args.extend(["entrants=lua,Scout", "ticks=60"].map(String::from));
+    let options = Options::parse(&args).unwrap();
+    assert_eq!(options.entrants[0].script, glasnost_ai::lua::ID);
+    assert_eq!(
+        options.entrants[1].script,
+        glasnost_ai::scripts::MOD_ID_BASE
+    );
+    let ground = &ai_tournament::fixture_grounds()[0];
+    let job = ai_tournament::jobs(&options, 1)[0];
+    let played = ai_tournament::play(&options, ground, job).unwrap();
+    let file = mods.root.join("linked.replay");
+    std::fs::write(&file, &played.replay).unwrap();
+    let parse = |inputs: &[String]| {
+        let mut args = vec![file.display().to_string()];
+        args.extend_from_slice(inputs);
+        ai_tournament::parse_replay_args(&args)
+    };
+    let replay = |inputs: &[String]| {
+        let o = parse(inputs).unwrap();
+        ai_tournament::replay_with_mods(&played.replay, None, o.lua.as_ref(), o.mods.as_deref())
+    };
+    let restore = mods.restore();
+    let pinned = mods.pinned();
+    for inputs in [&restore, &pinned] {
+        let line = replay(inputs).unwrap();
+        assert!(line.contains(&played.hash), "{line}");
+    }
+
+    let missing = &restore[2..];
+    for error in [
+        Options::parse(missing).unwrap_err(),
+        parse(missing).unwrap_err(),
+    ] {
+        assert!(error.contains("requires library 'helpers'"), "{error}");
+    }
+    // The version still matches. Even an edit that leaves the return value
+    // unchanged must fail at replay identity, before the first decision.
+    for name in ["legacy.lua", "scout.lua", "opening.lua"] {
+        let leaf = mods.library.join(name);
+        std::fs::write(&leaf, "return 1 -- edited").unwrap();
+        let error = replay(&restore).unwrap_err();
+        assert!(error.contains("map preview mismatch"), "{name}: {error}");
+        std::fs::write(leaf, "return 1").unwrap();
+    }
+    // The program identities exclude unused modules, but the ZIP pin covers them.
+    std::fs::write(mods.library.join("unused.lua"), "return 2").unwrap();
+    assert!(replay(&restore).unwrap().contains(&played.hash));
+    for error in [
+        Options::parse(&pinned).unwrap_err(),
+        parse(&pinned).unwrap_err(),
+    ] {
+        assert!(
+            error.contains("SHA-256") && error.contains("helpers"),
+            "{error}"
+        );
+    }
 }

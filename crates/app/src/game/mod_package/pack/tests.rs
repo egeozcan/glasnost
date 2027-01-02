@@ -271,6 +271,21 @@ fn size_checks_precede_read_and_decode() {
             glasnost_ai::lua::SOURCE_LIMIT,
         ),
         (
+            json!({"id":"base","modules":[{"name":"a","file":"a.lua"}],"exports":{"modules":["a"]}}),
+            "a.lua",
+            glasnost_ai::lua::SOURCE_LIMIT,
+        ),
+        (
+            json!({"id":"base","exports":{"rules":[{"name":"a","file":"a.jsonc"}]}}),
+            "a.jsonc",
+            user_rules::MAX_BYTES,
+        ),
+        (
+            json!({"id":"base","exports":{"assets":[{"name":"a","file":"a.png","columns":1,"rows":1}]}}),
+            "a.png",
+            art::EffectGrid::MAX_BYTES,
+        ),
+        (
             json!({"rules":["deal.jsonc"]}),
             "deal.jsonc",
             user_rules::MAX_BYTES,
@@ -314,6 +329,10 @@ fn refuses_links_in_inputs_and_preserves_existing_destinations() {
     fs::write(&path, "return").unwrap();
     dir.manifest(json!({"ai":"first.lua"}));
     symlink(&path, dir.source().join("first.lua")).unwrap();
+    dir.rejects("links");
+    dir.manifest(json!({
+        "id":"base","modules":[{"name":"first","file":"first.lua"}],"exports":{"modules":["first"]}
+    }));
     dir.rejects("links");
     dir.manifest(json!({"ai":"alias/first.lua"}));
     symlink(&outside, dir.source().join("alias")).unwrap();
@@ -819,4 +838,137 @@ fn pack_bytes_and_read_inputs_preserve_mixed_zip_and_dir_order() {
     let set = load_mod_set(&inputs).unwrap();
     assert_eq!(set.scripts().len(), 1);
     assert!(set.ai().is_some());
+}
+
+#[test]
+fn library_pack_is_deterministic_and_imports_never_read_local_files() {
+    let dir = Folder::new();
+    dir.manifest(json!({
+        "id":"base", "version":"1",
+        "modules":[
+            {"name":"geom.line","file":"lib/impl.lua"},
+            {"name":"helper","file":"lib/private.lua"}
+        ],
+        "exports":{
+            "modules":["geom.line"],
+            "rules":[{"name":"setup","file":"rules/base.jsonc"}],
+            "assets":[{"name":"fx.flash","file":"vfx/flash.png","columns":2,"rows":1,"scale":2,"offset":[0,-6]}]
+        }
+    }));
+    dir.put("Lib/Impl.LUA", "return require('helper')");
+    dir.put("Lib/private.lua", "return 7");
+    dir.put(
+        "rules/base.jsonc",
+        br#"{"schema":1,"mode":"patch","sim":{"general":{"economy":{"money":4100}}}}"#,
+    );
+    dir.put("vfx/flash.png", png(4, 2, [255; 4]));
+    dir.put("Lib/draft.lua", "invalid draft");
+    let out = dir.0.path().join("base.zip");
+    let report = pack(&dir.source(), &out).unwrap();
+    assert_eq!(
+        report["files"],
+        json!([
+            "mod.json",
+            "rules/base.jsonc",
+            "Lib/Impl.LUA",
+            "Lib/private.lua",
+            "vfx/flash.png"
+        ])
+    );
+    let bytes = fs::read(out).unwrap();
+    let provider = ModPackage::parse(&bytes).unwrap();
+    assert_eq!(provider.effect_count(), 0);
+    assert!(provider.rules.is_empty());
+    dir.put("Lib/draft.lua", "return 99");
+    assert_eq!(
+        pack_bytes(&dir.source()).unwrap().0.as_ref(),
+        bytes.as_slice()
+    );
+
+    let pins = json!([{"id":"base","version":"1","sha256":provider.sha256_hex()}]);
+    dir.manifest(json!({
+        "dependencies":pins,
+        "ai":"bot.lua",
+        "imports":{
+            "modules":[{"from":"base","name":"geom.line","as":"common.line"}],
+            "rules":[{"from":"base","name":"setup"}],
+            "assets":[{"from":"base","name":"fx.flash","on":"anim","target":"signal"}]
+        }
+    }));
+    dir.put("bot.lua", "memory.n = require('common.line')");
+    dir.put("common/line.lua", "invalid draft");
+    let report = pack(&dir.source(), &dir.0.path().join("consumer.zip")).unwrap();
+    assert_eq!(report["files"], json!(["mod.json", "bot.lua"]));
+    assert_eq!(report["dependencies"], pins);
+}
+
+#[test]
+fn library_inputs_require_dedicated_members_and_safe_paths() {
+    let dir = Folder::new();
+    dir.put("same.lua", "return 1");
+    dir.manifest(json!({"ai":"same.lua","modules":[{"name":"mod","file":"SAME.lua"}]}));
+    dir.rejects("Already declared");
+    dir.put("same.jsonc", "{}");
+    dir.manifest(json!({
+        "id":"provider","rules":["same.jsonc"],
+        "exports":{"rules":[{"name":"setup","file":"Same.JSONC"}]}
+    }));
+    dir.rejects("Already declared");
+    for (fields, reason) in [
+        (
+            json!({"id":"base","modules":[{"name":"x","file":"../x.lua"}],"exports":{"modules":["x"]}}),
+            "relative ZIP",
+        ),
+        (
+            json!({"id":"base","exports":{"rules":[{"name":"r","file":"../x.jsonc"}]}}),
+            "relative ZIP",
+        ),
+        (
+            json!({"id":"base","exports":{"assets":[{"name":"a","file":"/x.png","columns":1,"rows":1}]}}),
+            "relative ZIP",
+        ),
+        (
+            json!({"id":"base","modules":[{"name":"x","file":"x.txt"}],"exports":{"modules":["x"]}}),
+            ".lua",
+        ),
+        (
+            json!({"id":"base","exports":{"rules":[{"name":"r","file":"x.json"}]}}),
+            ".jsonc",
+        ),
+        (
+            json!({"id":"base","exports":{"assets":[{"name":"a","file":"x.jpg","columns":1,"rows":1}]}}),
+            ".png",
+        ),
+    ] {
+        dir.manifest(fields);
+        dir.rejects(reason);
+    }
+}
+
+#[test]
+fn library_limits_apply_before_reading_excess_inputs() {
+    let dir = Folder::new();
+    let mut modules = Vec::new();
+    for i in 0..8 {
+        let path = format!("m{i}.lua");
+        dir.put(&path, " ".repeat(glasnost_ai::lua::SOURCE_LIMIT));
+        modules.push(json!({"name":format!("m{i}"),"file":path}));
+    }
+    dir.manifest(json!({"id":"base","modules":modules,"exports":{"modules":["m0"]}}));
+    assert_eq!(pack_bytes(&dir.source()).unwrap().1.len(), 9);
+    dir.put("extra.lua", " ");
+    modules.push(json!({"name":"extra","file":"extra.lua"}));
+    dir.manifest(json!({"id":"base","modules":modules,"exports":{"modules":["m0"]}}));
+    dir.rejects("remaining limit of 0 bytes");
+
+    let paths: Vec<_> = (0..user_rules::MAX_FILES)
+        .map(|i| format!("r{i}.jsonc"))
+        .collect();
+    dir.manifest(json!({"id":"base","rules":paths,"exports":{"rules":[{"name":"extra","file":"extra.jsonc"}]}}));
+    dir.rejects("32 rules files");
+    dir.manifest(
+        json!({"rules":paths,"dependencies":[{"id":"base","version":"1"}],
+        "imports":{"rules":[{"from":"base","name":"extra"}]}}),
+    );
+    dir.rejects("32 rules files");
 }

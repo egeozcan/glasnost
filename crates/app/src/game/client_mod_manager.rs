@@ -336,6 +336,7 @@ impl Client {
                     description: e.package.description(),
                     target: (!e.package.target_game().is_any())
                         .then(|| e.package.target_game().label()),
+                    libraries: e.package.library_details(),
                     contents: e.package.contents(),
                     bytes: e.package.archive.len() as u32,
                     enabled: e.enabled,

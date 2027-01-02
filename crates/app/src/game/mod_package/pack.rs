@@ -80,15 +80,16 @@ impl Builder {
 
     fn collect(&mut self) -> Result<(), String> {
         let bytes = self.add("mod.json", archive::MAX_MANIFEST)?;
-        let m = Manifest::parse(&bytes, None)?;
-        if m.rules.len() > user_rules::MAX_FILES {
-            return Err(format!("Use at most {} rules files", user_rules::MAX_FILES));
-        }
+        let (m, declarations) = Manifest::parse(&bytes, None)?;
         // Match the demo writers' category order. Never use directory order
         // or host timestamps, so rebuilding from the same files is stable.
         let mut rules = user_rules::MAX_BYTES;
-        for path in m.rules {
-            rules -= self.input(&path, ".jsonc", rules)?;
+        for path in m
+            .rules
+            .iter()
+            .chain(declarations.export_rules.iter().map(|rule| &rule.file))
+        {
+            rules -= self.input(path, ".jsonc", rules)?;
         }
         let lua = glasnost_ai::lua::SOURCE_LIMIT;
         if let Some(path) = m.ai {
@@ -108,6 +109,12 @@ impl Builder {
             let script: Script = object(value.get().as_bytes())
                 .map_err(|why| format!("mod.json script {}: {why}", i + 1))?;
             self.input(&script.file, ".lua", lua)?;
+        }
+        // Only local modules name files. Imports are resolved from the
+        // selected provider ZIPs, never from this directory (design #636).
+        let mut module_bytes = 512 * 1024;
+        for module in declarations.modules {
+            module_bytes -= self.input(&module.file, ".lua", lua.min(module_bytes))?;
         }
         let mut packed_effects: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
@@ -141,6 +148,14 @@ impl Builder {
                 let len = self.input(&grid.file, ".png", max_bytes)?;
                 packed_effects.insert(key, len);
             }
+        }
+        // Exported sheets are separate archive inputs. Only active effect
+        // hooks may share a local PNG, as in the archive loader.
+        for (name, grid) in declarations.export_assets {
+            let limit = grid
+                .max_bytes()
+                .map_err(|why| format!("exports.assets {name}: {why}"))?;
+            self.input(&grid.file, ".png", limit)?;
         }
         if let Some(path) = m.art {
             self.art(&path)?;

@@ -119,7 +119,7 @@ fn one_snapshot_preserves_order_and_ignores_undeclared_members() {
     ]);
     let m = ModPackage::parse(&bytes).unwrap();
     assert_eq!(m.name(), "Signal Reach");
-    assert_eq!(m.scripts.len(), 1);
+    assert_eq!(m.programs.scripts.len(), 1);
     assert_eq!(
         m.contents().summary(None),
         "Rules / Gameplay Lua / Lua AI / Maps / Generators / Art"
@@ -134,9 +134,9 @@ fn one_snapshot_preserves_order_and_ignores_undeclared_members() {
         m.rules.lobby_hash("a".into()),
         standalone.lobby_hash("a".into())
     );
-    assert_eq!(m.generators[0].name, "Mod Two");
-    assert_eq!(m.generators[1].source, "map.require_version(1)");
-    assert!(m.ai.is_some() && m.art.is_some());
+    assert_eq!(m.programs.generators[0].name, "Mod Two");
+    assert_eq!(m.programs.generators[1].source, "map.require_version(1)");
+    assert!(m.programs.ai.is_some() && m.art.is_some());
     assert_eq!(m.maps[0].entry.starts, 2);
     assert_eq!(m.maps[0].entry.label, "Mod Pearl");
     assert_eq!(m.maps[0].bytes, map.as_bytes());
@@ -518,8 +518,8 @@ fn gameplay_only_packages_compile_declared_scripts_without_running_them() {
     ]))
     .unwrap();
     assert_eq!(m.contents().summary(None), "Gameplay Lua");
-    assert_eq!(m.scripts.len(), 2);
-    assert!(m.ai.is_none());
+    assert_eq!(m.programs.scripts.len(), 2);
+    assert!(m.programs.ai.is_none());
     for (source, reason) in [
         (b"\nlocal x = 1/2".as_slice(), "Lua line 2"),
         (&[0xff], "UTF-8"),
@@ -727,11 +727,14 @@ fn documented_gameplay_patterns_parse_via_production_manifest_validator() {
     for flag in ["buildings", "houses", "override_victory"] {
         assert_eq!(v1[flag]["const"], json!(false), "{flag}");
         let mut entry = json!({"file":"profile.lua","events":["start"],(flag):true});
-        assert_eq!(parse(entry.clone()).unwrap().scripts[0].api_version(), 2);
+        assert_eq!(
+            parse(entry.clone()).unwrap().programs.scripts[0].api_version(),
+            2
+        );
         entry["api_version"] = json!(1);
         assert!(parse(entry.clone()).unwrap_err().contains("api_version 1"));
         entry[flag] = json!(false);
-        assert_eq!(parse(entry).unwrap().scripts[0].api_version(), 1);
+        assert_eq!(parse(entry).unwrap().programs.scripts[0].api_version(), 1);
     }
 
     let mut parsed = 0usize;
@@ -785,9 +788,13 @@ fn documented_gameplay_patterns_parse_via_production_manifest_validator() {
             ]);
             let pkg = ModPackage::parse(&bytes)
                 .unwrap_or_else(|e| panic!("production ModPackage::parse failed for {file}: {e}"));
-            assert_eq!(pkg.scripts.len(), 1, "{file} must parse 1 gameplay script");
             assert_eq!(
-                pkg.scripts[0].api_version(),
+                pkg.programs.scripts.len(),
+                1,
+                "{file} must parse 1 gameplay script"
+            );
+            assert_eq!(
+                pkg.programs.scripts[0].api_version(),
                 2,
                 "{file} must resolve to API v2 via its published manifest"
             );
@@ -853,7 +860,7 @@ fn same_paths_stay_private_and_each_last_provider_wins_in_its_own_category() {
         assert_eq!(set.name(), "3 mods");
         assert_eq!(
             set.ai.as_ref().unwrap().digest(),
-            winner.ai.as_ref().unwrap().digest()
+            winner.programs.ai.as_ref().unwrap().digest()
         );
         assert_eq!(set.art_provider(), Some(winner.name()));
         assert_eq!(set.art.len(), 3);
@@ -865,7 +872,10 @@ fn same_paths_stay_private_and_each_last_provider_wins_in_its_own_category() {
         assert!(Arc::ptr_eq(&set.maps[0], &c.maps[0]));
         assert!(Arc::ptr_eq(&set.maps[1], &winner.maps[0]));
         assert_eq!(set.generators.len(), 2);
-        assert!(Arc::ptr_eq(&set.generators[1], &winner.generators[0]));
+        assert!(Arc::ptr_eq(
+            &set.generators[1],
+            &winner.programs.generators[0]
+        ));
         assert!(
             set.overrides
                 .iter()
@@ -2873,10 +2883,10 @@ fn named_ais_parse_validate_reject_duplicates_layer_and_cap_at_sixteen() {
         ("turtle.lua", b"memory.style = 'turtle'"),
     ]))
     .unwrap();
-    assert!(pkg.ai.is_none());
-    assert_eq!(pkg.ais.len(), 2);
-    assert_eq!(pkg.ais[0].name, "Rusher");
-    assert_eq!(pkg.ais[1].name, "Turtle");
+    assert!(pkg.programs.ai.is_none());
+    assert_eq!(pkg.programs.ais.len(), 2);
+    assert_eq!(pkg.programs.ais[0].name, "Rusher");
+    assert_eq!(pkg.programs.ais[1].name, "Turtle");
     assert!(pkg.contents().ai);
     assert!(pkg.info().scripts.ai);
 
@@ -3295,8 +3305,8 @@ fn gameplay_v2_manifest_options_and_events_parse_and_validate() {
         ("koth.lua", b"memory.ready = true"),
     ]))
     .unwrap();
-    assert_eq!(pkg.scripts.len(), 1);
-    assert!(pkg.scripts[0].override_victory());
+    assert_eq!(pkg.programs.scripts.len(), 1);
+    assert!(pkg.programs.scripts[0].override_victory());
 
     // Invalid types or unknown event names are rejected clearly.
     for bad_scripts in [
@@ -3310,3 +3320,5 @@ fn gameplay_v2_manifest_options_and_events_parse_and_validate() {
         error(&[("mod.json", m.to_string().as_bytes()), ("k.lua", SIMPLE)]);
     }
 }
+
+pub(crate) mod libraries;

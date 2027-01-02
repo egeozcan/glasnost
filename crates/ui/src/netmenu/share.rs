@@ -216,7 +216,7 @@ impl Dialog {
                     uses.push("map designs".to_owned());
                 }
                 let scripts = if uses.is_empty() {
-                    "No Lua scripts".into()
+                    "No Lua entry points".into()
                 } else {
                     format!("Lua / {}", uses.join(", "))
                 };
@@ -234,6 +234,15 @@ impl Dialog {
             }
             if self.mods.is_empty() {
                 details.push(("No Lua scripts".into(), colour::ACCENT));
+            } else if self
+                .mods
+                .iter()
+                .any(|m| m.ai || m.gameplay != 0 || m.generators)
+            {
+                details.push((
+                    "Listed scripts can use Lua modules from shared ZIPs.".into(),
+                    colour::TEXT,
+                ));
             }
             if self.mods.len() > 1
                 || self.layout != 0 && !self.mods.is_empty()

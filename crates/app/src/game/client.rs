@@ -1717,7 +1717,7 @@ impl Client {
             s.play.script_sources = set
                 .packages
                 .iter()
-                .flat_map(|p| (1..=p.scripts.len()).map(|n| (p.name().to_owned(), n)))
+                .flat_map(|p| (1..=p.script_count()).map(|n| (p.name().to_owned(), n)))
                 .collect();
         }
         // spec: S-0015 State and ordering (the string table is read once, when the program starts; each game gets the install's copy)

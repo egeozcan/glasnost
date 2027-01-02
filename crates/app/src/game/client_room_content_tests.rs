@@ -806,3 +806,45 @@ fn prepare_room_game_fails_closed_for_unbound_named_mod_ai_without_shared_script
 
 #[path = "client_saved_room_tests.rs"]
 mod saved;
+
+#[test]
+fn a_new_guest_receives_the_whole_library_chain_and_setup_binds_the_leaf() {
+    use crate::game::mod_package::tests::libraries::chain;
+    use glasnost_net::{
+        lobby::content::Offer,
+        start::{Params, StartInfo},
+    };
+
+    let (_rt, relay) = relay(366);
+    let clock = Clock::new();
+    let mut a = player(&relay, "Ann", None);
+    let mut b = player(&relay, "Bea", None);
+    a.open_mod_manager(chain(b"return {n=7}"));
+    a.apply_mods();
+    finish(&mut a);
+    host(&mut a, &clock, false);
+    ask(&mut a, &mut b, &clock);
+    let text = b.frame().0.texts().join(" ");
+    for label in ["1. Base", "2. Middle", "3. Top", "Lua modules"] {
+        assert!(text.contains(label), "{text}");
+    }
+    accept(&mut a, &mut b, &clock);
+    begin(&mut a, &mut b, &clock);
+    agree(&mut a, &mut b, &clock, 8);
+    assert!(b.library.entries.is_empty());
+    let packages = &b.match_package().unwrap().packages;
+    assert_eq!(packages.len(), 3);
+    let changed = chain(b"return {n=8}").resolve().unwrap().unwrap();
+    let offer = |list: &[Arc<ModPackage>]| {
+        Offer::new(list.iter().map(|p| p.info()).collect(), None).unwrap()
+    };
+    let original = offer(packages);
+    let other = offer(&changed.packages);
+    assert_eq!(original.mods[1..], other.mods[1..]);
+    assert_ne!(original.id, other.id);
+    let game = &b.session.as_ref().unwrap().play.game;
+    assert_eq!(game.gameplay_script_count(), 1);
+    let setup =
+        |id| StartInfo::for_game("test", game, "map", Params::default(), Some(id)).setup_hash;
+    assert_ne!(setup(original.id), setup(other.id));
+}

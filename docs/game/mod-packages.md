@@ -19,7 +19,7 @@ The built-in offer uses no space in the list. Enabling it adds one ordinary ZIP.
 
 Try [Frost and Ember](../../site/mods/Frost-and-Ember.zip?raw=1) and the [Second Wind Ability add-on](../../site/mods/Second-Wind-Ability.zip?raw=1) together. Enable both and choose **Apply**. The result plays like standalone Second Wind. To try the same duel without the boost, switch the add-on from **On** to **Off** and apply again. Use either the standalone version or the pair. Enabling both copies of the ability shows a duplicate script notice. Both scripts still run. The manager compares the program source, event subscriptions and settings, so two scripts with the same filename can be different.
 
-The manager reads enabled ZIPs from top to bottom. **Up** loads a mod earlier. **Down** loads it later. **Auto-sort load order** (**Auto-sort** on narrow screens) reorders enabled mods to satisfy declared `requires` and `load_after` relations. The order also applies on desktop when you repeat `--mod` or `--mod-dir`.
+The manager reads enabled ZIPs from top to bottom. **Up** loads a mod earlier. **Down** loads it later. **Auto-sort load order** (**Auto-sort** on narrow screens) reorders enabled mods to satisfy declared `dependencies`, `requires` and `load_after` relations. The order also applies on desktop when you repeat `--mod` or `--mod-dir`.
 
 ```sh
 cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack \
@@ -184,6 +184,7 @@ To use an individual component, keep just its line alongside `schema` and `name`
 | Field | What to include | Where to try it |
 | --- | --- | --- |
 | `id`, `version`, `author`, `description`, `target_game` | Optional metadata and base-game compatibility (`"any"`, `"free"` or `"yr"`). `id` is a lowercase slug (`1–48` chars) used for relations. | Shown in the Mod Manager and `mod_tool check` metadata. |
+| `modules`, `exports`, `dependencies`, `imports` | Optional [Lua modules and shared libraries](#lua-modules-and-shared-libraries). | Load providers before consumers. |
 | `requires`, `conflicts`, `load_after` | Optional arrays of up to 8 mod `id` slugs each declaring dependencies, incompatibilities or preferred order. | Checked on **Apply**; use **Auto-sort load order** to fix ordering. |
 | `rules` | One or more [JSONC rules files](rules-files.md) in application order | Skirmish defaults, unit properties and production |
 | `scripts` | Up to four [gameplay Lua programs](../dev/lua-gameplay.md), for example `"scripts":[{"file":"koth.lua","api_version":2,"events":["start","building_captured"],"every":15,"units":true,"buildings":true,"houses":true,"override_victory":true}]` | Shared rooms, local regular skirmishes and Watch. Programs run in list order for all sides. |
@@ -218,6 +219,49 @@ An invalid declaration or missing primary file stops the load. A missing sidecar
 **Multiplayer** checks the ordered rule inputs in the room and the resolved rules, setup and map at game start. A shared room also checks the exact ZIPs in order and any generated map, plus the active Lua programs and settings. Everyone loads the same packaged art. In an unshared room, players provide compatible local rules and installed maps. Local artwork can differ and Lua seats use the bundled strategy. Gameplay scripts stay off in unshared rooms, Deathmatch and the viewer. For saves and replays, keep the exact game, rules, map and Lua sources used for that match.
 
 **Desktop startup** requires `--game --game-dir DIR` with one `--mod FILE.zip` per archive or `--mod-dir DIR` per unpacked mod folder (repeatable and mixable in load order). Unpacked folders pack in memory and expose one-click **Reload** in the Mod Manager on desktop. An unreadable, malformed, duplicate or over-budget input stops startup and identifies the argument by its position. If the inputs are valid but the combination cannot be played, the manager opens with the proposed order. Edit it or cancel to use the base game. Pick your map in Skirmish. Combining `--mod`/`--mod-dir` with `--map`, the viewer, benchmarks, `--check-rules`, `--export-rules` or standalone `--rules`, `--lua-ai` or `--lua-map` is unsupported. Start without standalone rules or scripts to use **Mods**. On Linux the chooser uses the desktop file portal.
+
+## Lua modules and shared libraries
+
+To split a script inside one ZIP, add `"modules":[{"name":"math.step","file":"lib/step.lua"}]` to its manifest. Put `return function(n) return n + 1 end` in `lib/step.lua`. Any packaged AI, gameplay script, generator or module in that ZIP can now call `local step = require("math.step")` and use `step(4)`. The name is a declaration, so the game never searches folders or guesses filenames.
+
+To share that helper between ZIPs, package a library first. This example also offers a rules patch and a two-frame PNG sheet. Supply your own evenly divisible horizontal sheet in `flash.png` and a normal [rules file](rules-files.md) in `start.jsonc`. Omit the corresponding entries in both manifests if you only need Lua.
+
+```json
+{
+  "schema": 1, "id": "steps", "name": "Steps", "version": "1.0",
+  "modules": [{"name": "math.step", "file": "lib/step.lua"}],
+  "exports": {
+    "modules": ["math.step"],
+    "rules": [{"name": "start", "file": "start.jsonc"}],
+    "assets": [{"name": "fx.flash", "file": "flash.png", "columns": 2, "rows": 1}]
+  }
+}
+```
+
+A second ZIP can use those exports. Put `local step = require("shared.step")` and `memory.count = step(memory.count or 0)` on separate lines in `round.lua`.
+
+```json
+{
+  "schema": 1, "name": "Rounds",
+  "dependencies": [{"id": "steps", "version": "1.0"}],
+  "imports": {
+    "modules": [{"from": "steps", "name": "math.step", "as": "shared.step"}],
+    "rules": [{"from": "steps", "name": "start"}],
+    "assets": [{"from": "steps", "name": "fx.flash", "on": "destroyed"}]
+  },
+  "scripts": [{"file": "round.lua", "every": 30}]
+}
+```
+
+Enable **Steps** before **Rounds**. Each library needs an explicit `id`. Each direct dependency pins its exact manifest `version`, its entire ZIP's `sha256` (64 lowercase hex digits), or both. Both must match when present. Repacking can change the digest. A dependency can have dependencies of its own. Enable every provider in order and choose a compatible base game. **Auto-sort** fixes order. It cannot supply missing ZIPs, resolve cycles or choose a replacement. Catalog installs never fetch dependencies automatically. A shared room includes all enabled shared ZIPs in order and binds their exact bytes to the match, including libraries with no Lua entry points.
+
+* Use at most 8 direct dependencies. Keep each `modules`, `rules` or `assets` list in the library declarations to 32 entries. Give each logical name or alias 1–64 lowercase ASCII letters, digits, underscores and separating dots. Start each segment with a letter or underscore. Omit the `.lua` suffix. Use a separate declared file for each role.
+* Modules are private by default. Import public names from direct dependencies only. Each alias must be unique and separate from local names. A library helper retains access to its own private helpers and imports. Neither `requires` nor `load_after` grants access to exports. Use `dependencies` alone for a required library.
+* Exports alone have no effect. Imported templates apply in list order immediately before the consumer's own rules. Imported PNG grids use the normal effect limits and `on` and `target` fields at the consumer's position. Bind each trigger once per consumer, including local effects. Later mods can override it.
+* Declaring local or imported Lua modules reserves `require` in all Lua files in that package. Use only a direct call with one plain single- or double-quoted name in parentheses. Dynamic names, escapes in names, shadowing, private cross-package access and cycles fail validation, even in unused code. Avoid identifiers beginning with `__glasnost_` in linked code. Standalone Lua files have no loader.
+* The first call runs the module in the entry's VM and caches its first return value, including `false` or `nil`. Aliases of the same module share the same object. Each AI decision, gameplay batch or generator run starts fresh. Store persistent script state in permitted `memory` values. Modules share the caller's capabilities, fuel, heap and request limits.
+* Each UTF-8 source can use 64 KiB and up to 1,024 import sites. An entry including its reachable code can use 32 distinct modules, 256 KiB of authored source and 320 KiB after linking. The whole linked program, including generated helpers, gets 16,384 instructions, 128 functions and a conservative limit of 2,048 identifier and quoted-string occurrences to bound constants. Authored nesting stays at 32 levels.
+* Module sources, including unused ones, can total 512 KiB per ZIP, 2 MiB enabled and 8 MiB installed. Linked compiler input counts repeated code once **per entry**, including overridden entries. The limit is 4 MiB per ZIP and per enabled set, with up to 16 MiB of locally linked input across installed ZIPs. Exported templates and sheets count against rules and image budgets even when unused. Each application also counts against the relevant rules or effect limits.
 
 ## Package limits
 

@@ -2438,3 +2438,48 @@ fn deferred_empty_hydration_restores_ready_status_after_leaving_settings() {
         c.status
     );
 }
+
+#[test]
+fn consent_discloses_libraries_and_requires_a_complete_set_before_activation() {
+    let list = crate::game::mod_package::tests::libraries::chain(b"return {n=7}");
+    let archive = |i: usize| &list.entries[i].package.archive;
+    for (i, label) in [(0, "Lua modules"), (2, "Requires middle version 2")] {
+        let url = "https://catalog.example/mods/link.zip";
+        let store = MemoryModStore::new();
+        let mut c = Client::new();
+        c.resize((960, 1100));
+        c.attach_mod_store(Box::new(store.clone()));
+        c.set_remote_fetcher(fetcher_from_map(BTreeMap::from([(
+            url.into(),
+            Ok(archive(i).clone()),
+        )])));
+        c.set_startup_mod_link(Some(Ok(ModLink {
+            url: ValidatedUrl::parse(url).unwrap(),
+            sha256: sha256_hex(archive(i)),
+        })));
+        c.mount(files());
+        finish(&mut c);
+        assert_eq!(c.mods_probe(), "review:ready");
+        let text = flattened_text(&c.frame().0);
+        assert!(
+            text.contains(label) && !text.contains("No Lua scripts"),
+            "{text}"
+        );
+        if i == 0 {
+            click(&mut c, Action::ReviewAddDisabled);
+            assert!(!c.library.entries[0].enabled);
+        } else {
+            click(&mut c, Action::ReviewInstall);
+            assert!(c.editor.as_ref().unwrap().preview.is_err());
+            assert!(c.library.entries.is_empty());
+            assert!(store.state().is_none());
+        }
+        assert!(c.active_mod().is_none());
+    }
+    let store = seeded_store(&[(archive(0), true), (archive(1), true), (archive(2), true)]);
+    let mut c = Client::new();
+    c.attach_mod_store(Box::new(store));
+    c.mount(files());
+    finish(&mut c);
+    assert_eq!(c.active_mod().unwrap().packages.len(), 3);
+}

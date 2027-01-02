@@ -67,6 +67,7 @@ pub(super) struct Budget {
     pub(super) audio_byte_limit: usize,
     pub(super) check_rules_aggregate: bool,
     pub(super) zip: archive::Usage,
+    lua: super::linking::Usage,
     pub(super) rules: RuleFiles,
     // A room must use the whole list. Charge earlier layouts before
     // decoding the next map. Local drafts can disable or remove rows.
@@ -93,6 +94,7 @@ impl Budget {
             audio_byte_limit: mod_audio::MAX_AUDIO_BYTES,
             check_rules_aggregate: true,
             zip: archive::Usage::default(),
+            lua: super::linking::Usage::default(),
             rules: RuleFiles::default(),
             layouts: layout::Budget::default(),
             maps: 0,
@@ -111,6 +113,7 @@ impl Budget {
             audio_byte_limit: LOCAL_MAX_AUDIO_BYTES,
             check_rules_aggregate: false,
             zip: archive::Usage::default(),
+            lua: super::linking::Usage::default(),
             rules: RuleFiles::default(),
             layouts: layout::Budget::default(),
             maps: 0,
@@ -121,7 +124,14 @@ impl Budget {
         }
     }
 
+    pub(super) fn check_lua(&self, usage: super::linking::Usage) -> Result<(), String> {
+        let mut total = self.lua;
+        total.include(usage, !self.check_rules_aggregate)
+    }
+
     fn include(&mut self, package: &ModPackage) -> Result<(), String> {
+        self.lua
+            .include(package.lua_usage(), !self.check_rules_aggregate)?;
         self.zip.add_within(package.usage, self.archive_limits)?;
         let total = self
             .effect_pixels
@@ -140,7 +150,7 @@ impl Budget {
         }
         self.audio_bytes = total_audio;
         if self.check_rules_aggregate {
-            self.rules.append(&package.rules)?;
+            package.charge_rules(&mut self.rules)?;
         }
         Ok(())
     }
@@ -397,8 +407,8 @@ impl ModLibrary {
             for p in self.active() {
                 active.layouts.include(p.layouts)?;
                 active.maps += p.maps.len();
-                active.designs += p.generators.len();
-                active.ais += p.ais.len();
+                active.designs += p.generator_count();
+                active.ais += p.named_ai_count();
             }
             active
         } else {
@@ -850,7 +860,27 @@ fn has_disabled_provider(disabled: &[&Arc<ModPackage>], target_id: &str) -> bool
     })
 }
 
-/// Stable Kahn's topological sort over `packages` using `requires` and `load_after` edges.
+/// Legacy requirements can use a fallback name. Library edges can
+/// only bind explicit IDs, including while sorting an incomplete draft.
+fn ordering_edges(packages: &[Arc<ModPackage>], i: usize) -> Vec<(&str, usize)> {
+    let package = &packages[i];
+    let mut edges = Vec::new();
+    for dep in package.requires().iter().chain(package.load_after()) {
+        for j in providers_excluding(packages, dep, Some(i)) {
+            edges.push((dep.as_str(), j));
+        }
+    }
+    for dep in &package.metadata.dependencies {
+        for (j, p) in packages.iter().enumerate() {
+            if p.id() == Some(dep.id.as_str()) {
+                edges.push((dep.id.as_str(), j));
+            }
+        }
+    }
+    edges
+}
+
+/// Stable Kahn's topological sort over `packages` using all declared ordering edges.
 fn dependency_order(packages: &[Arc<ModPackage>]) -> Result<Option<Vec<usize>>, String> {
     let n = packages.len();
     if n <= 1 {
@@ -858,13 +888,11 @@ fn dependency_order(packages: &[Arc<ModPackage>]) -> Result<Option<Vec<usize>>, 
     }
     let mut adj = vec![Vec::<usize>::new(); n];
     let mut in_degree = vec![0usize; n];
-    for (i, package) in packages.iter().enumerate() {
-        for dep in package.requires().iter().chain(package.load_after()) {
-            for u in providers_excluding(packages, dep, Some(i)) {
-                if !adj[u].contains(&i) {
-                    adj[u].push(i);
-                    in_degree[i] += 1;
-                }
+    for (i, degree) in in_degree.iter_mut().enumerate() {
+        for (_, u) in ordering_edges(packages, i) {
+            if !adj[u].contains(&i) {
+                adj[u].push(i);
+                *degree += 1;
             }
         }
     }
@@ -954,17 +982,17 @@ pub struct ModSet {
 
 /// Retain the last occurrence in its own position. File names never
 /// participate in this comparison. Each ZIP has its own file namespace.
-fn resolve_named_overrides<T>(
+fn resolve_named_overrides<'a, T: 'a>(
     packages: &[Arc<ModPackage>],
-    entries: impl Fn(&ModPackage) -> &[Arc<T>],
+    entries: impl Iterator<Item = &'a [Arc<T>]>,
     title: impl Fn(&T) -> &str,
     kind: &str,
     overrides: &mut Vec<String>,
 ) -> Result<Arc<[Arc<T>]>, String> {
     let mut result = Vec::<Arc<T>>::new();
     let mut count = 0;
-    for package in packages {
-        for entry in entries(package) {
+    for (package, entries) in packages.iter().zip(entries) {
+        for entry in entries {
             count += 1;
             if count > super::MAX_NAMED {
                 return Err(format!(
@@ -1096,6 +1124,39 @@ impl ModSet {
                 }
             }
         }
+        for package in packages {
+            for dep in &package.metadata.dependencies {
+                let id = dep.id.as_str();
+                let mut candidates = packages.iter().filter(|p| p.id() == Some(id));
+                let Some(provider) = candidates.next() else {
+                    let hint = if disabled.iter().any(|p| p.id() == Some(id)) {
+                        " (currently off)"
+                    } else {
+                        ""
+                    };
+                    return Err(format!("{} requires library '{id}'{hint}.", package.name));
+                };
+                if candidates.next().is_some() {
+                    return Err(format!("Ambiguous library id '{id}'"));
+                }
+                if let Some(version) = &dep.version
+                    && provider.version() != Some(version.as_str())
+                {
+                    return Err(format!(
+                        "{} requires library '{id}' version {version}.",
+                        package.name
+                    ));
+                }
+                if let Some(digest) = &dep.sha256
+                    && provider.sha256_hex() != *digest
+                {
+                    return Err(format!(
+                        "{} requires a different SHA-256 for library '{id}'.",
+                        package.name
+                    ));
+                }
+            }
+        }
         // 2. Check that no two enabled mods conflict in either direction.
         for (i, package) in packages.iter().enumerate() {
             for conflict in package.conflicts() {
@@ -1110,18 +1171,12 @@ impl ModSet {
                 }
             }
         }
-        // 3. Check load order for `requires` and `load_after`.
+        // 3. Check load order for libraries, requirements and soft hints.
         let mut out_of_order = None;
         for (i, package) in packages.iter().enumerate() {
-            for dep in package.requires().iter().chain(package.load_after()) {
-                for dep_idx in providers_excluding(packages, dep, Some(i)) {
-                    if dep_idx > i {
-                        out_of_order.get_or_insert((
-                            package.name(),
-                            packages[dep_idx].name(),
-                            dep.as_str(),
-                        ));
-                    }
+            for (dep, dep_idx) in ordering_edges(packages, i) {
+                if dep_idx > i {
+                    out_of_order.get_or_insert((package.name(), packages[dep_idx].name(), dep));
                 }
             }
         }
@@ -1132,6 +1187,31 @@ impl ModSet {
                 return Err(format!("{name} must load after '{provider}'."));
             }
             return Err(format!("{name} must load after '{provider}' ({dep})."));
+        }
+        // With providers first, propagate the intersection of supported games
+        // through required edges, including through an unrestricted intermediate.
+        let mut targets = Vec::<(u8, bool)>::new();
+        for (i, p) in packages.iter().enumerate() {
+            let mut games = match p.target_game() {
+                super::TargetGame::Any => 3,
+                super::TargetGame::Free => 1,
+                super::TargetGame::Yr => 2,
+            };
+            let mut linked = !p.metadata.dependencies.is_empty();
+            for id in p
+                .requires()
+                .iter()
+                .chain(p.metadata.dependencies.iter().map(|d| &d.id))
+            {
+                for j in providers_excluding(packages, id, Some(i)) {
+                    games &= targets[j].0;
+                    linked |= targets[j].1;
+                }
+            }
+            if linked && games == 0 {
+                return Err(format!("{} has incompatible library game targets.", p.name));
+            }
+            targets.push((games, linked));
         }
         Ok(())
     }
@@ -1168,6 +1248,7 @@ impl ModSet {
             }
         }
         Self::check_relations(&packages, disabled)?;
+        let resolved = super::linking::resolve(&packages)?;
         let mut rules = RuleFiles::default();
         let mut scripts = Vec::new();
         let mut first_script = std::collections::BTreeMap::new();
@@ -1180,15 +1261,15 @@ impl ModSet {
         let mut effects = ModEffects::default();
         let mut effect_count = 0usize;
         let mut contents = Contents::default();
-        for package in &packages {
+        for (package, inputs) in packages.iter().zip(&resolved) {
             contents.include(package.contents());
-            if package.rules.replaces_base() && !rules.is_empty() {
+            if inputs.rules.replaces_base() && !rules.is_empty() {
                 overrides.push(format!("{} replaces all earlier rules.", package.name));
             }
-            rules.append(&package.rules)?;
+            rules.append(&inputs.rules)?;
             // Copies have independent memory and still count toward the
             // budget. Point each duplicate at the first active instance.
-            for script in &package.scripts {
+            for script in &inputs.programs.scripts {
                 let number = scripts.len() + 1;
                 let (first, name) = *first_script
                     .entry(script.digest())
@@ -1201,18 +1282,10 @@ impl ModSet {
                 }
                 scripts.push(script.clone());
             }
-            if scripts.len() > gameplay::MAX_SCRIPTS {
-                return Err(format!(
-                    "{} brings the total to {} gameplay scripts. Disable a mod to use at most {}.",
-                    package.name,
-                    scripts.len(),
-                    gameplay::MAX_SCRIPTS
-                ));
-            }
             layouts
                 .include(package.layouts)
                 .map_err(|why| format!("{} / {why} Disable a map mod.", package.name))?;
-            if let Some(program) = &package.ai
+            if let Some(program) = &inputs.programs.ai
                 && ai.replace(program.clone()).is_some()
             {
                 overrides.push(format!("{} replaces the Lua opponent.", package.name));
@@ -1258,22 +1331,7 @@ impl ModSet {
                     combined.check_combined_limits(&package.name)?;
                 }
             }
-            if let Some(sheet) = &package.vehicle_destroyed {
-                effect_count += 1;
-                if effect_count > MAX_EFFECTS {
-                    return Err(format!(
-                        "{} brings the total above {MAX_EFFECTS} mod effects. Disable a mod.",
-                        package.name
-                    ));
-                }
-                if effects.vehicle_destroyed.replace(sheet.clone()).is_some() {
-                    overrides.push(format!(
-                        "{} replaces the vehicle destruction effect.",
-                        package.name
-                    ));
-                }
-            }
-            for (trigger, sheet) in &package.effects {
+            for (trigger, sheet) in &inputs.effects {
                 effect_count += 1;
                 if effect_count > MAX_EFFECTS {
                     return Err(format!(
@@ -1321,20 +1379,25 @@ impl ModSet {
         let art = ArtLayers::from_layers(art_layers);
         let maps = resolve_named_overrides(
             &packages,
-            |p| &p.maps,
+            packages.iter().map(|p| p.maps.as_slice()),
             |m| &m.entry.label,
             "map",
             &mut overrides,
         )?;
         let generators = resolve_named_overrides(
             &packages,
-            |p| &p.generators,
+            resolved.iter().map(|r| r.programs.generators.as_slice()),
             |m| &m.name,
             "design",
             &mut overrides,
         )?;
-        let ais =
-            resolve_named_overrides(&packages, |p| &p.ais, |a| &a.name, "AI", &mut overrides)?;
+        let ais = resolve_named_overrides(
+            &packages,
+            resolved.iter().map(|r| r.programs.ais.as_slice()),
+            |a| &a.name,
+            "AI",
+            &mut overrides,
+        )?;
         let title = match &packages[..] {
             [p] => p.name.clone(),
             _ => format!("{} mods", packages.len()),

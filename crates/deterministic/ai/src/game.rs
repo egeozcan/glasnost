@@ -389,6 +389,18 @@ impl Game {
         })
     }
 
+    /// Original source location for a linked strategy's recorded runtime fault.
+    pub fn lua_fault_location(&self, house: HouseId) -> Option<String> {
+        let seat = self.seats.iter().find(|s| s.house() == house)?;
+        let ScriptState::Lua(lua) = seat.script() else {
+            return None;
+        };
+        let Fault::Runtime(Some(line)) = lua.fault()? else {
+            return None;
+        };
+        lua.program().lines.location(line)
+    }
+
     /// Install the selection's ordered gameplay programs before tick zero.
     /// Unlike a strategy these require no AI seats.
     pub fn set_gameplay_scripts(
@@ -456,6 +468,11 @@ impl Game {
         self.gameplay
             .as_ref()
             .and_then(|scripts| scripts.fault_detail(index))
+    }
+
+    /// Original source location for a linked gameplay fault (one-based index).
+    pub fn gameplay_fault_location(&self, index: usize) -> Option<String> {
+        self.gameplay.as_ref()?.fault_location(index)
     }
 
     /// Short presentation-only messages from the most recent tick.

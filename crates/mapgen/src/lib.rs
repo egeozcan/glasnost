@@ -141,11 +141,29 @@ pub fn generate_with_logs(
     source: &str,
     palette: &Palette,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
+    generate_script(recipe, lua::Script::Plain(source), palette)
+}
+
+/// Run a generator linked with its declared modules under the `=generator`
+/// label. Each sample has a fresh VM and retains only its map and bounded logs.
+pub fn generate_linked_with_logs(
+    recipe: Recipe,
+    linked: &glasnost_lua::Linked,
+    palette: &Palette,
+) -> Result<(Vec<u8>, Vec<String>), String> {
+    generate_script(recipe, lua::Script::Linked(linked), palette)
+}
+
+fn generate_script(
+    recipe: Recipe,
+    script: lua::Script<'_>,
+    palette: &Palette,
+) -> Result<(Vec<u8>, Vec<String>), String> {
     recipe.validate()?;
     if palette.theater != recipe.theater {
         return Err("The map needs a different theater".into());
     }
-    let (field, logs) = lua::draw_with_logs(recipe, source, palette)?;
+    let (field, logs) = lua::draw_with_logs(recipe, script, palette)?;
     Ok((writer::encode(&field, palette), logs))
 }
 

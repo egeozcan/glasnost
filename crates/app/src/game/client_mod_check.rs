@@ -8,6 +8,7 @@ use super::{
 };
 use crate::game::{
     mod_package::{Metadata, ModInput, ModPackage},
+    play::fault_text,
     session::content_hash,
 };
 use glasnost_sim::{
@@ -443,10 +444,18 @@ fn sample_ticks(session: &mut Session, ticks: u32) -> Result<(), String> {
                 "Simulation failed at tick {tick}. Check the rules and map."
             ));
         }
-        if let Some((_, fault)) = session.play.game.lua_faults().next() {
+        if let Some((house, fault)) = session.play.game.lua_faults().next() {
+            let fault = fault_text(
+                fault,
+                session.play.game.lua_fault_location(house).as_deref(),
+            );
             return Err(format!("Lua AI: {fault}"));
         }
         if let Some((index, at, fault)) = session.play.game.gameplay_faults().next() {
+            let fault = fault_text(
+                fault,
+                session.play.game.gameplay_fault_location(index).as_deref(),
+            );
             let source = session
                 .play
                 .script_sources
@@ -511,6 +520,42 @@ mod tests {
             ]))
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn explanations_identify_same_named_templates_from_distinct_providers() {
+        let mut library = ModLibrary::default();
+        for (id, money) in [("early", 5000), ("late", 7000)] {
+            let manifest = json!({"schema":1,"id":id,"name":id,"version":"1",
+                "exports":{"rules":[{"name":"setup","file":"setup.jsonc"}]}});
+            let patch =
+                json!({"schema":1,"mode":"patch","sim":{"general":{"economy":{"money":money}}}});
+            library
+                .add(Arc::new(
+                    ModPackage::parse(&zip(&[
+                        ("mod.json", manifest.to_string().as_bytes()),
+                        ("setup.jsonc", patch.to_string().as_bytes()),
+                    ]))
+                    .unwrap(),
+                ))
+                .unwrap();
+        }
+        let manifest = json!({"schema":1,"name":"Combined",
+            "dependencies":[{"id":"early","version":"1"},{"id":"late","version":"1"}],
+            "imports":{"rules":[{"from":"early","name":"setup"},{"from":"late","name":"setup"}]}});
+        library
+            .add(Arc::new(
+                ModPackage::parse(&zip(&[("mod.json", manifest.to_string().as_bytes())])).unwrap(),
+            ))
+            .unwrap();
+        let selection = Selection::resolve(&library).unwrap();
+        let explanations = selection
+            .explain_with(&mut client(), "sim.general.economy.money")
+            .unwrap();
+        let explanation = json!(explanations[0]);
+        assert_eq!(explanation["history"][0]["layer"], "early:setup");
+        assert_eq!(explanation["history"][1]["layer"], "late:setup");
+        assert_eq!(explanation["value"], 7000);
     }
 
     #[test]
@@ -831,6 +876,70 @@ mod tests {
             ])
             .unwrap_err();
             assert!(why.contains(expected), "{why}");
+        }
+    }
+
+    #[test]
+    fn shared_module_runs_in_every_host_and_reports_the_original_failing_line() {
+        let manifest = json!({
+            "schema":1, "name":"Consumer",
+            "dependencies":[{"id":"base","version":"1"}],
+            "imports":{"modules":[{"from":"base","name":"tools.probe","as":"probe"}]},
+            "ai":"ai.lua", "ais":[{"name":"Sidekick","file":"side.lua"}],
+            "scripts":[{"file":"first.lua","events":["start"]},{"file":"second.lua","events":["start"],"api_version":2}],
+            "generators":[{"name":"Bay","file":"bay.lua"}]
+        });
+        let consumer = Arc::new(ModPackage::parse(&zip(&[
+            ("mod.json", manifest.to_string().as_bytes()),
+            ("ai.lua", b"local f = require('probe') f('legacy')"),
+            ("side.lua", b"local f = require('probe') f('named')"),
+            ("first.lua", b"local f = require('probe') f('first')"),
+            ("second.lua", b"local f = require('probe') f('second')"),
+            ("bay.lua", b"map.require_version(1) local f = require('probe') f('design') for _,p in ipairs(map.ring(55)) do map.start(p.x,p.y) end"),
+        ])).unwrap());
+        let check = |fail: &str| {
+            let module = format!(
+                "return function(role)\n if role == '{fail}' then\n missing()\n end\n if map then map.log(role) else game.log(role) end\nend"
+            );
+            let provider = ModPackage::parse(&zip(&[
+                (
+                    "mod.json",
+                    br#"{"schema":1,"id":"base","name":"Library","version":"1",
+                    "modules":[{"name":"tools.probe","file":"probe.lua"}],
+                    "exports":{"modules":["tools.probe"]}}"#,
+                ),
+                ("probe.lua", module.as_bytes()),
+            ]))
+            .unwrap();
+            let mut library = ModLibrary::single(Arc::new(provider));
+            library.add(consumer.clone()).unwrap();
+            Selection::resolve(&library).unwrap().run(
+                &mut client(),
+                Options {
+                    ticks: 20,
+                    ..Options::default()
+                },
+            )
+        };
+        let samples = check("none").unwrap();
+        assert_eq!(samples.len(), 2);
+        for role in ["legacy", "named", "first", "second", "design"] {
+            assert!(
+                samples[1].logs.iter().any(|line| line.ends_with(role)),
+                "{role}"
+            );
+        }
+        for (role, label) in [
+            ("legacy", "Lua AI"),
+            ("named", "Sidekick"),
+            ("second", "Gameplay script 2"),
+            ("design", "Bay"),
+        ] {
+            let err = check(role).unwrap_err();
+            assert!(
+                err.contains(label) && err.contains("base:tools.probe line 3"),
+                "{err}"
+            );
         }
     }
 

@@ -183,11 +183,13 @@ Assigning to a handle's fields edits the Lua copy only. All commands queue into 
 
 ### Building commands (`building.*`)
 
+`game.spawn_building` and `building.transform` require a registered building with positive strength. Walls, upgrades and types with `ToTile` are ineligible. An invalid type faults the whole batch. For `game.spawn_building`, each foundation dimension must be 1–512 cells, width × height must be at most 16,384, and every foundation cell must lie in the usable area. An invalid spawn foundation faults the batch. If another object blocks placement when the command runs, only that spawn fails. A transform whose new foundation does not fit leaves the original building intact.
+
 | Call | Effect |
 | --- | --- |
 | `building.set_health(b, hp)` / `building.repair(b, amount)` | Nonlethal HP setter (`1..=max_health`) and repair (`> 0`). |
 | `building.despawn(b)` | Cleanly removes `b` and prunes its tags. |
-| `building.transform(b, new_type)` | Replaces `b` at its top-left cell with non-wall/non-upgrade `new_type`, preserving owner, scaled HP and tags; returns a building token. Safely no-ops if `b` is selling, holds garrisoned/absorbed/bunkered occupants, or the new foundation does not fit. |
+| `building.transform(b, new_type)` | Replaces `b` at its top-left cell with an eligible `new_type`, preserving owner, scaled HP and tags. Returns a building token. Safely no-ops if `b` is selling, holds garrisoned/absorbed/bunkered occupants, or the new foundation does not fit. |
 | `building.set_owner(b, house_id)` | Transfers `b` to `house_id`, detaching mind control and ending unissued route points. |
 | `building.set_tag(b, key, value)` / `clear_tags(b)` / `get_tag(b, key)` | Per-building lifetime tags (same bounds and snapshot-read semantics as `unit.*`). |
 
@@ -210,7 +212,7 @@ Assigning to a handle's fields edits the Lua copy only. All commands queue into 
 | Call | Effect |
 | --- | --- |
 | `game.spawn_unit(type, house_id, x, y [, facing])` | Spawns infantry, vehicle or flying aircraft (airborne at cruise height; rockets and spawner-only aircraft rejected) on usable cell `(x, y)` with `facing` (`0..=255`, default `0`); returns a unit token. |
-| `game.spawn_building(type, house_id, x, y [, instant])` | Spawns a non-wall/non-upgrade building at top-left usable cell `(x, y)`. `instant = true` skips construction buildup; default `false` plays normal buildup. Returns a building token. |
+| `game.spawn_building(type, house_id, x, y [, instant])` | Spawns an eligible building with its top-left cell at `(x, y)`. The foundation must fit the usable area. See Building commands above. `instant = true` skips construction buildup. The default `false` plays normal buildup. Returns a building token. |
 | `game.trigger_weapon(weapon, x, y [, owner])` / `game.trigger_weapon_on(weapon, target [, owner])` | Detonates an ordinary damaging rules `weapon` at cell `(x, y)` or live unit/building `target`. `trigger_weapon_on` also supports `bomb_disarm` weapons (removing a planted bomb without dealing ordinary damage); firer-dependent special warheads (mind control, Ivan bomb, electric assault, parasite, temporal, locomotor seize, airstrike, direct rocker, disguise, missile maker) fault with `Fault::Value`. |
 | `game.trigger_superweapon(name_or_kind, house_id, x, y [, src_x, src_y])` | Triggers a rules superweapon (by name or kind alias: `"nuke"`, `"iron_curtain"`, `"lightning_storm"`, `"chrono_warp"`, `"paradrop"`, `"amer_paradrop"`, `"spy_plane"`, `"force_shield"`, `"psychic_reveal"`, `"genetic_mutator"`, `"psychic_dominator"`). `chrono_warp` requires explicit legal `(src_x, src_y)`. |
 | `game.trigger_paradrop(house_id, x, y [, american])` | Dispatches a paradrop flight at usable cell `(x, y)`. |
@@ -226,14 +228,17 @@ Assigning to a handle's fields edits the Lua copy only. All commands queue into 
 
 ## Keep state and stay within budget
 
-Each batch gets a fresh VM with the shared integer Lua profile. Use local functions, conditionals, `ipairs`, `#`, `//` for integer division and `for i in range(1, 4) do` for an inclusive loop. Use decimal integers and quoted strings. Numeric `for`, floats, `/`, `^` and long bracket strings or comments are rejected. There are no standard libraries, system clock, files, network, `require`, `load` or `print`.
+Each batch gets a fresh VM with the shared integer Lua profile. Use local functions, conditionals, `ipairs`, `#`, `//` for integer division and `for i in range(1, 4) do` for an inclusive loop. Use decimal integers and quoted strings. Numeric `for`, floats, `/`, `^` and long bracket strings or comments are rejected. There are no standard libraries, system clock, files, network, dynamic module loading, `load` or `print`.
 
 ### Persistent `memory` and lifetime tags
 
 * `memory` persists across batches and saves. Top-level keys must be UTF-8 strings (`<= 128` bytes). In **v1** scripts (`api_version` 1), `memory` holds up to **64** flat scalar entries (integers, booleans, or UTF-8 strings `<= 128` bytes). In **v2** scripts (`api_version` 2), values may also be nested tables (with integer or string keys) up to **depth 4**, **256 total keys**, and **16 KiB weighted size**. Cyclic tables, aliased shared table references, functions, host handles/tokens, or replacing the `memory` global itself stop the script with `VmFault::State`.
+* For the v2 `memory` limit of 16 KiB, count both keys and values at every depth. Each integer costs 8 bytes, each boolean 1 byte, and each string 8 bytes plus its UTF-8 length. String keys and values are limited to 128 UTF-8 bytes each. Add 16 bytes per nested table. The root table has no overhead. For example, `memory.score = 1` costs 21 bytes.
 * Per-entity tags (`unit.set_tag` / `building.set_tag`) are capped at **512 tagged objects** globally, **8 tags per object**, **32-byte keys**, and **64-byte string values**. Tags are automatically pruned whenever an object is destroyed, sold or despawned, and migrated across `transform`. Decode-time capacity accounting is conservative for `despawn`: when operating at the 512-object cap and freeing a slot for a newly tagged object in the same batch, call `clear_tags` before `despawn`.
 
 ### Hard budgets and failure isolation
+
+Packaged scripts can use [declared Lua modules](../game/mod-packages.md#lua-modules-and-shared-libraries). A literal `require("math.step")` shares its result within one gameplay batch. All linked code shares the VM and its limits. The 64 KiB limit applies per file, with 256 KiB of source and 32 modules per entry.
 
 * Source: 64 KiB, 16,384 compiled instructions, 2,048 constants, 128 functions.
 * Each invocation has 200,000 units of fuel, an 8 MiB logical Lua heap, 32,768 objects, 4,096 stack slots and a 16 KiB string limit. Prelude initialization is free. Each host query and each `game.order_group` array check costs 500 fuel. Array checks leave the 32 world queries available.
