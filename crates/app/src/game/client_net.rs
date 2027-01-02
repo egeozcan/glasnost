@@ -308,6 +308,24 @@ impl Net {
         }
     }
 
+    /// Start and rejoin must compare precisely the same layout source and inputs.
+    fn game_start(&self, build: &str, s: &crate::game::session::Session, b: &Begin) -> StartInfo {
+        let mut info = StartInfo::for_game(build, &s.play.game, &s.map_id, b.params, b.content);
+        if self.sharing.has_binding() {
+            info.bind_layout_selection(b.setup.option_layout_selected);
+        }
+        // prepare_room_game verified every idle slot against a saved human.
+        if self
+            .sharing
+            .active
+            .as_ref()
+            .is_some_and(|a| a.saved.is_some())
+        {
+            info.slots.clone_from(&b.slots);
+        }
+        info
+    }
+
     fn send(&mut self, m: &ToRelay) {
         self.link.send(lobby_wire::encode(m));
     }
@@ -1233,10 +1251,12 @@ impl Client {
                         self.shell.screen = Screen::Room;
                     }
                 }
-                net.note = None;
                 let changed = net.room.as_ref().map_or(saved.is_some(), |old| {
                     old.seat_revision != v.seat_revision || old.host != v.host || old.you != v.you
                 });
+                if changed || net.confirm_layout.is_none() {
+                    net.note = None;
+                }
                 let confirmed = net.confirm_options(&v);
                 net.room = Some(v);
                 if changed {
@@ -1248,8 +1268,8 @@ impl Client {
                     self.setup_focus = Default::default();
                     self.cancel_game_gesture();
                 }
-                if let Some(values) = confirmed {
-                    self.remember_options(values);
+                if let Some(entry) = confirmed {
+                    self.remember_options(entry);
                 }
             }
             FromRelay::Info(info) => {
@@ -1270,7 +1290,14 @@ impl Client {
             }
             FromRelay::Refused(r) => {
                 let text = r.to_string();
-                if net.pending_options.take().is_some() && self.options_open {
+                // Only this refusal can reject a valid current-revision
+                // option edit. Role, revision and lifetime changes clear
+                // pending state separately. Chat and other requests may
+                // still have replies in flight.
+                if r == Refusal::Bad(lobby_wire::Value::ModOption)
+                    && net.pending_options.take().is_some()
+                    && self.options_open
+                {
                     self.option_note = Some("The room refused that option.".into());
                 }
                 net.confirm_layout = None;
@@ -1519,20 +1546,7 @@ impl Client {
             s.orders_live = false;
             return self.net_resume();
         }
-        let mut info =
-            StartInfo::for_game(&self.build, &s.play.game, &s.map_id, b.params, b.content);
-        if net.sharing.has_binding() {
-            info.bind_layout_selection(b.setup.option_layout_selected);
-        }
-        // prepare_room_game verified every idle slot against a saved human.
-        if net
-            .sharing
-            .active
-            .as_ref()
-            .is_some_and(|a| a.saved.is_some())
-        {
-            info.slots.clone_from(&b.slots);
-        }
+        let info = net.game_start(&self.build, s, b);
         let cfg = Config::new(net_period_ms(s.speed) as u32);
         let evidence = Evidence::new(&self.build, &info, b.you, &s.play.game);
         match Lockstep::new(cfg, info, b.you, now) {
@@ -1580,20 +1594,7 @@ impl Client {
         if net.early_lost {
             return self.net_lost("Too much of the game went on while it was being sent");
         }
-        let mut info =
-            StartInfo::for_game(&self.build, &s.play.game, &s.map_id, b.params, b.content);
-        if net.sharing.has_binding() {
-            info.bind_layout_selection(b.setup.option_layout_selected);
-        }
-        // prepare_room_game verified every idle slot against a saved human.
-        if net
-            .sharing
-            .active
-            .as_ref()
-            .is_some_and(|a| a.saved.is_some())
-        {
-            info.slots.clone_from(&b.slots);
-        }
+        let info = net.game_start(&self.build, s, b);
         let me = b.you;
         let base = net
             .sharing

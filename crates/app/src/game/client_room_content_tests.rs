@@ -28,17 +28,24 @@ fn player(relay: &Relay, name: &str, package: Option<&[u8]>) -> Client {
 }
 
 fn example() -> Vec<u8> {
+    water(false)
+}
+
+fn water(options: bool) -> Vec<u8> {
     let mut extra = vec![0; 320_000];
     Fake(321).fill(&mut extra);
-    let z = zip(&[
-        (
-            "mod.json",
-            br#"{"schema":1,"name":"High Water","ai":"bot.lua",
+    let mut manifest = serde_json::json!({"schema":1,"name":"High Water","ai":"bot.lua",
             "maps":[{"name":"Lagoon","file":"a.map"}],
             "rules":["patch.jsonc"],
             "scripts":[{"file":"effect.lua","events":["start"],"units":true},
-                       {"file":"check.lua","every":1,"units":true}]}"#,
-        ),
+                       {"file":"check.lua","every":1,"units":true}]});
+    if options {
+        manifest["options"] = serde_json::json!([
+            {"key":"tide","type":"bool","label":"High tide","default":false}
+        ]);
+    }
+    let z = zip(&[
+        ("mod.json", manifest.to_string().as_bytes()),
         (
             "patch.jsonc",
             br#"{"schema":1,"mode":"patch","sim":{

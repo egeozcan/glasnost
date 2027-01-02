@@ -167,7 +167,9 @@ impl Client {
             self.scroll_screen(if key == Key::PageUp { -step } else { step });
         } else if let Some(nav) = self.nav_of(key) {
             let hit = self.setup_focus.nav(&self.setup_targets, nav);
-            self.scroll_focus_into_view(self.setup_focus.rect(&self.setup_targets));
+            if self.setup_focus.at != Some(SetupHit::OptionsDone) {
+                self.scroll_focus_into_view(self.setup_focus.rect(&self.setup_targets));
+            }
             if let Some(hit) = hit
                 && self.setup_targets.rect_of(&hit).is_some()
             {
@@ -225,7 +227,11 @@ impl Client {
                 .net
                 .as_ref()
                 .and_then(|n| n.sharing.package())
-                .is_some_and(|p| std::ptr::eq(p, package))
+                .is_some_and(|p| {
+                    p.option_packages()
+                        .map(std::ptr::from_ref)
+                        .eq(package.option_packages().map(std::ptr::from_ref))
+                })
         {
             return;
         }

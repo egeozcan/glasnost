@@ -225,19 +225,24 @@ async function sharedMod() {
   await guest.mouse.click(825, 630);
   await waitState(host, "lobby 2 1 0");
   if (options) {
-    // The host's first two focus stops are map selection and Mod options.
-    for (const key of ["ArrowDown", "ArrowDown", "Enter"]) await host.keyboard.press(key);
-    await waitState(host, "mod-options");
+    // Invite and Ready can both leave keyboard focus behind. Use the
+    // rendered button location, as for the saved-room controls below.
+    async function openOptions(page) {
+      await frames(page);
+      const target = await page.evaluate(() => JSON.parse(document.body.dataset.glasnostFiles).modOptions);
+      assert.ok(target, "Mod options button is unavailable");
+      await page.mouse.click(...target);
+      await waitState(page, "mod-options");
+    }
+    await openOptions(host);
     // Work backwards from Done past the last Reset to the enum.
     for (const key of ["ArrowUp", "ArrowUp", "ArrowUp", "ArrowRight"])
       await host.keyboard.press(key);
     await waitState(guest, "lobby 2 0 0");
     await host.keyboard.press("Escape");
     await waitState(host, "lobby 2 0 0");
-    // A changed revision resets guest focus. Guests cannot edit any value.
-    await guest.keyboard.press("ArrowDown");
-    await guest.keyboard.press("Enter");
-    await waitState(guest, "mod-options");
+    // Done is the only keyboard stop for a guest.
+    await openOptions(guest);
     await shot(guest, "mod-options");
     await guest.keyboard.press("ArrowDown");
     await guest.keyboard.press("Enter");

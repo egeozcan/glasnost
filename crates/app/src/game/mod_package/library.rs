@@ -1041,6 +1041,14 @@ impl ModSet {
         &self.scripts
     }
 
+    /// Settings need the verified archive identities of the option owners.
+    pub(crate) fn option_packages(&self) -> impl Iterator<Item = &ModPackage> {
+        self.packages
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(|package| !package.options().is_empty())
+    }
+
     /// Options in package load order and then manifest declaration order.
     pub fn options(&self) -> &[ModOption] {
         &self.options.declarations

@@ -2,8 +2,7 @@
 //! menu or the game's options menu, stepping values, rebinding keys, and
 //! keeping the relay address last used. Nothing here reaches the simulation.
 
-use super::{Client, Key, ModSet};
-use crate::game::mod_package::ModPackage;
+use super::{Client, Key};
 use crate::settings::{
     self, ACTIONS, Action, BindError, FIXED_KEYS, KEYBOARD_KEYS, Settings, SpriteFilter,
 };
@@ -19,16 +18,6 @@ const XBRZ_NEXT_GAME: &str = "xBRZ 2x upscaling changes from the next game on.";
 
 /// The note when a sprite filter is chosen but the picture is drawn at 1x.
 const FILTER_NEEDS_SCALE: &str = "Sprite filters show at a display scale of 2x or more.";
-
-impl ModSet {
-    /// Settings need the verified archive identities of the option owners.
-    pub(crate) fn option_packages(&self) -> impl Iterator<Item = &ModPackage> {
-        self.packages
-            .iter()
-            .map(AsRef::as_ref)
-            .filter(|package| !package.options().is_empty())
-    }
-}
 
 impl Client {
     /// Shows the settings screen; `from_game` returns to the paused game.
@@ -297,7 +286,7 @@ fn label(a: Action) -> &'static str {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
-    use crate::game::mod_package::{ModLibrary, tests::zip};
+    use crate::game::mod_package::{ModLibrary, ModPackage, ModSet, tests::zip};
     use glasnost_sim::mod_options::{ModOptions, Value};
     use serde_json::json;
     use std::sync::Arc;
@@ -391,6 +380,44 @@ mod tests {
         assert_eq!(written.matches("\"new-dawn\"").count(), 2);
         assert!(!written.contains("\"mod30\""));
         assert!(written.contains("\"mod29\""));
+    }
+
+    #[test]
+    fn editing_a_second_enabled_mod_never_evicts_the_first() {
+        let first = package("v1", "Original");
+        let mut settings = Settings::default();
+        let mut previous = first.option_defaults();
+        previous
+            .set("new-dawn", "waves", Value::Bool(true))
+            .unwrap();
+        settings.mod_options.remember(&first, &previous);
+        let mut full = String::new();
+        for i in 0..31 {
+            let row = json!([1,format!("mod{i}"),null,"ab".repeat(32),[["a",{"Bool":true}]]]);
+            full.push_str(&format!("mod.options={row}\n"));
+        }
+        full.push_str(&settings.to_text());
+        let mut loaded = Settings::from_text(&full);
+        let second = zip(&[(
+            "mod.json",
+            br#"{"schema":1,"name":"Sky","options":[
+            {"key":"rain","label":"Rain","type":"bool","default":false}
+        ]}"#,
+        )]);
+        let mut library = ModLibrary::single(first.packages[0].clone());
+        library
+            .add(Arc::new(ModPackage::parse(&second).unwrap()))
+            .unwrap();
+        let both = library.resolve().unwrap().unwrap();
+        let mut values = loaded.mod_options.resolve(&both);
+        values.set("sky", "rain", Value::Bool(true)).unwrap();
+        loaded.mod_options.remember(&both, &values);
+        let text = loaded.to_text();
+        assert_eq!(text.matches("mod.options=").count(), 32);
+        assert_eq!(
+            Settings::from_text(&text).mod_options.resolve(&both),
+            values
+        );
     }
 
     #[test]

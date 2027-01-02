@@ -504,7 +504,7 @@ fn label(name: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 
-fn valid_version(s: &str) -> bool {
+pub(crate) fn valid_version(s: &str) -> bool {
     let bytes = s.as_bytes();
     (1..=32).contains(&bytes.len())
         && bytes[0].is_ascii_alphanumeric()

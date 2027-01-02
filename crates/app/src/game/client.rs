@@ -2236,7 +2236,9 @@ impl Client {
                 // Input can arrive before the next frame. Invalidate the
                 // moving targets now, keeping the focus order for Tab.
                 if self.options_open {
-                    self.setup_targets.list.clear();
+                    self.setup_targets
+                        .list
+                        .retain(|(_, hit)| *hit == SetupHit::OptionsDone);
                 } else if self.remote_review.is_some() {
                     self.menu_targets.list.clear();
                 } else if self.editor.is_some() {

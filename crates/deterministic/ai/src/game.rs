@@ -1052,7 +1052,24 @@ impl Game {
         rules: Arc<SimRules>,
         catalogue: Arc<TileCatalogue>,
     ) -> Result<Self, SaveError> {
-        Self::load_with_lua(bytes, rules, catalogue, None)
+        // Script-free diagnostics, including desync bundles, do not have a
+        // live room to supply the mode. Accept either recorded mode here,
+        // checking it against the world. Room restore still requires the
+        // independently verified opening and its exact options.
+        let saved = SavedGame::decode(bytes)?;
+        let network =
+            !saved.0.replay.mod_options.is_empty() && saved.0.replay.setup.skirmish.network;
+        Self::load_selected(
+            saved,
+            rules,
+            catalogue,
+            LuaSupply::Explicit {
+                default: None,
+                named: &[],
+            },
+            &[],
+            network,
+        )
     }
 
     /// Load with the local strategy used at game start. A save supplies
@@ -1107,7 +1124,7 @@ impl Game {
         network: bool,
     ) -> Result<Self, SaveError> {
         Self::load_selected(
-            bytes,
+            SavedGame::decode(bytes)?,
             rules,
             catalogue,
             LuaSupply::Explicit {
@@ -1187,7 +1204,7 @@ impl Game {
         }
         let scripts = self.gameplay.as_ref().map_or(&[][..], |s| s.programs());
         let game = Self::load_selected(
-            bytes,
+            SavedGame::decode(bytes)?,
             self.world.rules_arc(),
             catalogue,
             LuaSupply::FromSeats(&self.seats),
@@ -1213,14 +1230,13 @@ impl Game {
     }
 
     fn load_selected(
-        bytes: &[u8],
+        (s, tail): (SavedGame<'_>, &[u8]),
         rules: Arc<SimRules>,
         catalogue: Arc<TileCatalogue>,
         lua_supply: LuaSupply<'_>,
         scripts: &[gameplay::Program],
         network: bool,
     ) -> Result<Self, SaveError> {
-        let (s, tail) = SavedGame::decode(bytes)?;
         let gameplay = match s.version {
             GAME_FORMAT_VERSION if scripts.is_empty() => None,
             SCRIPTED_FORMAT | SCRIPTED_EXT_FORMAT if !scripts.is_empty() => {

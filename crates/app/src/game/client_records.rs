@@ -948,8 +948,19 @@ impl Client {
                 (format!("{h:?}"), [r.x + r.w / 2, r.y + r.h / 2])
             })
             .collect::<std::collections::BTreeMap<_, _>>();
+        let mod_options = if self.shell.screen == Screen::Room && !self.options_open {
+            self.setup_targets
+                .rect_of(&super::SetupHit::ModOptions)
+                .map(|r| {
+                    let r = self.ui_scale().rect(r);
+                    [r.x + r.w / 2, r.y + r.h / 2]
+                })
+        } else {
+            None
+        };
         serde_json::json!({
             "state": state,
+            "modOptions":mod_options,
             "wasmBytes": wasm_bytes,
             "tick": s.map(|s|s.play.game.replay().ticks),
             "end": viewer.map(|v|v.end()),

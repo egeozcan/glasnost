@@ -116,6 +116,13 @@ fn send_edit(c: &mut Client, w: &Shared, room: &mut Room, hit: SetupHit) {
     let [ToRelay::Edit(edit)] = sent.as_slice() else {
         panic!("{sent:?}")
     };
+    if matches!(edit, Edit::ModOption { .. }) {
+        // An older request may be refused between send and confirmation.
+        tell(
+            w,
+            &FromRelay::Refused(glasnost_net::lobby::Refusal::ChatTooFast),
+        );
+    }
     room.edit(member(0), edit).unwrap();
     tell(w, &FromRelay::Room(room.view(member(0))));
     c.update(c.clock + 1);
@@ -160,7 +167,12 @@ fn confirmed_host_edits_clear_guest_gestures_and_freeze_the_same_values_on_both_
         );
         guest.room_press(SetupHit::OptionEdit(0, 1));
         assert!(take_sent(&gw).0.is_empty());
-        choose(&mut guest, SetupHit::OptionsDone, false);
+        guest.resize((320, 180));
+        let _ = guest.frame();
+        guest.key(Key::Tab, true);
+        guest.key(Key::Enter, true);
+        assert!(!guest.options_open);
+        guest.resize((1024, 768));
         choose(&mut host, SetupHit::ModOptions, false);
         for (index, touch) in [(0, false), (1, true), (2, false)] {
             let v = room.view(member(1));
@@ -266,5 +278,78 @@ fn switching_back_to_a_generated_alias_needs_confirmation_and_restores_its_input
         assert!(room.info().option_layout_selected);
         assert_eq!(room.view(member(0)).setup.mod_options, original);
         assert_ne!(preferences(&host), original);
+    });
+}
+
+#[test]
+fn the_room_cannot_omit_options_change_them_silently_or_exceed_the_local_domain() {
+    on_stack(|| {
+        for (replacement, advance) in [(None, true), (Some(20), false), (Some(12), true)] {
+            let mut host = local();
+            let (room, w) = create(&mut host, false);
+            let accepted = preferences(&host);
+            let mut view = room.view(member(0));
+            if let Some(n) = replacement {
+                view.setup
+                    .mod_options
+                    .set("tide", "tickets", Value::Int(n))
+                    .unwrap();
+            } else {
+                view.setup.mod_options = ModOptions::default();
+            }
+            if advance {
+                view.seat_revision += 1;
+            }
+            tell(&w, &FromRelay::Room(view));
+            host.update(200);
+            assert!(host.room().is_none() && host.net_status.1);
+            assert_eq!(preferences(&host), accepted);
+        }
+    });
+}
+
+#[test]
+fn an_option_ticket_refuses_an_optionless_reconnect_before_loading() {
+    on_stack(|| {
+        let (offer, z) = example();
+        let mut b = begins(&["A", "B"], 5).remove(1);
+        let mut r = rejoin_entry(1);
+        r.content = Some(offer.id);
+        r.ticket = b.ticket;
+        r.options_digest = Some([41; 32]);
+        let mut c = mounted_guest();
+        c.settings.rejoin = Some(r.clone());
+        c.net_menu(NetHit::Reconnect);
+        let w = last_wire();
+        take_sent(&w);
+        let mut playing = ready_room(&["A", "B"]).0.info();
+        playing.offer = Some(offer.clone());
+        playing.playing = true;
+        playing
+            .rules_hash
+            .clone_from(&c.install.as_ref().unwrap().rules_hash);
+        tell(&w, &FromRelay::Info(playing.clone()));
+        c.update(100);
+        assert!(matches!(
+            take_sent(&w).0.as_slice(),
+            [ToRelay::Fetch { .. }]
+        ));
+        tell(&w, &chunk(&offer, z));
+        c.update(200);
+        run_start(&mut c);
+        assert!(matches!(take_sent(&w).0.as_slice(), [ToRelay::Peek { .. }]));
+        b.content = r.content;
+        b.rules_hash.clone_from(&playing.rules_hash);
+        tell(&w, &FromRelay::Info(playing));
+        c.update(250);
+        assert!(matches!(
+            take_sent(&w).0.as_slice(),
+            [ToRelay::Rejoin { .. }]
+        ));
+        tell(&w, &FromRelay::Rejoined(b));
+        c.update(300);
+        failed(&c);
+        assert!(c.job.is_none());
+        assert_eq!(c.settings.rejoin, Some(r));
     });
 }

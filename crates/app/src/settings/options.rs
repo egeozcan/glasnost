@@ -2,7 +2,7 @@
 //! `[format, effective_id, manifest_version_or_null, zip_sha256, [[key, value], ...]]`.
 //! Rows are newest first. Only the exact verified ZIP supplies the domains.
 
-use crate::game::mod_package::{ModPackage, ModSet};
+use crate::game::mod_package::{ModPackage, ModSet, valid_version};
 use glasnost_sim::mod_options::{
     MAX_PER_MOD, ModOptions, Value, valid_choice_id, valid_key, valid_mod_id,
 };
@@ -36,14 +36,6 @@ impl Identity {
 struct Row {
     owner: Identity,
     values: Vec<(String, Value)>,
-}
-
-// The schema 1 version is an opaque token. Preserve case and punctuation.
-fn valid_version(s: &str) -> bool {
-    (1..=32).contains(&s.len())
-        && s.as_bytes()[0].is_ascii_alphanumeric()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".+_-".contains(&b))
 }
 
 impl Row {
@@ -181,7 +173,20 @@ impl OptionPreferences {
                 row.values = entries;
             }
         }
-        self.0.truncate(MAX_ROWS);
+        // The active set has at most MAX_OPTIONS owners. Never let a change
+        // in one of them reset a different active choice (or invalidate a
+        // generated layout) merely because the latter was edited long ago.
+        if self.0.len() > MAX_ROWS {
+            let active: Vec<_> = set.option_packages().map(Identity::of).collect();
+            while self.0.len() > MAX_ROWS {
+                let inactive = self
+                    .0
+                    .iter()
+                    .rposition(|row| !active.contains(&row.owner))
+                    .expect("active owners fit the preference budget");
+                self.0.remove(inactive);
+            }
+        }
     }
 
     pub(super) fn write_to(&self, text: &mut String) {
