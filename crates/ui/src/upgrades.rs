@@ -104,16 +104,17 @@ pub fn notice_area(map: Rect, countdowns: Rect, targets: &Targets<HudHit>) -> Op
                 .unwrap_or(badge);
             (panel.y, badge.right().max(panel.right()))
         });
-    let mod_hud = crate::mod_hud::bounds(targets);
-    if mod_action.is_none() && upgrade.is_none() && mod_hud.is_none() {
+    let mod_hud_panel = targets.rect_of(&HudHit::ModHud(crate::mod_hud::Control::Panel));
+    let mod_hud_comms = crate::mod_hud::comms_bounds(targets);
+    if mod_action.is_none()
+        && upgrade.is_none()
+        && mod_hud_panel.is_none()
+        && mod_hud_comms.is_none()
+    {
         return None;
     }
 
-    let hud_bottom_left =
-        mod_hud.filter(|r| r.centre().x <= map.centre().x && r.centre().y >= map.centre().y);
-    let hud_right = mod_hud.filter(|r| r.centre().x > map.centre().x);
-    let hud_top_left =
-        mod_hud.filter(|r| r.centre().x <= map.centre().x && r.centre().y < map.centre().y);
+    let hud_rects: [Option<Rect>; 2] = [mod_hud_panel, mod_hud_comms];
 
     let mut bl: Option<(i32, i32)> = None;
     let mut add_bl = |top: i32, right: i32| {
@@ -128,8 +129,10 @@ pub fn notice_area(map: Rect, countdowns: Rect, targets: &Targets<HudHit>) -> Op
     if let Some((top, right)) = upgrade {
         add_bl(top, right);
     }
-    if let Some(panel) = hud_bottom_left {
-        add_bl(panel.y, panel.right());
+    for panel in hud_rects.into_iter().flatten() {
+        if panel.centre().x <= map.centre().x && panel.centre().y >= map.centre().y {
+            add_bl(panel.y, panel.right());
+        }
     }
 
     let mut space = if let Some((top, right)) = bl {
@@ -149,27 +152,35 @@ pub fn notice_area(map: Rect, countdowns: Rect, targets: &Targets<HudHit>) -> Op
         s
     };
 
-    if let Some(hr) = hud_right
-        && !space.intersect(&hr).is_empty()
+    for hr in hud_rects
+        .into_iter()
+        .flatten()
+        .filter(|r| r.centre().x > map.centre().x)
     {
-        let left_w = (hr.x - 4 - space.x).max(0);
-        let below_y = hr.bottom() + 4;
-        let below_h = space.bottom() - below_y;
-        if left_w >= MIN_PANEL_WIDTH || below_h < 30 {
-            space.w = space.w.min(left_w);
-        } else {
-            space.y = below_y;
-            space.h = below_h;
+        if !space.intersect(&hr).is_empty() {
+            let left_w = (hr.x - 4 - space.x).max(0);
+            let below_y = hr.bottom() + 4;
+            let below_h = space.bottom() - below_y;
+            if left_w >= MIN_PANEL_WIDTH || below_h < 30 {
+                space.w = space.w.min(left_w);
+            } else {
+                space.y = below_y;
+                space.h = below_h;
+            }
         }
     }
 
-    if let Some(htl) = hud_top_left
-        && !space.intersect(&htl).is_empty()
+    for htl in hud_rects
+        .into_iter()
+        .flatten()
+        .filter(|r| r.centre().x <= map.centre().x && r.centre().y < map.centre().y)
     {
-        let below_y = htl.bottom() + 4;
-        let below_h = (space.bottom() - below_y).max(0);
-        space.y = below_y;
-        space.h = below_h;
+        if !space.intersect(&htl).is_empty() {
+            let below_y = htl.bottom() + 4;
+            let below_h = (space.bottom() - below_y).max(0);
+            space.y = below_y;
+            space.h = below_h;
+        }
     }
 
     Some(space)

@@ -52,6 +52,8 @@ pub struct Dialog {
     pub has_options: bool,
     /// A verified game from disk, including the public player names and orders.
     pub saved: Option<SavedGame>,
+    /// Optional bound co-op campaign mission summary (disables private hosting).
+    pub mission_summary: Option<String>,
     /// Only the enabled packages.
     pub mods: Vec<ShareMod>,
     /// Optional accepted map size in bytes.
@@ -64,7 +66,7 @@ impl Dialog {
     fn actions(&self) -> Vec<(NetHit, &'static str)> {
         let mut actions = Vec::new();
         match self.stage {
-            Stage::Host if self.saved.is_some() => {
+            Stage::Host if self.saved.is_some() || self.mission_summary.is_some() => {
                 actions.push((
                     NetHit::Share {
                         layout: self.layout > 0,
@@ -155,6 +157,14 @@ impl Dialog {
                 "JOIN A SAVED GAME",
                 "Only accept files from a host you trust. Your game checks the save and uses these files for this room only. It can send them to others in the room.",
             ),
+            Stage::Host if self.mission_summary.is_some() => (
+                "HOST A CO-OP MISSION",
+                "Guests receive every listed ZIP in full, including campaign scripts, maps, art and audio. Share only files you can distribute. Private hosting is not available for co-op missions.",
+            ),
+            Stage::Offer if self.mission_summary.is_some() => (
+                "JOIN A CO-OP MISSION",
+                "Only accept files from a host you trust. Your game checks the campaign archive and shows the verified briefing before you ready up, and uses these files for this room only.",
+            ),
             Stage::Host if !self.mods.is_empty() => (
                 "HOST A MODDED ROOM",
                 "Share only files you can distribute. Guests receive every listed ZIP in full, including extra files. Without sharing, everyone needs matching local rules and only installed maps are available.",
@@ -185,6 +195,13 @@ impl Dialog {
         let mut total = self.layout;
         let mut next = 1;
         if progress.is_none() {
+            if let Some(mission) = &self.mission_summary {
+                details.push((mission.clone(), colour::TEXT));
+                details.push((
+                    "Campaign mission script runs for this bound mission only.".into(),
+                    colour::ACCENT,
+                ));
+            }
             if let Some(s) = &self.saved {
                 details.push((format!("{}   /   Tick {}", s.map, s.tick), colour::TEXT));
                 details.push((format!("Save   {}", file_size(s.bytes)), colour::ACCENT));
@@ -257,8 +274,19 @@ impl Dialog {
             }
             if next > 1 && self.saved.as_ref().is_none_or(|s| s.scripts) {
                 details.push(("Gameplay Lua affects all sides.".to_owned(), colour::ACCENT));
+                if self.mission_summary.is_none() {
+                    details.push((
+                        "Declared gameplay scripts may include campaign-only code (exact breakdown shown once verified)."
+                            .to_owned(),
+                        colour::TEXT,
+                    ));
+                }
             }
-            if self.stage == Stage::Host && self.has_options && self.saved.is_none() {
+            if self.stage == Stage::Host
+                && self.has_options
+                && self.saved.is_none()
+                && self.mission_summary.is_none()
+            {
                 details.push((
                     "Hosting without sharing turns off mod options and mod scripts.".into(),
                     colour::ACCENT,
@@ -285,6 +313,7 @@ mod tests {
         let mut dialog = Dialog {
             has_options: true,
             saved: None,
+            mission_summary: None,
             mods: vec![ShareMod {
                 name: "Dunes".into(),
                 zip: 512,
@@ -358,6 +387,7 @@ mod tests {
             let dialog = Dialog {
                 has_options: false,
                 saved: None,
+                mission_summary: None,
                 mods: vec![ShareMod {
                     name: name.into(),
                     zip: 1024,
@@ -386,6 +416,7 @@ mod tests {
         let mut d = Dialog {
             has_options: false,
             saved: None,
+            mission_summary: None,
             mods: vec![ShareMod {
                 name: "W".repeat(32),
                 zip: 64 * 1024 * 1024,
@@ -427,5 +458,59 @@ mod tests {
         assert_eq!(file_size(42), "42 B");
         assert_eq!(file_size(1536), "1.5 KiB");
         assert_eq!(file_size(64 * 1024 * 1024), "64.0 MiB");
+    }
+
+    #[test]
+    fn coop_mission_host_omits_private_and_discloses_mission_and_generic_scripts() {
+        let host = Dialog {
+            has_options: false,
+            saved: None,
+            mission_summary: Some(
+                "Co-op mission: Northern Front - Twin Bridges (2P, map: Bridges)".into(),
+            ),
+            mods: vec![ShareMod {
+                name: "Northern Front".into(),
+                zip: 2048,
+                gameplay: 1,
+                ai: false,
+                generators: false,
+            }],
+            layout: 0,
+            stage: Stage::Host,
+        };
+        let (draw, targets, _) = host.view((640, 680), SafeArea::default(), None, 0);
+        let text = draw.texts().concat();
+        assert!(text.contains("HOST A CO-OP MISSION"), "{text}");
+        assert!(
+            text.contains("Co-op mission: Northern Front - Twin Bridges (2P, map: Bridges)"),
+            "{text}"
+        );
+        assert!(targets.rect_of(&NetHit::Share { layout: false }).is_some());
+        assert!(targets.rect_of(&NetHit::Back).is_some());
+        assert!(
+            targets.rect_of(&NetHit::Private).is_none(),
+            "co-op mission host dialog must omit dead Host without sharing button"
+        );
+
+        let generic = Dialog {
+            has_options: false,
+            saved: None,
+            mission_summary: None,
+            mods: vec![ShareMod {
+                name: "Mixed Pack".into(),
+                zip: 2048,
+                gameplay: 2,
+                ai: false,
+                generators: false,
+            }],
+            layout: 0,
+            stage: Stage::Offer,
+        };
+        let (gdraw, ..) = generic.view((640, 680), SafeArea::default(), None, 0);
+        let gtext = gdraw.texts().concat();
+        assert!(
+            gtext.contains("Declared gameplay scripts may include campaign-only code"),
+            "{gtext}"
+        );
     }
 }

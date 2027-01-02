@@ -27,10 +27,16 @@ pub struct SavedSeats<'a> {
     pub idle: [bool; MAX_SLOTS],
     /// Member chosen for a host reassignment.
     pub selected: Option<usize>,
+    /// True for campaign mission saves where human seats are fixed and
+    /// `Move`, `Swap`, `Claim`, and `Set idle` controls are disabled (`#631`).
+    pub locked_mission_seats: bool,
 }
 
 impl SavedSeats<'_> {
     fn actions(&self, row: usize) -> Vec<(SetupHit, &'static str)> {
+        if self.locked_mission_seats {
+            return Vec::new();
+        }
         let f = self.room;
         let occupied = f.names[row].is_some();
         let mut actions = Vec::new();
@@ -104,7 +110,13 @@ impl SavedSeats<'_> {
             .unwrap_or_default();
         let footer = panel.bottom() - btn_h - 16 - 13 * note.len() as i32;
         let viewport = Rect::new(x, top, w, (footer - top).max(1));
-        let hint = if self.selected.is_some() {
+        let hint = if self.locked_mission_seats {
+            if frame.host {
+                "Mission seats are fixed. Wait for all players to join and choose Ready before resuming."
+            } else {
+                "Mission seats are fixed. Choose Ready when you are ready to resume."
+            }
+        } else if self.selected.is_some() {
             "Choose a destination. Swap exchanges the two players. Cancel keeps the current seats."
         } else if frame.host {
             "Wait for players, move them, or set empty armies idle. Idle armies stay in the game and receive no orders."
@@ -195,7 +207,11 @@ impl SavedSeats<'_> {
             } else {
                 colour::TEXT
             };
-            let text_w = if narrow { w - 22 } else { w - 206 };
+            let text_w = if narrow || self.locked_mission_seats {
+                w - 22
+            } else {
+                w - 206
+            };
             let player = name.unwrap_or("No player");
             let title = if ai {
                 status.into()
@@ -283,7 +299,7 @@ impl SavedSeats<'_> {
             t.push(invite, SetupHit::Invite);
         }
         let go = button(n - 1);
-        let enabled = frame.go_enabled && self.selected.is_none();
+        let enabled = frame.go_enabled && (self.locked_mission_seats || self.selected.is_none());
         widget::button_primary(&mut d, go, &frame.go, hot(go), enabled, 1);
         if enabled {
             t.push(go, SetupHit::Start_);

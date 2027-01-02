@@ -146,8 +146,18 @@ pub struct Contents {
     pub options: bool,
     /// One or more rule changes.
     pub rules: bool,
-    /// Number of gameplay programs.
+    /// Number of gameplay programs (ordinary + campaign mission scripts).
     pub gameplay: usize,
+    /// Number of ordinary (non-mission) gameplay scripts.
+    pub ordinary_scripts: usize,
+    /// Number of campaign mission controller scripts (`mission: true`).
+    pub campaign_scripts: usize,
+    /// Total campaign missions declared in this archive or active set.
+    pub campaign_missions: usize,
+    /// Number of solo campaign missions.
+    pub campaign_solo: usize,
+    /// Number of co-op campaign missions.
+    pub campaign_coop: usize,
     /// A Lua opponent.
     pub ai: bool,
     /// Playable layouts.
@@ -174,6 +184,11 @@ impl Contents {
         self.options |= row.options;
         self.rules |= row.rules;
         self.gameplay += row.gameplay;
+        self.ordinary_scripts += row.ordinary_scripts;
+        self.campaign_scripts += row.campaign_scripts;
+        self.campaign_missions += row.campaign_missions;
+        self.campaign_solo += row.campaign_solo;
+        self.campaign_coop += row.campaign_coop;
         self.ai |= row.ai;
         self.maps |= row.maps;
         self.generators |= row.generators;
@@ -187,16 +202,55 @@ impl Contents {
 
     /// Only enabled rows get global gameplay script numbers.
     pub fn summary(self, first: Option<usize>) -> String {
-        let gameplay = first
-            .filter(|_| self.gameplay > 0)
-            .map(|n| script_range(n, self.gameplay));
+        let campaign = if self.campaign_missions > 0 {
+            let mut modes = Vec::new();
+            if self.campaign_solo > 0 {
+                modes.push(format!("{} solo", self.campaign_solo));
+            }
+            if self.campaign_coop > 0 {
+                modes.push(format!("{} co-op", self.campaign_coop));
+            }
+            let unit = if self.campaign_missions == 1 {
+                "mission"
+            } else {
+                "missions"
+            };
+            if modes.is_empty() {
+                Some(format!("Campaign ({} {unit})", self.campaign_missions))
+            } else {
+                Some(format!(
+                    "Campaign ({} {unit}: {})",
+                    self.campaign_missions,
+                    modes.join(", ")
+                ))
+            }
+        } else {
+            None
+        };
+        let gameplay = if self.gameplay > 0 {
+            let base = first
+                .map(|n| script_range(n, self.gameplay))
+                .unwrap_or_else(|| "Gameplay Lua".to_owned());
+            if self.campaign_scripts > 0 {
+                if self.ordinary_scripts > 0 {
+                    Some(format!(
+                        "{base} ({} ordinary, {} campaign)",
+                        self.ordinary_scripts, self.campaign_scripts
+                    ))
+                } else {
+                    Some(format!("{base} ({} campaign)", self.campaign_scripts))
+                }
+            } else {
+                Some(base)
+            }
+        } else {
+            None
+        };
         [
             ("Rules", self.rules),
             ("Options", self.options),
-            (
-                gameplay.as_deref().unwrap_or("Gameplay Lua"),
-                self.gameplay > 0,
-            ),
+            (campaign.as_deref().unwrap_or(""), campaign.is_some()),
+            (gameplay.as_deref().unwrap_or(""), gameplay.is_some()),
             ("Lua AI", self.ai),
             ("Maps", self.maps),
             ("Generators", self.generators),
@@ -481,6 +535,16 @@ impl Manager<'_> {
                 .any(|m| m.enabled && m.contents.gameplay > 0)
             {
                 intro.push(("Gameplay Lua affects all sides.", colour::ACCENT));
+            }
+            if self
+                .items
+                .iter()
+                .any(|m| m.enabled && m.contents.campaign_scripts > 0)
+            {
+                intro.push((
+                    "Campaign scripts run only during their bound campaign missions.",
+                    colour::ACCENT,
+                ));
             }
             if count == self.capacity {
                 intro.push(("List full. Remove a mod to add another.", colour::ACCENT));
@@ -1106,6 +1170,7 @@ mod tests {
         let share = Dialog {
             has_options: false,
             saved: None,
+            mission_summary: None,
             mods: m
                 .items
                 .iter()
@@ -1172,6 +1237,7 @@ mod tests {
             let consent = Dialog {
                 has_options: false,
                 saved: None,
+                mission_summary: None,
                 mods: names
                     .iter()
                     .map(|name| ShareMod {
@@ -1644,5 +1710,67 @@ mod tests {
             );
             assert!(!text.contains("Change failed"), "{size:?} {text}");
         }
+    }
+
+    #[test]
+    fn campaign_contents_disclose_missions_and_script_breakdown() {
+        let mut total = Contents::default();
+        let row = Contents {
+            rules: true,
+            gameplay: 2,
+            ordinary_scripts: 1,
+            campaign_scripts: 1,
+            campaign_missions: 2,
+            campaign_solo: 1,
+            campaign_coop: 1,
+            maps: true,
+            ..Contents::default()
+        };
+        total.include(row);
+        assert_eq!(
+            total.summary(Some(1)),
+            "Rules / Campaign (2 missions: 1 solo, 1 co-op) / Gameplay #1-2 (1 ordinary, 1 campaign) / Maps"
+        );
+        let m = Manager {
+            bundled: None,
+            items: vec![Item {
+                name: "Northern Front",
+                version: Some("1.0"),
+                author: None,
+                description: None,
+                target: None,
+                libraries: vec![],
+                contents: row,
+                bytes: 4096,
+                enabled: true,
+                reloadable: false,
+            }],
+            capacity: 8,
+            max_active: 8,
+            profiles: Vec::new(),
+            active_profile: None,
+            profile_capacity: 16,
+            pending: false,
+            reset: false,
+            preview: Ok(&[]),
+            error: None,
+            notice: None,
+            busy: false,
+            can_sort: false,
+        };
+        let (draw, ..) = m.view((960, 600), inset(), None, 0, None);
+        let text = draw.texts().concat();
+        assert!(
+            text.contains("Campaign (2 missions: 1 solo, 1 co-op)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Gameplay #1-2 (1 ordinary, 1 campaign)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Campaign scripts run only during their bound campaign missions."),
+            "{text}"
+        );
     }
 }
