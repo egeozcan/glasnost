@@ -1049,6 +1049,15 @@ impl ModSet {
             .filter(|package| !package.options().is_empty())
     }
 
+    /// Did the room inherit these option owners from the local selection?
+    /// Sharing may project the list, but a separately loaded ZIP (even one
+    /// with identical bytes) must not grant ownership of local preferences.
+    pub(in crate::game) fn shares_option_owners(&self, local: &Self) -> bool {
+        self.option_packages()
+            .map(std::ptr::from_ref)
+            .eq(local.option_packages().map(std::ptr::from_ref))
+    }
+
     /// Options in package load order and then manifest declaration order.
     pub fn options(&self) -> &[ModOption] {
         &self.options.declarations

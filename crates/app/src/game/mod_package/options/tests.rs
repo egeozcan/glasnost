@@ -224,6 +224,20 @@ fn original_objects_reject_repeated_fields_bad_shapes_and_wrong_variants() {
 }
 
 #[test]
+fn preference_ownership_follows_local_archives_across_recomposition_only() {
+    let local = ModLibrary::single(package("Weather", examples()));
+    let set = local.resolve().unwrap().unwrap();
+    let projected = local.resolve().unwrap().unwrap();
+    assert!(projected.shares_option_owners(&set));
+    let received = ModLibrary::single(package("Weather", examples()))
+        .resolve()
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.option_defaults(), set.option_defaults());
+    assert!(!received.shares_option_owners(&set));
+}
+
+#[test]
 fn strict_integer_tokens_and_widened_lattice() {
     for token in [
         "0.0",

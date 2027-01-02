@@ -232,11 +232,10 @@ impl Client {
                 matches!(
                     net.intent,
                     Intent::Host | Intent::Browser(BrowserRole::Host)
-                ) && net.sharing.package().is_some_and(|p| {
-                    p.option_packages()
-                        .map(std::ptr::from_ref)
-                        .eq(package.option_packages().map(std::ptr::from_ref))
-                })
+                ) && net
+                    .sharing
+                    .package()
+                    .is_some_and(|p| p.shares_option_owners(package))
             })
         {
             return;
