@@ -18,6 +18,7 @@
 
 pub mod audio;
 pub mod buildings;
+pub mod buildup;
 pub mod cameo;
 pub mod font;
 pub mod fx;
