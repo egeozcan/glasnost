@@ -568,6 +568,7 @@ impl Client {
         } else if let (Some(v), Some(s)) = (&f.viewer, &self.session)
             && self.shell.screen == Screen::Game
             && !s.paused
+            && !s.choice_modal_open()
         {
             Transport {
                 tick: s.play.game.replay().ticks,

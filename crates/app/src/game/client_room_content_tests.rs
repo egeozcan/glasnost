@@ -1261,6 +1261,9 @@ fn cosmetic_only_host_disclosure_and_two_client_lockstep_isolation() {
 #[path = "client_saved_room_tests.rs"]
 mod saved;
 
+#[path = "client_mod_hud_net_tests.rs"]
+mod client_mod_hud_net_tests;
+
 #[test]
 fn a_new_guest_receives_the_whole_library_chain_and_setup_binds_the_leaf() {
     use crate::game::mod_package::tests::libraries::chain;

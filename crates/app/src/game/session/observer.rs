@@ -135,6 +135,9 @@ impl Session {
         if self.paused {
             return self.pause_targets.hit(self.ui.to_ui(p)).map(Press::Options);
         }
+        if self.choice_modal_open() {
+            return None;
+        }
         self.hud_at(p)
             .filter(|h| {
                 !matches!(h, HudHit::Watch(_))
@@ -149,10 +152,15 @@ impl Session {
         self.observer.touched = self.watch_press_target(p, mods);
     }
 
+    /// Clear any held Watch touch target (e.g. while the choice modal is open).
+    pub(crate) fn clear_watch_touch(&mut self) {
+        self.observer.touched = None;
+    }
+
     /// A profile change cancels a held drag as well as a tap. Otherwise
     /// the next movement of the old finger would interrupt Follow.
     pub(crate) fn watch_drag_active(&self) -> bool {
-        self.observer.touched == Some(Press::Game(HudHit::Map))
+        !self.choice_modal_open() && self.observer.touched == Some(Press::Game(HudHit::Map))
     }
 
     pub(crate) fn watch_tap_matches(&mut self, p: Point, mods: Modifiers) -> bool {
