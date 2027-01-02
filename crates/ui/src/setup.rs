@@ -1207,9 +1207,14 @@ impl Setup {
             360
         };
         if let Some((text, bad)) = note {
-            let ink = if bad { colour::BAD } else { colour::TEXT };
-            let text = crate::font::fit(&text, note_width);
-            d.text_left(Rect::new(x0, by, note_width, 20), &text, ink);
+            footer_note(
+                &mut d,
+                Rect::new(x0, by, note_width, 20),
+                room,
+                &text,
+                bad,
+                false,
+            );
         }
         let back = Rect::new(outer.right() - 230, by, 100, 20);
         let go = Rect::new(outer.right() - 120, by, 110, 20);
@@ -2071,23 +2076,30 @@ impl Setup {
                 let go = Rect::new(foot_right - go_w, by, go_w, bh);
                 let back = Rect::new(go.x - 8 - back_w, by, back_w, bh);
                 if let Some((text, bad)) = note {
-                    let ink = if bad { colour::BAD } else { colour::TEXT };
                     let nw = (back.x - foot_left - 8).max(0);
-                    d.text_left(Rect::new(foot_left, by, nw, bh), &font::fit(&text, nw), ink);
+                    footer_note(
+                        &mut d,
+                        Rect::new(foot_left, by, nw, bh),
+                        room,
+                        &text,
+                        bad,
+                        false,
+                    );
                 }
                 (back, go)
             } else {
+                let double = room.is_some_and(|f| f.option_warning.is_some());
                 if let Some((text, bad)) = note {
-                    let ink = if bad { colour::BAD } else { colour::TEXT };
                     let nw = (foot_right - foot_left).max(0);
-                    d.text_centred(
-                        Rect::new(foot_left, footer.y + 4, nw, 14),
-                        &font::fit(&text, nw),
-                        ink,
-                    );
+                    let r = if double {
+                        Rect::new(foot_left, footer.y + 2, nw, 2 * font::LINE_HEIGHT)
+                    } else {
+                        Rect::new(foot_left, footer.y + 4, nw, 14)
+                    };
+                    footer_note(&mut d, r, room, &text, bad, true);
                 }
-                let by = footer.y + 21;
-                let bh = (foot_usable_h - 26).clamp(38, 44);
+                let by = footer.y + if double { 26 } else { 21 };
+                let bh = (footer.y + foot_usable_h - by - 5).clamp(38, 44);
                 let fw = (foot_right - foot_left).max(160);
                 let back_w = (fw * 32 / 100).clamp(76, 118);
                 let go_w = fw - back_w - 8;
@@ -2194,8 +2206,34 @@ pub struct RoomFrame {
     /// A line in place of the setup's problem: a refusal, a missing map,
     /// what the room waits for; and whether it is bad.
     pub note: Option<(String, bool)>,
+    /// Local feedback that must remain visible alongside a relay message.
+    pub option_warning: Option<&'static str>,
     /// Chat shown inside a compact room view (ignored on desktop).
     pub chat: Option<RoomChat>,
+}
+
+fn footer_note(
+    d: &mut DrawList,
+    r: Rect,
+    room: Option<&RoomFrame>,
+    text: &str,
+    bad: bool,
+    centred: bool,
+) {
+    let draw = if centred {
+        DrawList::text_centred
+    } else {
+        DrawList::text_left
+    };
+    let ink = if bad { colour::BAD } else { colour::TEXT };
+    if let Some(warning) = room.and_then(|f| f.option_warning) {
+        let line = font::LINE_HEIGHT;
+        let mid = r.y + r.h / 2;
+        draw(d, Rect::new(r.x, mid - line, r.w, line), text, ink);
+        draw(d, Rect::new(r.x, mid, r.w, line), warning, colour::BAD);
+    } else {
+        draw(d, r, text, ink);
+    }
 }
 
 fn offered_scripts(rules: &SetupRules) -> impl Iterator<Item = u8> + '_ {
@@ -3078,6 +3116,7 @@ mod tests {
             go: "Ready".into(),
             go_enabled: true,
             note: None,
+            option_warning: None,
             chat: None,
         };
         f.names[0] = Some("Ann".into());

@@ -157,6 +157,60 @@ fn host_can_repeat_keyboard_steps_and_see_a_late_storage_failure() {
 }
 
 #[test]
+fn host_sees_storage_failure_and_stale_start_refusal_together() {
+    use glasnost_net::lobby::Refusal;
+    use glasnost_ui::setup::SlotKind;
+    on_stack(|| {
+        let mut host = local();
+        let (mut room, w) = create(&mut host, false);
+        room.edit(
+            member(0),
+            &Edit::Row {
+                row: 1,
+                kind: SlotKind::Ai,
+            },
+        )
+        .unwrap();
+        tell(&w, &FromRelay::Room(room.view(member(0))));
+        host.update(host.clock + 1);
+        host.store = Some(Box::new(Full));
+        choose(&mut host, SetupHit::ModOptions, false);
+        choose(&mut host, SetupHit::OptionEdit(0, 1), false);
+        choose(&mut host, SetupHit::OptionsDone, false);
+        choose(&mut host, SetupHit::Start_, false);
+        let sent = take_sent(&w).0;
+        let [ToRelay::Edit(edit), ToRelay::Start { seat_revision }] = sent.as_slice() else {
+            panic!("{sent:?}");
+        };
+        room.edit(member(0), edit).unwrap();
+        tell(&w, &FromRelay::Room(room.view(member(0))));
+        let refusal = room
+            .start(
+                member(0),
+                27,
+                glasnost_net::Params::default(),
+                *seat_revision,
+            )
+            .err()
+            .unwrap();
+        assert_eq!(refusal, Refusal::SeatsChanged);
+        tell(&w, &FromRelay::Refused(refusal));
+        host.update(host.clock + 1);
+        for size in [(1024, 768), (320, 280), (600, 320)] {
+            host.resize(size);
+            let frame = host.frame().0;
+            let text = frame.texts().join(" ");
+            assert!(
+                text.contains("Refused: the setup or seats changed"),
+                "{size:?} {text}"
+            );
+            assert!(text.contains("Could not save options"), "{size:?} {text}");
+            assert!(host.setup_targets.rect_of(&SetupHit::Start_).is_some());
+        }
+    });
+}
+
+#[test]
 fn host_storage_warning_survives_panel_close_and_hidden_room_footer() {
     on_stack(|| {
         let mut host = local();

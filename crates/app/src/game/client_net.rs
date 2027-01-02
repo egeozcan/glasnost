@@ -2196,6 +2196,9 @@ impl Client {
             },
             invite: net.intent == Intent::Browser(BrowserRole::Host),
             host,
+            // A refusal or layout confirmation can occupy the normal note
+            // until the next broadcast. Show pending local feedback alongside it.
+            option_warning: net.option_notice.map(OptionNote::message),
             ..RoomFrame::default()
         };
         let resumed = self.resumed_game();
