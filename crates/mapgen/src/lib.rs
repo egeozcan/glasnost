@@ -10,6 +10,7 @@ mod writer;
 
 pub use glasnost_lua::SOURCE_LIMIT;
 use glasnost_map::Theater;
+use glasnost_sim::mod_options::ModOptions;
 pub use lua::check_script;
 pub use palette::Palette;
 
@@ -96,7 +97,7 @@ pub fn generators(pack: Pack) -> [Generator; 4] {
     }
 }
 
-/// All public inputs to one invocation besides the source. Never a match seed.
+/// Generation settings independent of the source and mod options. Never a match seed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Recipe {
     /// Content pack.
@@ -141,11 +142,22 @@ pub fn generate_with_logs(
     source: &str,
     palette: &Palette,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
+    generate_with_options(recipe, source, palette, &ModOptions::default())
+}
+
+/// Generate a map and bounded logs using the frozen match options. Both API
+/// versions expose nonempty inputs as the read-only `map.options` table.
+pub fn generate_with_options(
+    recipe: Recipe,
+    source: &str,
+    palette: &Palette,
+    options: &ModOptions,
+) -> Result<(Vec<u8>, Vec<String>), String> {
     recipe.validate()?;
     if palette.theater != recipe.theater {
         return Err("The map needs a different theater".into());
     }
-    let (field, logs) = lua::draw_with_logs(recipe, source, palette)?;
+    let (field, logs) = lua::draw_with_logs(recipe, source, palette, options)?;
     Ok((writer::encode(&field, palette), logs))
 }
 

@@ -1,8 +1,8 @@
 //! The client's settings (M8 step C2) and where they are kept.
 //!
-//! Settings are presentation and input choices of the person at this
-//! machine: they never reach the simulation crates and never change a state
-//! hash. They are kept as a small versioned text file (`key=value` lines) in
+//! Settings are local to this machine. Mod preferences seed editable setup
+//! choices for new games only. A running game uses its frozen match inputs.
+//! Settings are kept as a small versioned text file (`key=value` lines) in
 //! the platform's configuration folder natively and in the browser's
 //! `localStorage` on the web. A missing or unreadable store gives defaults;
 //! a field a file lacks (an older file) or holds wrongly takes its default.
@@ -11,6 +11,9 @@ use std::path::PathBuf;
 
 pub use glasnost_ui::geom::{AUTO_SCALE, SCALES};
 use glasnost_ui::mappick::MapQuery;
+
+mod options;
+pub(crate) use options::OptionPreferences;
 
 /// Version 2 distinguishes a deliberate 100% interface from the default
 /// written to every version 1 file, even for an unrelated settings change.
@@ -320,6 +323,8 @@ pub struct Settings {
     /// Last selected remote mod catalog feed URL (`""` uses the built-in curated feed),
     /// kept as `catalog.active=`.
     pub catalog_active: String,
+    /// Choices for locally configured games, scoped to exact mod archives.
+    pub(crate) mod_options: OptionPreferences,
 }
 
 /// A network game a client can rejoin after its link or its process went
@@ -331,6 +336,8 @@ pub struct Settings {
 pub struct Rejoin {
     /// Exact room content accepted by this player. No downloaded data is saved.
     pub content: Option<glasnost_net::lobby::content::ContentId>,
+    /// Frozen match options binding (#629), only for a shared-content game.
+    pub options_digest: Option<[u8; 32]>,
     /// The relay's address.
     pub relay: String,
     /// The room code.
@@ -342,26 +349,39 @@ pub struct Rejoin {
 }
 
 impl Rejoin {
-    /// The kept text: code, slot, ticket in hex and relay, by spaces.
-    fn to_text(&self) -> String {
+    /// Keep both legacy ticket forms byte-for-byte. Never save a bound
+    /// ticket without the content identity needed to verify it.
+    fn to_text(&self) -> Option<String> {
         let mut hex: String = self.ticket.iter().map(|b| format!("{b:02x}")).collect();
         if let Some(id) = self.content {
             hex.push(':');
             hex.push_str(&glasnost_net::sim::hex(&id));
+            if let Some(digest) = self.options_digest {
+                hex.push_str(":options=");
+                hex.push_str(&glasnost_net::sim::hex(&digest));
+            }
+        } else if self.options_digest.is_some() {
+            return None;
         }
         let relay: String = self.relay.chars().filter(|c| !c.is_control()).collect();
-        format!("{} {} {hex} {relay}", self.code, self.slot)
+        Some(format!("{} {} {hex} {relay}", self.code, self.slot))
     }
 
     /// From kept text; `None` if any part is wrong.
     fn from_text(v: &str) -> Option<Self> {
         let mut it = v.trim().splitn(4, ' ');
-        let code = it.next()?.to_owned();
+        let code = it.next()?;
         let slot = it.next()?.parse().ok()?;
         let field = it.next()?;
-        let (hex, content) = match field.split_once(':') {
-            Some((ticket, digest)) => (ticket, Some(glasnost_net::sim::hash_from_hex(digest)?)),
-            None => (field, None),
+        let (hex, content, options_digest) = match field.split_once(':') {
+            Some((ticket, rest)) => {
+                let (id, options) = match rest.split_once(":options=") {
+                    Some((id, digest)) => (id, Some(glasnost_net::sim::hash_from_hex(digest)?)),
+                    None => (rest, None),
+                };
+                (ticket, Some(glasnost_net::sim::hash_from_hex(id)?), options)
+            }
+            None => (field, None, None),
         };
         let relay: String = it.next()?.chars().take(RELAY_CHARS).collect();
         if code.is_empty() || !code.chars().all(|c| c.is_ascii_alphanumeric()) || hex.len() != 32 {
@@ -373,8 +393,9 @@ impl Rejoin {
         }
         Some(Self {
             content,
+            options_digest,
             relay,
-            code,
+            code: code.to_owned(),
             slot,
             ticket,
         })
@@ -419,6 +440,7 @@ impl Default for Settings {
             // nocite: our own client setting (remote mod catalog feeds)
             catalog_feeds: Vec::new(),
             catalog_active: String::new(),
+            mod_options: OptionPreferences::default(),
         }
     }
 }
@@ -468,8 +490,8 @@ impl Settings {
         }
         let relay: String = self.relay.chars().filter(|c| !c.is_control()).collect();
         s += &format!("relay={relay}\n");
-        if let Some(r) = &self.rejoin {
-            s += &format!("rejoin={}\n", r.to_text());
+        if let Some(ticket) = self.rejoin.as_ref().and_then(Rejoin::to_text) {
+            s += &format!("rejoin={ticket}\n");
         }
         if !self.direct {
             s += "direct=0\n";
@@ -505,6 +527,7 @@ impl Settings {
         {
             s += &format!("catalog.active={}\n", valid.as_str());
         }
+        self.mod_options.write_to(&mut s);
         s
     }
 
@@ -515,6 +538,7 @@ impl Settings {
         let mut version = None;
         let mut keys = Bindings::default();
         let mut taken: Vec<(Action, char)> = Vec::new();
+        let mut preferences = options::Reader::default();
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -570,6 +594,7 @@ impl Settings {
                         .collect();
                 }
                 "rejoin" => s.rejoin = Rejoin::from_text(v),
+                "mod.options" => preferences.read(line.len(), v),
                 "direct" => s.direct = flag().unwrap_or(s.direct),
                 // design: touch and touchpad scrolling (lead's request 2026-11-10): `touch` is the setting's first name, read as `touchpad`
                 "touchpad" | "touch" => s.touchpad_scroll = flag().unwrap_or(s.touchpad_scroll),
@@ -609,6 +634,7 @@ impl Settings {
                 }
             }
         }
+        s.mod_options = preferences.finish();
         if version == Some(1) && s.ui_scale == 100 {
             s.ui_scale = AUTO_SCALE;
         }

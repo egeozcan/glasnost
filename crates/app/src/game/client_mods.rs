@@ -760,6 +760,7 @@ impl Client {
             .as_ref()
             .map(|p| p.rules.clone())
             .unwrap_or_default();
+        self.close_options();
         self.package = package;
         self.shell.setup = None;
         // Deathmatch supplies its own credits and opponents. Leave the
@@ -857,6 +858,7 @@ impl Client {
         else {
             return;
         };
+        s.mod_options = self.settings.mod_options.resolve(m);
         if m.ai.is_some() {
             s.slots[1].ai.script = glasnost_ai::lua::ID;
         } else if !m.ais.is_empty() {

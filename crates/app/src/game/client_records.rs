@@ -15,7 +15,7 @@ pub(super) mod tests;
 use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
-use glasnost_net::lobby::MapChoice;
+use glasnost_net::lobby::{MapChoice, content::OptionSource};
 use glasnost_ui::{
     geom::Point,
     records::Hit,
@@ -271,6 +271,34 @@ impl Client {
         let begin = self.net.as_ref().and_then(|n| n.begin.as_ref());
         let (package, mut layout) = self.room_files(hash);
         let resumed = self.resumed_game();
+        if let Some(b) = begin {
+            if b.setup.mod_options != s.play.game.replay().mod_options {
+                return None;
+            }
+            if let Some(saved) = resumed
+                && (saved.map != b.map
+                    || saved.setup.option_layout_selected != b.setup.option_layout_selected
+                    || saved.setup.mod_options != b.setup.mod_options)
+            {
+                return None;
+            }
+            // A fresh shared layout with active options always has a binding.
+            // On resume only the recorded selection can supply a layout.
+            if !b.setup.mod_options.is_empty() {
+                if !b.setup.option_layout_selected {
+                    if resumed.is_some() && layout.is_some() {
+                        return None;
+                    }
+                    layout = None;
+                } else if layout.as_ref().is_none_or(|m| {
+                    b.map.hash != m.hash
+                        || b.map.starts != m.entry.starts
+                        || b.map.label != "Generated map"
+                }) {
+                    return None;
+                }
+            }
+        }
         if begin.is_none()
             && let (Some(i), Some(setup)) = (&self.install, &self.shell.setup)
             && setup.map == i.maps.len() + package.as_ref().map_or(0, |p| p.maps.len())
@@ -310,6 +338,18 @@ impl Client {
         let roster = begin.map(|b| Roster {
             setup: b.setup.clone(),
             names: b.names.clone(),
+            option_source: resumed.map_or_else(
+                || {
+                    if !b.setup.mod_options.is_empty() {
+                        Some(OptionSource::Shared)
+                    } else if package.as_ref().is_some_and(|p| !p.options().is_empty()) {
+                        Some(OptionSource::LocalRulesOnly)
+                    } else {
+                        None
+                    }
+                },
+                |s| s.option_source,
+            ),
             shared_scripts: resumed.map_or_else(
                 || b.content.is_some() && self.room_has_programs(),
                 |s| s.shared_scripts,

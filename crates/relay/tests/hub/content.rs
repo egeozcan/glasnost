@@ -483,3 +483,129 @@ fn overlapping_reconnects_keep_the_download_on_its_live_sender() {
         }
     }
 }
+
+#[test]
+fn option_edits_broadcast_to_both_members_and_stale_consent_is_refused() {
+    use glasnost_net::lobby::content::{FileInfo, ModInfo};
+    use glasnost_sim::mod_options::{
+        Constraint, Constraints, Domain, Entry, ModOptions, Value as Choice,
+    };
+
+    let mut h = hub();
+    let host = h.connect(0).unwrap();
+    let guest = h.connect(0).unwrap();
+    let package = ModInfo {
+        name: "Test".into(),
+        scripts: Scripts::default(),
+        zip: FileInfo::of(b"test"),
+    };
+    let files = Offer::new(vec![package], None).unwrap();
+    let mut m: ToRelay = lobby::wire::decode(&create(&[SlotKind::Human; 2])).unwrap();
+    let ToRelay::Create {
+        offer,
+        constraints,
+        setup,
+        ..
+    } = &mut m
+    else {
+        unreachable!()
+    };
+    *offer = Some(files.clone());
+    *constraints = Constraints::new(vec![Constraint {
+        mod_id: "test".into(),
+        key: "waves".into(),
+        domain: Domain::Bool,
+    }])
+    .unwrap();
+    setup.mod_options = ModOptions::new(vec![Entry {
+        mod_id: "test".into(),
+        key: "waves".into(),
+        value: Choice::Bool(false),
+    }])
+    .unwrap();
+    h.receive(0, host, &msg(&m));
+    let out = lobby_out(&h.take_out());
+    let [(_, FromRelay::Room(v))] = &out[..] else {
+        panic!("{out:?}")
+    };
+    h.receive(1, guest, &confirmed(&v.code, &files));
+    h.receive(2, guest, &ready());
+    h.take_out();
+
+    let edit = msg(&ToRelay::Edit(lobby::Edit::ModOption {
+        revision: 0,
+        mod_id: "test".into(),
+        key: "waves".into(),
+        value: Choice::Bool(true),
+    }));
+    h.receive(3, guest, &edit);
+    assert_eq!(
+        lobby_out(&h.take_out()),
+        [(guest, FromRelay::Refused(Refusal::NotHost))]
+    );
+    h.receive(4, host, &edit);
+    let views = lobby_out(&h.take_out());
+    assert_eq!(views.len(), 2);
+    for (to, m) in &views {
+        let FromRelay::Room(v) = m else {
+            panic!("{m:?}")
+        };
+        assert_eq!(v.you, *to);
+        assert_eq!(v.content, Some(files.id));
+        assert_eq!(v.seat_revision, 1);
+        assert_eq!(v.setup.mod_options.as_slice()[0].value, Choice::Bool(true));
+        assert!(v.members.iter().all(|m| !m.ready));
+    }
+    for (sender, stale) in [
+        (guest, ready()),
+        (host, edit),
+        (host, msg(&ToRelay::Start { seat_revision: 0 })),
+    ] {
+        h.receive(5, sender, &stale);
+        assert_eq!(
+            lobby_out(&h.take_out()),
+            [(sender, FromRelay::Refused(Refusal::SeatsChanged))]
+        );
+    }
+    h.receive(
+        6,
+        guest,
+        &msg(&ToRelay::Ready {
+            seat_revision: 1,
+            ready: true,
+            map_hash: "m4".into(),
+        }),
+    );
+    h.take_out();
+    h.receive(7, host, &msg(&ToRelay::Start { seat_revision: 1 }));
+    let begins = lobby_out(&h.take_out());
+    assert_eq!(begins.len(), 2);
+    for (to, m) in &begins {
+        let FromRelay::Begin(b) = m else {
+            panic!("{m:?}")
+        };
+        let (_, FromRelay::Room(v)) = views.iter().find(|(id, _)| id == to).unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(b.check_room(v), Ok(()));
+    }
+    let (_, FromRelay::Begin(b)) = begins.iter().find(|(id, _)| *id == guest).unwrap() else {
+        unreachable!()
+    };
+    h.closed(8, guest);
+    h.take_out();
+    let back = h.connect(9).unwrap();
+    h.receive(
+        9,
+        back,
+        &msg(&ToRelay::Rejoin {
+            code: v.code.clone(),
+            content: b.content,
+            slot: b.you,
+            ticket: b.ticket,
+            build: b.build.clone(),
+            rules_hash: b.rules_hash.clone(),
+        }),
+    );
+    assert!(lobby_out(&h.take_out()).contains(&(back, FromRelay::Rejoined(b.clone()))));
+}

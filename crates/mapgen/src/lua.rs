@@ -1,11 +1,13 @@
-//! A fresh Lua VM for one map. No libraries, host callbacks or retained state.
+//! A fresh Lua VM for one map. No libraries, external capabilities or retained state.
 
 use std::sync::LazyLock;
 
 use glasnost_lua::compile;
+use glasnost_lua::options::{self, Scalar};
 use glasnost_map::CellXY;
+use glasnost_sim::mod_options::{ModOptions, Value as OptionValue};
 use moonseed::{
-    CompiledChunk, Config, Journal, MemoryErrorPolicy, Runtime, StepOutcome, Table,
+    CompiledChunk, Config, HostRegistry, Journal, MemoryErrorPolicy, Runtime, StepOutcome, Table,
     TerminationReason, Value,
 };
 
@@ -34,7 +36,7 @@ fn run(rt: &mut Runtime, chunk: &CompiledChunk) -> Result<(), String> {
                 .and_then(|b| std::str::from_utf8(b).ok())
                 .and_then(|s| s.split_once("generator:"))
                 .and_then(|(_, s)| s.split(':').next()?.parse::<u32>().ok());
-            let reason = fault.text();
+            let reason = options::write_error(rt, fault).unwrap_or_else(|| fault.text());
             Err(line.map_or_else(
                 || format!("Lua: {reason}"),
                 |n| format!("Lua line {n}: {reason}"),
@@ -95,21 +97,23 @@ pub fn check_script(source: &str) -> Result<(), String> {
 
 #[cfg(test)]
 pub(super) fn draw(recipe: Recipe, source: &str) -> Result<Field, String> {
-    draw_inner(recipe, source, None).map(|(field, _)| field)
+    draw_inner(recipe, source, None, &ModOptions::default()).map(|(field, _)| field)
 }
 
 pub(super) fn draw_with_logs(
     recipe: Recipe,
     source: &str,
     palette: &Palette,
+    options: &ModOptions,
 ) -> Result<(Field, Vec<String>), String> {
-    draw_inner(recipe, source, Some(palette))
+    draw_inner(recipe, source, Some(palette), options)
 }
 
 fn draw_inner(
     recipe: Recipe,
     source: &str,
     palette: Option<&Palette>,
+    options: &ModOptions,
 ) -> Result<(Field, Vec<String>), String> {
     let chunk = script(source)?;
     let mut config = Config::default();
@@ -118,13 +122,30 @@ fn draw_inner(
     config.max_stack_slots = 4096;
     config.max_logical_heap = 32 * 1024 * 1024;
     config.max_string_bytes = 16 * 1024;
+    let mut registry = HostRegistry::new();
+    if !options.is_empty() {
+        options::register(&mut registry);
+    }
     let mut rt = Runtime::builder()
         .config(config)
+        .registry(registry)
         .memory_error_policy(MemoryErrorPolicy::Terminal)
         .build()
         .map_err(|_| MEMORY)?;
     let (queue, logs_table) = install(&mut rt, recipe, palette).map_err(|_| MEMORY)?;
     run(&mut rt, &API)?;
+    if !options.is_empty() {
+        let map: Table = rt.globals().raw_get(&mut rt, "map").map_err(|_| MEMORY)?;
+        let entries = options.as_slice().iter().map(|entry| {
+            let value = match &entry.value {
+                OptionValue::Bool(b) => Scalar::Bool(*b),
+                OptionValue::Int(n) => Scalar::Int(*n),
+                OptionValue::Enum(id) => Scalar::Enum(id),
+            };
+            (entry.key.as_str(), value)
+        });
+        options::install(&mut rt, &map, entries).map_err(|_| MEMORY)?;
+    }
     run(&mut rt, &chunk)?;
 
     // The prelude alone owns the packed array. No guest code can run here.

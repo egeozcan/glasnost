@@ -1262,6 +1262,7 @@ mod tests {
 
     fn rejoin() -> crate::settings::Rejoin {
         crate::settings::Rejoin {
+            options_digest: None,
             content: None,
             relay: "ws://127.0.0.1:1/".into(),
             code: "ABCDEFGH".into(),

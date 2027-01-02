@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use glasnost_audio::names::SoundNames;
 use glasnost_net::lobby::content::{
-    CHUNK_BYTES, Chunk, ContentId, ModInfo, Offer, Verifier, WINDOW_BYTES,
+    CHUNK_BYTES, Chunk, ContentId, LayoutBinding, ModInfo, Offer, Verifier, WINDOW_BYTES,
 };
 use glasnost_net::lobby::{MapChoice, MemberId, RoomInfo, ToRelay};
 use glasnost_ui::netmenu::{
@@ -20,7 +20,7 @@ use super::{Client, Intent, Job, Net};
 use crate::game::client::{Import, ModChoice, packages::ReadResult};
 use crate::game::install::{self, Install, LocalMap};
 use crate::game::mod_package::{self, ModSet};
-use crate::game::recording::{Inputs, MatchFile, SavedRoom};
+use crate::game::recording::{Inputs, MatchFile, SavedRoom, validate_options};
 use crate::game::session::MapSource;
 
 const CHANGED: &str = "The shared mod or map changed. Join again.";
@@ -62,7 +62,7 @@ impl Shared {
         {
             return Err("The received mod does not match its description.".into());
         }
-        let maps = package
+        let maps: Vec<_> = package
             .iter()
             .flat_map(|p| p.maps.iter().map(Arc::as_ref))
             .map(|m| MapChoice {
@@ -78,6 +78,30 @@ impl Shared {
                 starts: m.entry.starts,
             }))
             .collect();
+        let package_ref = package.as_deref();
+        if let Some(resume) = &offer.resume {
+            validate_options(
+                package_ref,
+                &resume.setup.mod_options,
+                resume.option_source,
+                true,
+            )?;
+            if resume.setup.option_layout_selected && maps.last() != Some(&resume.map) {
+                return Err(CHANGED.into());
+            }
+        } else {
+            let required =
+                generated.is_some() && package_ref.is_some_and(|p| !p.options().is_empty());
+            if required != offer.layout_binding.is_some() {
+                return Err(CHANGED.into());
+            }
+            if let Some(binding) = &offer.layout_binding {
+                if maps.last() != Some(&binding.map) {
+                    return Err(CHANGED.into());
+                }
+                validate_options(package_ref, &binding.options, None, false)?;
+            }
+        }
         Ok(Arc::new(Self {
             offer,
             package,
@@ -258,7 +282,7 @@ impl Sharing {
         }
     }
 
-    fn package(&self) -> Option<&ModSet> {
+    pub(super) fn package(&self) -> Option<&ModSet> {
         self.active.as_ref()?.package.as_deref()
     }
 
@@ -305,10 +329,59 @@ impl Sharing {
         self.active.as_ref().map_or(&[], |s| s.maps.as_slice())
     }
 
-    pub(super) fn index(&self, i: &Install, hash: &str) -> Option<usize> {
+    pub(super) fn has_binding(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|s| s.offer.layout_binding.is_some())
+    }
+
+    fn accepts_selection(&self, map: &MapChoice, selected: bool) -> bool {
+        let offer = self.active.as_ref().map(|s| &s.offer);
+        if let Some(saved) = offer.and_then(|o| o.resume.as_ref()) {
+            return saved.map == *map && saved.setup.option_layout_selected == selected;
+        }
+        !selected
+            || offer
+                .and_then(|o| o.layout_binding.as_ref())
+                .is_some_and(|b| b.map == *map)
+    }
+
+    pub(super) fn accepts_options(
+        &self,
+        map: &MapChoice,
+        setup: &glasnost_ui::setup::Setup,
+    ) -> bool {
+        if !self.accepts_selection(map, setup.option_layout_selected) {
+            return false;
+        }
+        // Saved setups are fixed and were checked against the ZIPs in Shared::new.
+        if let Some(shared) = &self.active {
+            if let Some(saved) = &shared.offer.resume {
+                return saved.setup == *setup;
+            }
+            if setup.option_layout_selected
+                && shared
+                    .offer
+                    .layout_binding
+                    .as_ref()
+                    .is_none_or(|b| b.options != setup.mod_options)
+            {
+                return false;
+            }
+        }
+        validate_options(self.package(), &setup.mod_options, None, false).is_ok()
+    }
+
+    pub(super) fn index(&self, i: &Install, hash: &str, selected: bool) -> Option<usize> {
+        if selected {
+            let last = self.extras().last()?;
+            return (last.hash == hash && self.active.as_ref()?.generated.is_some())
+                .then(|| i.maps.len() + self.extras().len() - 1);
+        }
         // Prefer the immutable bytes if the same map is installed as well.
         self.extras()
             .iter()
+            .take(self.extras().len() - usize::from(self.has_binding()))
             .position(|m| m.hash == hash)
             .map(|extra| i.maps.len() + extra)
             .or_else(|| i.map_hashes.iter().position(|h| h == hash))
@@ -323,16 +396,17 @@ impl Sharing {
         at: Option<usize>,
         step: i32,
         last_seat: u8,
-    ) -> Option<MapChoice> {
+    ) -> Option<(MapChoice, bool)> {
         let n = (i.maps.len() + self.extras().len()) as i32;
         let first = at.map_or(0, |index| index as i32 + step);
         (0..n).find_map(|k| {
             let j = (first + k * step.signum()).rem_euclid(n) as usize;
             let map = self.choice(i, j)?;
+            let bound = self.has_binding() && j + 1 == n as usize;
             (map.starts > u32::from(last_seat)
                 && Some(j) != at
-                && self.index(i, &map.hash) == Some(j))
-            .then_some(map)
+                && self.index(i, &map.hash, bound) == Some(j))
+            .then_some((map, bound))
         })
     }
 
@@ -578,7 +652,29 @@ impl Client {
             (None, None)
         };
         let mods = descriptions(self.active_mod()).collect();
-        let offer = Offer::new(mods, layout).ok_or("Cannot share these mods or map.")?;
+        let offer = if let (Some(file), Some(preview), Some(p)) =
+            (layout, self.generation.selected.as_ref(), self.active_mod())
+            && !p.options().is_empty()
+        {
+            if preview.options != self.settings.mod_options.resolve(p) {
+                return Err("Options changed. Generate a new map.".into());
+            }
+            Offer::with_layout_binding(
+                mods,
+                file,
+                LayoutBinding {
+                    map: MapChoice {
+                        hash: preview.map.hash.clone(),
+                        label: "Generated map".into(),
+                        starts: preview.map.entry.starts,
+                    },
+                    options: preview.options.clone(),
+                },
+            )
+        } else {
+            Offer::new(mods, layout)
+        }
+        .ok_or("Cannot share these mods or map.")?;
         Shared::new(offer, self.package.clone(), generated, None)
     }
 
@@ -698,6 +794,20 @@ impl Client {
             _ => return Err(CHANGED.into()),
         }
         let i = self.install.as_ref().ok_or("Load a game folder first.")?;
+        if !n
+            .sharing
+            .accepts_selection(&info.map, info.option_layout_selected)
+        {
+            return Err(CHANGED.into());
+        }
+        let local = n
+            .sharing
+            .index(i, &info.map.hash, info.option_layout_selected)
+            .and_then(|index| n.sharing.choice(i, index))
+            .filter(|m| m.starts == info.map.starts);
+        if local.is_none() && (info.option_layout_selected || n.sharing.has_binding()) {
+            return Err("The selected map is unavailable. Check the game folder.".into());
+        }
         let rules_hash = n.sharing.hash(i).to_owned();
         let content = n.sharing.id();
         let code = info.code;
@@ -719,13 +829,9 @@ impl Client {
                 rules_hash,
             }
         } else {
-            let map_hash = n
-                .sharing
-                .index(i, &info.map.hash)
-                .and_then(|index| n.sharing.choice(i, index))
-                .filter(|m| m.starts == info.map.starts)
-                .map_or_else(|| "-".into(), |m| m.hash);
+            let map_hash = local.map_or_else(|| "-".into(), |m| m.hash);
             ToRelay::Join {
+                option_layout_selected: info.option_layout_selected,
                 content,
                 code: code.clone(),
                 name: self.netform.name.trim().to_owned(),
@@ -932,13 +1038,18 @@ impl Client {
         let Some(n) = self.net.as_ref() else {
             return Ok(());
         };
+        let b = n.begin.as_ref().ok_or(CHANGED)?;
+        if !n.sharing.accepts_options(&b.map, &b.setup)
+            || s.play.game.replay().mod_options != b.setup.mod_options
+        {
+            return Err(CHANGED.into());
+        }
         let Some(shared) = &n.sharing.active else {
             if s.play.game.has_unbound_named_ai() {
                 return Err("Named mod AI requires shared mod scripts.".into());
             }
             return Ok(());
         };
-        let b = n.begin.as_ref().ok_or(CHANGED)?;
         if s.map_id != b.map.hash || Some(shared.offer.id) != b.content {
             return Err(CHANGED.into());
         }
@@ -1024,6 +1135,9 @@ impl Client {
             )
         };
         Some(Dialog {
+            has_options: self.share_host.is_some()
+                && saved.is_none()
+                && self.active_mod().is_some_and(|p| !p.options().is_empty()),
             saved: saved.map(|s| glasnost_ui::netmenu::share::SavedGame {
                 map: s.map.label.clone(),
                 tick: s.tick,
@@ -1148,6 +1262,7 @@ fn sharing_strips_mod_ais_when_resumed_room_disables_shared_scripts() {
 
     // Resumed room with shared_scripts: false strips mod_ais.
     offer.resume = Some(Box::new(Resume {
+        option_source: None,
         file: FileInfo::of(b"save"),
         map: MapChoice {
             hash: "map-0".into(),

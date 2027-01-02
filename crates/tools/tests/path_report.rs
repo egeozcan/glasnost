@@ -597,3 +597,101 @@ fn lane_capture_on_the_install() {
     eprint!("{cost}");
     assert!(a.reproduced, "the lane's report did not reproduce");
 }
+
+#[test]
+fn option_reports_verify_the_markers_identity_mode_and_domains_before_stepping() {
+    use glasnost_app::game::mod_package::{ModInput, ModSet, load_mod_set, pack};
+    use glasnost_sim::mod_options::{ModOptions, Value};
+
+    let dir = std::env::temp_dir().join(format!("glasnost-path-options-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let source = dir.join("source");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("patch.jsonc"), r#"{"schema":1,"mode":"patch"}"#).unwrap();
+    let load = |max| {
+        let manifest = format!(
+            r#"{{"schema":1,"name":"Waves","id":"waves","rules":["patch.jsonc"],
+            "options":[{{"key":"count","label":"Count","type":"int","min":0,"max":{max},"step":1,"default":1}}]}}"#
+        );
+        std::fs::write(source.join("mod.json"), manifest).unwrap();
+        let zip = dir.join(format!("waves-{max}.zip"));
+        pack::pack(&source, &zip).unwrap();
+        load_mod_set(&[ModInput::Zip(zip)]).unwrap()
+    };
+    let mods = load(4);
+    let incompatible = load(2);
+    let mut values = mods.option_defaults();
+    values.set("waves", "count", Value::Int(3)).unwrap();
+    // Give this synthetic rules override its own identity so the bare
+    // fixture does not suffice, just as for a local rules-only room.
+    let mut inputs = Inputs::synthetic(&fixture::rules().hash).unwrap();
+    let patched = mods.rules().lobby_hash(inputs.rules.hash.clone());
+    std::sync::Arc::make_mut(&mut inputs.rules).hash = patched;
+    let report = |network, choices| {
+        let mut setup = fixture::setup(7);
+        setup.skirmish.network = network;
+        let mut game = Game::new(
+            inputs.rules.clone(),
+            &fixture::map(),
+            "synthetic",
+            fixture::catalogue(),
+            setup,
+        )
+        .unwrap();
+        game.set_mod_options(choices).unwrap();
+        let mut play = Play::new(game, None);
+        step(&mut play, 8);
+        play.capture
+            .bundle(&play.game, network, Look::default())
+            .unwrap()
+    };
+    let check = |b: &Bundle, set: Option<&ModSet>| {
+        path_report::analyse_with_mods(b, &inputs, &Options::default(), set)
+    };
+    let private = report(true, ModOptions::default());
+    assert!(path_report::inputs_for(&private, None).is_err());
+    assert!(check(&private, Some(&mods)).unwrap().reproduced);
+    let local = report(false, ModOptions::default());
+    assert!(check(&local, Some(&mods)).is_err());
+    let mut wrong_mode = private.clone();
+    wrong_mode.network = false;
+    assert!(check(&wrong_mode, None).is_err());
+
+    let shared = report(true, values.clone());
+    assert!(check(&shared, Some(&mods)).unwrap().reproduced);
+    assert!(check(&shared, Some(&incompatible)).is_err());
+    assert!(check(&shared, None).is_err());
+    assert!(
+        check(&report(false, values), Some(&mods))
+            .unwrap()
+            .reproduced
+    );
+    let mut wrong_setup = shared.clone();
+    assert_ne!(shared.setup_hash, private.setup_hash);
+    wrong_setup.setup_hash.clone_from(&private.setup_hash);
+    assert!(check(&wrong_setup, Some(&mods)).is_err());
+
+    // Flip just the enclosing game's marker, leaving the replay untouched.
+    for original in [&private, &shared] {
+        let mut changed = original.clone();
+        let (version, tail) = postcard::take_from_bytes::<u32>(&original.snapshot).unwrap();
+        changed.snapshot = postcard::to_allocvec(&(version ^ (1 << 28))).unwrap();
+        changed.snapshot.extend_from_slice(tail);
+        assert!(check(&changed, Some(&mods)).is_err());
+    }
+    let mut changed = shared;
+    let tag = b":mod-options-v1:";
+    let pos = changed
+        .snapshot
+        .windows(tag.len())
+        .position(|w| w == tag)
+        .unwrap()
+        + tag.len();
+    changed.snapshot[pos] = if changed.snapshot[pos] == b'0' {
+        b'1'
+    } else {
+        b'0'
+    };
+    assert!(check(&changed, Some(&mods)).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}

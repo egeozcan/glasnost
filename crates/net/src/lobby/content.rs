@@ -2,6 +2,7 @@
 //! layout. The hub knows their sizes and identity, never their file paths.
 //! Receivers pull one small window at a time over the reliable lobby link.
 
+use glasnost_sim::mod_options::ModOptions;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -74,6 +75,33 @@ pub struct ModInfo {
 /// journal is at most 16 MiB and its snapshot at most 64 MiB.
 pub const MAX_RESUME: u32 = 81 * 1024 * 1024;
 
+/// Why an option-bearing package is present in a network recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionSource {
+    /// The room agreed to use all options from the shared packages.
+    Shared,
+    /// The original game used private rules. Its ZIPs supply no active options.
+    LocalRulesOnly,
+}
+
+/// Immutable generation inputs for a fresh room. The accepted layout's
+/// file digest is bound alongside these, even while another row is selected.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutBinding {
+    /// Public map description, independent of the host's local preview name.
+    pub map: super::MapChoice,
+    /// Exact values to restore when returning to this layout.
+    pub options: ModOptions,
+}
+
+fn generated_map(map: &super::MapChoice) -> bool {
+    // Same public label on every client and player range as mapgen's recipe.
+    map.label == "Generated map"
+        && (2..=8).contains(&map.starts)
+        && super::room::check_map(map).is_ok()
+}
+
 /// Immutable public description of a saved match. It has no previous
 /// connection, room code, chat or rejoin ticket. Names follow house order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,23 +124,37 @@ pub struct Resume {
     pub state: ContentId,
     /// Whether this game used the packages' shared Lua programs.
     pub shared_scripts: bool,
+    /// Recorded option provenance, independent of Lua script activation.
+    pub option_source: Option<OptionSource>,
     /// The original, unshared rules override is required on each peer.
     pub local_rules: bool,
 }
 
 impl Resume {
-    fn valid(&self) -> bool {
-        let label = |s: &str| {
-            !s.is_empty() && s.len() <= super::room::TEXT_BYTES && !s.chars().any(char::is_control)
+    fn valid(&self, has_mods: bool, has_layout: bool) -> bool {
+        let inactive = self.setup.mod_options.is_empty() && !self.setup.option_layout_selected;
+        let valid_source = match self.option_source {
+            None => inactive,
+            Some(OptionSource::LocalRulesOnly) => {
+                has_mods && !self.local_rules && !self.shared_scripts && inactive
+            }
+            Some(OptionSource::Shared) => {
+                has_mods
+                    && !self.local_rules
+                    && !self.setup.mod_options.is_empty()
+                    && self.setup.option_layout_selected == has_layout
+                    && (!has_layout || generated_map(&self.map))
+            }
         };
+        if !valid_source {
+            return false;
+        }
         (1..=MAX_RESUME).contains(&self.file.len)
             && self.tick <= 100_000_000
             && self.speed < super::room::SPEEDS
             && self.setup.map == 0
             && self.setup.speed < super::room::SPEEDS
-            && label(&self.map.hash)
-            && label(&self.map.label)
-            && self.map.starts > 0
+            && super::room::check_map(&self.map).is_ok()
             && self.names.len() == self.setup.players().count()
             && self
                 .names
@@ -143,6 +185,8 @@ pub struct Offer {
     pub mods: Vec<ModInfo>,
     /// Optional accepted map at the end of the stream.
     pub layout: Option<FileInfo>,
+    /// Present only on fresh generated offers with shared options.
+    pub layout_binding: Option<LayoutBinding>,
     /// An exact saved game at the end of the stream, when resuming.
     pub resume: Option<Box<Resume>>,
     /// Identity every member must confirm.
@@ -163,9 +207,28 @@ impl Offer {
         layout: Option<FileInfo>,
         resume: Option<Box<Resume>>,
     ) -> Option<Self> {
+        Self::build(mods, layout, None, resume)
+    }
+
+    /// Freeze a generated layout and the options used for its preview.
+    pub fn with_layout_binding(
+        mods: Vec<ModInfo>,
+        layout: FileInfo,
+        binding: LayoutBinding,
+    ) -> Option<Self> {
+        Self::build(mods, Some(layout), Some(binding), None)
+    }
+
+    fn build(
+        mods: Vec<ModInfo>,
+        layout: Option<FileInfo>,
+        layout_binding: Option<LayoutBinding>,
+        resume: Option<Box<Resume>>,
+    ) -> Option<Self> {
         let mut offer = Self {
             mods,
             layout,
+            layout_binding,
             resume,
             id: [0; 32],
         };
@@ -182,6 +245,10 @@ impl Offer {
         hash.update(
             postcard::to_allocvec(&(&self.mods, self.layout)).expect("an offer serializes"),
         );
+        if let Some(binding) = &self.layout_binding {
+            hash.update(b"glasnost room layout options v1");
+            hash.update(postcard::to_allocvec(binding).expect("a layout binding serializes"));
+        }
         if let Some(resume) = &self.resume {
             hash.update(b"glasnost room resume v1");
             hash.update(postcard::to_allocvec(resume).expect("a resume offer serializes"));
@@ -194,7 +261,17 @@ impl Offer {
             || self
                 .layout
                 .is_some_and(|m| !(1..=MAX_LAYOUT).contains(&m.len))
-            || self.resume.as_ref().is_some_and(|s| !s.valid())
+            || self.layout_binding.as_ref().is_some_and(|b| {
+                self.mods.is_empty()
+                    || self.layout.is_none()
+                    || self.resume.is_some()
+                    || b.options.is_empty()
+                    || !generated_map(&b.map)
+            })
+            || self
+                .resume
+                .as_ref()
+                .is_some_and(|s| !s.valid(!self.mods.is_empty(), self.layout.is_some()))
             || self.mods.is_empty() && self.layout.is_none() && self.resume.is_none()
         {
             return false;

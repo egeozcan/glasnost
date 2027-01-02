@@ -1314,3 +1314,6 @@ fn reconnect_preserves_rejoin_content_on_target_game_mismatch_while_join_rejects
     );
     assert!(g.rejoin_content.is_none());
 }
+
+#[path = "client_option_tests.rs"]
+mod options;

@@ -382,7 +382,12 @@ impl Client {
                     describe(&mut p, c.mods.len() + i, &m.package.info(), "Added", false);
                 }
                 if missing {
-                    p.note("Locate each original ZIP, or try the available mods. The map, rules and scripts must still match.",colour::ACCENT);
+                    let advice = if c.journal.mod_options.is_empty() {
+                        "Locate each original ZIP, or try the available mods. The map, rules and scripts must still match."
+                    } else {
+                        "Locate each original ZIP, or try the available mods. The map, rules, mod options and scripts must still match."
+                    };
+                    p.note(advice, colour::ACCENT);
                     p.button(Hit::Locate, "Locate ZIP");
                     if (0..c.mods.len()).any(|i| review.deps.retryable(file, i)) {
                         p.button(Hit::RetryIncluded, "Retry included");
@@ -407,7 +412,12 @@ impl Client {
                 }
                 if !c.mods.is_empty() || !review.deps.extra.is_empty() {
                     p.line("Continuing loads the selected ZIPs in order for this match only. Allow scripts only from sources you trust.");
-                } else if c.formats.is_none() || c.loose_ai || c.loose_rules || f.error {
+                } else if c.formats.is_none()
+                    || c.loose_ai
+                    || c.loose_rules
+                    || !c.journal.mod_options.is_empty()
+                    || f.error
+                {
                     p.line("No mod list. If the original game used mods, add them in order.");
                     if self
                         .package

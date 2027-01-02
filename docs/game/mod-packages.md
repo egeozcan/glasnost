@@ -9,6 +9,20 @@ A Glasnost mod is one local ZIP. It can change just one thing, such as the compu
 3. Choose **Skirmish**. If the selection includes maps, the first is selected. If it has an opponent, the first computer starts on **Lua**. **Gameplay Lua** runs automatically in regular local matches, including Watch, with any opponent. Choose **Start game** or adjust the setup as usual.
 4. To play the original game again, return to **Mods → Turn all off → Apply**. Your list stays available. **Remove** forgets a ZIP in memory and leaves the file on your device.
 
+## Choose mod options
+
+Look for **Options** in the mod's contents. After **Apply**, open **Skirmish → Mod options**. The button appears only when an enabled mod supplies settings. Scroll through them in load order. Each label shows its mod ID and key so you can tell similar settings apart.
+
+* **Toggle** switches a setting on or off. **Previous** and **Next** cycle through named choices.
+* Use **−** and **+** to move one step within a range. On long ranges the **10x** buttons move ten steps at a time.
+* **Reset** restores that setting's default. Choose **Done** to return to setup. The choices apply to both play and Watch.
+
+Set options **before** generating a map. Changing one clears the local generated layout, even if the design ignores that setting. Preview again and choose **Use map**.
+
+Skirmish and the [host screen](../multiplayer.md#play-with-a-mod) share your local choices. The game remembers up to 32 recently edited packages by mod ID, manifest version and exact ZIP fingerprint. Changing the version or repacking with different bytes starts a separate set of defaults. Restoring an earlier ZIP can bring back its choices. Missing or invalid preferences use the defaults.
+
+When you host a new room with your own ZIPs, the game remembers your edits once the room confirms them. Joining a room, taking over as host, reconnecting or opening a save or replay leaves your preferences alone.
+
 ## Play Comic Boom
 
 The desktop and browser games include **Comic Boom**, switched off by default. Choose **Mods → Comic Boom → Enable → Apply**. When a vehicle you can see is destroyed, a pair of eyes blinks in the **BOOM!** above it. The animation lasts about a second. It leaves combat and sound unchanged.
@@ -29,6 +43,7 @@ cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack \
 | Content | What takes effect |
 | --- | --- |
 | Rules | Apply each ZIP’s files in manifest order. Later patches win on the fields they set. A replacement discards all earlier rule layers. Put a patch after the mod that adds the IDs it uses. |
+| Mod options | All enabled settings appear in declaration order within each ZIP. If two use the same key, disable one of the conflicting mods before applying. |
 | Gameplay Lua | All enabled scripts run in order, each with its own memory. Numbers start at 1 across the list. The manager and the room offer show the numbers for each ZIP. |
 | Lua opponents (`ai` / `ais`) | Legacy `ai` uses the last enabled mod declaring it. `ais` registers up to 16 named Lua opponents across enabled mods, selectable per computer seat (last entry per title, ignoring ASCII case, wins). |
 | Art | Enabled art packs **layer per target** in load order with isolated per-ZIP file namespaces and shared pixel/triangle budgets. Later layers override matching targets while earlier non-overlapping targets stay active. Targets can refer to types from other mods. |
@@ -54,7 +69,7 @@ Both the browser and desktop games can browse static JSON mod catalogs directly 
 1. Open **Mods → Catalog** (on very short screens, scroll to **Browse catalog** at the bottom of the Installed list).
 2. Type in the search box to filter by mod name, ID, author, summary, or tag (every space-separated word must match). Toggle **All / Compatible** to show only mods compatible with your currently mounted pack.
 3. Use **Switch**, **Add feed**, and **Remove** to manage up to 16 custom catalog feed URLs alongside the built-in curated feed (`site/mods/catalog.json` on the hosted site). Custom feed URLs and your active feed selection persist in settings.
-4. Choose **Download** on a mod card. The game fetches the ZIP over a direct connection, verifies its SHA-256 digest before unpacking or indexing it, and opens a dedicated verification and consent review screen showing the verified `mod.json` metadata, origin URL, `SHA-256: VERIFIED` digest, byte size, pack compatibility, declared capabilities (rules, art, audio, strings, effects, maps, gameplay Lua, Lua AIs, map generators), and dependencies. Nothing is ever auto-enabled: choose **Install and apply**, **Add disabled** (or stage into an open draft when you have unapplied mod changes), or **Decline**.
+4. Choose **Download** on a mod card. The game verifies the ZIP's SHA-256 digest before unpacking it. Review the verified `mod.json` metadata, origin URL, fingerprint, size, pack compatibility, capabilities (rules, options, art, audio, strings, effects, maps, gameplay Lua, Lua AIs, map generators) and dependencies. Choose **Install and apply**, **Add disabled** (or stage into an open draft when you have unapplied mod changes), or **Decline**. Downloading alone never enables a mod.
 
 ## Share a mod by URL
 
@@ -186,6 +201,7 @@ To use an individual component, keep just its line alongside `schema` and `name`
 | `id`, `version`, `author`, `description`, `target_game` | Optional metadata and base-game compatibility (`"any"`, `"free"` or `"yr"`). `id` is a lowercase slug (`1–48` chars) used for relations. | Shown in the Mod Manager and `mod_tool check` metadata. |
 | `requires`, `conflicts`, `load_after` | Optional arrays of up to 8 mod `id` slugs each declaring dependencies, incompatibilities or preferred order. | Checked on **Apply**; use **Auto-sort load order** to fix ordering. |
 | `rules` | One or more [JSONC rules files](rules-files.md) in application order | Skirmish defaults, unit properties and production |
+| `options` | Up to 16 [toggles, stepped integers or named choices](mod-authoring.md#mod-options) per ZIP, 32 across enabled mods | **Mod options** in Skirmish and rooms sharing the ZIPs. Gameplay and generator scripts can read the choices. |
 | `scripts` | Up to four [gameplay Lua programs](../dev/lua-gameplay.md), for example `"scripts":[{"file":"koth.lua","api_version":2,"events":["start","building_captured"],"every":15,"units":true,"buildings":true,"houses":true,"override_victory":true}]` | Shared rooms, local regular skirmishes and Watch. Programs run in list order for all sides. |
 | `ai` | One [Lua opponent](../dev/lua-ai.md), such as `lookout.lua` | Choose **Lua** in Skirmish or **Mod Lua** in a shared room on any computer row. Each seat has private memory. |
 | `ais` | Named [Lua opponents](../dev/lua-ai.md) (`[{"name":"…","file":"…"}]`), up to 16 across enabled mods | Selectable by name per computer seat alongside legacy `ai`. |

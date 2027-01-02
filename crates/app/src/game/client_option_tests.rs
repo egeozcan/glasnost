@@ -1,0 +1,270 @@
+//! Exercise the real setup and transfer flows over the scripted transport.
+use super::*;
+use crate::game::client::{generation_tests::press, records::tests::on_stack};
+use glasnost_sim::mod_options::{ModOptions, Value};
+
+fn package() -> Vec<u8> {
+    zip(&[(
+        "mod.json",
+        br#"{"schema":1,"id":"tide","name":"Tide","version":"1",
+        "options":[
+           {"type":"bool","key":"waves","label":"Enable waves","default":true},
+           {"type":"int","key":"tickets","label":"Tickets","default":5,"min":0,"max":100,"step":5},
+           {"type":"enum","key":"sky","label":"Weather","default":"dry",
+              "choices":[{"id":"dry","label":"Sun"},{"id":"wet","label":"Rain"}]}
+        ]}"#,
+    )])
+}
+
+fn local() -> Client {
+    let mut c = mounted_guest();
+    c.shell.screen = Screen::Menu;
+    c.resize((1024, 768));
+    c.select_mod(ModChoice::Loaded(Arc::new(
+        ModPackage::parse(&package()).unwrap(),
+    )));
+    run_start(&mut c);
+    assert!(c.active_mod().is_some(), "{}", c.status);
+    c
+}
+
+fn preferences(c: &Client) -> ModOptions {
+    c.settings.mod_options.resolve(c.active_mod().unwrap())
+}
+
+fn choose(c: &mut Client, hit: SetupHit, touch: bool) {
+    let _ = c.frame();
+    let at = c
+        .setup_targets
+        .rect_of(&hit)
+        .unwrap_or_else(|| panic!("{hit:?} absent"))
+        .centre();
+    contact(c, touch, true, at);
+    contact(c, touch, false, at);
+}
+
+#[test]
+fn skirmish_edits_invalidate_generated_layouts_and_bind_the_started_game() {
+    on_stack(|| {
+        struct Full;
+        impl crate::settings::Store for Full {
+            fn read(&self) -> Option<String> {
+                None
+            }
+            fn write(&self, _: &str) -> Result<(), String> {
+                Err("full".into())
+            }
+        }
+        let mut c = local();
+        c.store = Some(Box::new(Full));
+        c.menu_press(MenuHit::Skirmish);
+        c.setup_press(SetupHit::OpenMaps);
+        press(&mut c, GenHit::Open);
+        press(&mut c, GenHit::Use);
+        assert!(c.generation.selected.is_some());
+        choose(&mut c, SetupHit::ModOptions, false);
+        choose(&mut c, SetupHit::OptionEdit(0, 1), true);
+        assert!(c.generation.selected.is_none());
+        assert_eq!(c.shell.setup.as_ref().unwrap().map, 0);
+        assert!(c.frame().0.texts().concat().contains("Could not save"));
+        choose(&mut c, SetupHit::OptionEdit(1, 1), false);
+        choose(&mut c, SetupHit::OptionEdit(2, 1), false);
+        let mut expected = c.active_mod().unwrap().option_defaults();
+        expected.set("tide", "waves", Value::Bool(false)).unwrap();
+        expected.set("tide", "tickets", Value::Int(10)).unwrap();
+        expected
+            .set("tide", "sky", Value::Enum("wet".into()))
+            .unwrap();
+        assert_eq!(preferences(&c), expected);
+        c.key(Key::Escape, true);
+        assert!(!c.options_open);
+        choose(&mut c, SetupHit::Start_, false);
+        run_start(&mut c);
+        assert_eq!(
+            c.session.as_ref().unwrap().play.game.replay().mod_options,
+            expected
+        );
+    });
+}
+
+fn create(host: &mut Client, layout: bool) -> (Room, Shared) {
+    host.shell.screen = Screen::Multiplayer;
+    host.net_menu(NetHit::Host);
+    if !layout {
+        press_net(host, NetHit::ModOptions);
+        choose(host, SetupHit::OptionEdit(1, 1), false);
+        choose(host, SetupHit::OptionsDone, false);
+    }
+    press_net(host, NetHit::Share { layout });
+    let w = last_wire();
+    let sent = take_sent(&w).0;
+    let [msg @ ToRelay::Create { .. }] = sent.as_slice() else {
+        panic!("{sent:?}")
+    };
+    let room = Room::create(CODE.into(), member(0), msg).unwrap();
+    tell(&w, &FromRelay::Room(room.view(member(0))));
+    host.update(100);
+    assert_eq!(host.shell.screen, Screen::Room, "{:?}", host.net_status);
+    (room, w)
+}
+
+fn send_edit(c: &mut Client, w: &Shared, room: &mut Room, hit: SetupHit) {
+    let old = preferences(c);
+    choose(c, hit, false);
+    assert_eq!(preferences(c), old);
+    let sent = take_sent(w).0;
+    let [ToRelay::Edit(edit)] = sent.as_slice() else {
+        panic!("{sent:?}")
+    };
+    room.edit(member(0), edit).unwrap();
+    tell(w, &FromRelay::Room(room.view(member(0))));
+    c.update(c.clock + 1);
+}
+
+#[test]
+fn confirmed_host_edits_clear_guest_gestures_and_freeze_the_same_values_on_both_clients() {
+    on_stack(|| {
+        let mut host = local();
+        host.netform.name = "A".into();
+        let (mut room, hw) = create(&mut host, false);
+        assert_eq!(preferences(&host), room.view(member(0)).setup.mod_options);
+        let (mut guest, gw) = guest();
+        guest.resize((1024, 768));
+        let offer = room.info().offer.unwrap();
+        consent(&mut guest, &gw, &offer);
+        tell(&gw, &chunk(&offer, package()));
+        guest.update(200);
+        run_start(&mut guest);
+        assert!(matches!(
+            take_sent(&gw).0.as_slice(),
+            [ToRelay::Peek { .. }]
+        ));
+        tell(&gw, &FromRelay::Info(room.info()));
+        guest.update(250);
+        let sent = take_sent(&gw).0;
+        let [join @ ToRelay::Join { .. }] = sent.as_slice() else {
+            panic!("{sent:?}")
+        };
+        room.join(member(1), join).unwrap();
+        tell(&hw, &FromRelay::Room(room.view(member(0))));
+        tell(&gw, &FromRelay::Room(room.view(member(1))));
+        host.update(300);
+        guest.update(300);
+        choose(&mut guest, SetupHit::ModOptions, false);
+        let _ = guest.frame();
+        assert!(
+            guest
+                .setup_targets
+                .rect_of(&SetupHit::OptionEdit(0, 1))
+                .is_none()
+        );
+        guest.room_press(SetupHit::OptionEdit(0, 1));
+        assert!(take_sent(&gw).0.is_empty());
+        choose(&mut guest, SetupHit::OptionsDone, false);
+        choose(&mut host, SetupHit::ModOptions, false);
+        for (index, touch) in [(0, false), (1, true), (2, false)] {
+            let v = room.view(member(1));
+            room.set_ready(member(1), true, &v.map.hash, v.seat_revision)
+                .unwrap();
+            tell(&gw, &FromRelay::Room(room.view(member(1))));
+            guest.update(guest.clock + 1);
+            let _ = guest.frame();
+            let at = guest
+                .setup_targets
+                .rect_of(&SetupHit::Start_)
+                .unwrap()
+                .centre();
+            contact(&mut guest, touch, true, at);
+            send_edit(&mut host, &hw, &mut room, SetupHit::OptionEdit(index, 1));
+            let view = room.view(member(1));
+            assert_eq!(view.setup.mod_options, preferences(&host));
+            tell(&gw, &FromRelay::Room(view));
+            guest.update(guest.clock + 1);
+            let _ = guest.frame();
+            contact(&mut guest, touch, false, at);
+            assert!(take_sent(&gw).0.is_empty());
+        }
+        assert!(!guest.settings.to_text().contains("mod.options="));
+        let v = room.view(member(1));
+        room.set_ready(member(1), true, &v.map.hash, v.seat_revision)
+            .unwrap();
+        let started = room
+            .start(
+                member(0),
+                27,
+                glasnost_net::Params::default(),
+                v.seat_revision,
+            )
+            .unwrap();
+        for (index, c, w) in [(0, &mut host, &hw), (1, &mut guest, &gw)] {
+            tell(
+                w,
+                &FromRelay::Begin(started.begin_for(member(index)).unwrap()),
+            );
+            c.update(400);
+            run_start(c);
+            assert!(!c.options_open);
+            assert_eq!(
+                c.shell.screen,
+                Screen::Game,
+                "{} {:?}",
+                c.status,
+                c.net_status
+            );
+            assert_eq!(
+                c.session.as_ref().unwrap().play.game.replay().mod_options,
+                v.setup.mod_options
+            );
+        }
+        assert!(
+            host.settings
+                .rejoin
+                .as_ref()
+                .unwrap()
+                .options_digest
+                .is_some()
+        );
+        assert_eq!(
+            host.session.as_ref().unwrap().play.game.state_hash(),
+            guest.session.as_ref().unwrap().play.game.state_hash()
+        );
+    });
+}
+
+#[test]
+fn switching_back_to_a_generated_alias_needs_confirmation_and_restores_its_inputs() {
+    on_stack(|| {
+        let mut host = local();
+        host.menu_press(MenuHit::Skirmish);
+        host.setup_press(SetupHit::OpenMaps);
+        press(&mut host, GenHit::Open);
+        press(&mut host, GenHit::Use);
+        host.setup_press(SetupHit::Back);
+        let map = &host.generation.selected.as_ref().unwrap().map;
+        let i = host.install.as_mut().unwrap();
+        i.map_hashes[0].clone_from(&map.hash);
+        i.maps[0].1.starts = map.entry.starts;
+        i.maps[0].1.label = "Generated map".into();
+        let (mut room, w) = create(&mut host, true);
+        let original = preferences(&host);
+        choose(&mut host, SetupHit::ModOptions, false);
+        let _ = host.frame();
+        assert!(
+            host.setup_targets
+                .rect_of(&SetupHit::OptionEdit(0, 1))
+                .is_none()
+        );
+        choose(&mut host, SetupHit::OptionsDone, false);
+        send_edit(&mut host, &w, &mut room, SetupHit::Map(1));
+        assert!(!room.info().option_layout_selected);
+        choose(&mut host, SetupHit::ModOptions, false);
+        send_edit(&mut host, &w, &mut room, SetupHit::OptionEdit(0, 1));
+        choose(&mut host, SetupHit::OptionsDone, false);
+        choose(&mut host, SetupHit::Map(1), false);
+        assert!(take_sent(&w).0.is_empty());
+        send_edit(&mut host, &w, &mut room, SetupHit::Map(1));
+        assert!(room.info().option_layout_selected);
+        assert_eq!(room.view(member(0)).setup.mod_options, original);
+        assert_ne!(preferences(&host), original);
+    });
+}

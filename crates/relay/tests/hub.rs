@@ -58,6 +58,8 @@ fn setup(rows: &[SlotKind]) -> Setup {
     }
     Setup {
         map: 0,
+        mod_options: Default::default(),
+        option_layout_selected: false,
         slots,
         credits: 2000,
         units: 3,
@@ -70,6 +72,7 @@ fn setup(rows: &[SlotKind]) -> Setup {
 fn create(rows: &[SlotKind]) -> Vec<u8> {
     lobby::wire::encode(&ToRelay::Create {
         offer: None,
+        constraints: Default::default(),
         name: "Host".into(),
         build: "build-1".into(),
         rules_hash: "rules-1".into(),
@@ -92,6 +95,7 @@ fn create(rows: &[SlotKind]) -> Vec<u8> {
 fn join(code: &str, name: &str, build: &str) -> Vec<u8> {
     lobby::wire::encode(&ToRelay::Join {
         content: None,
+        option_layout_selected: false,
         code: code.into(),
         name: name.into(),
         build: build.into(),

@@ -179,6 +179,9 @@ impl ReviewMod<'_> {
         if self.contents.rules {
             caps.push("Rules".to_owned());
         }
+        if self.contents.options {
+            caps.push("Options".to_owned());
+        }
         if self.contents.art {
             caps.push("Art".to_owned());
         }
@@ -424,6 +427,7 @@ mod tests {
                 "Catalog metadata differs from verified mod.json (verified manifest takes precedence).",
             ),
             contents: Contents {
+                options: false,
                 rules: true,
                 gameplay: 2,
                 ai: true,
@@ -528,6 +532,30 @@ mod tests {
             assert_eq!(r.h, 44);
             assert_eq!(bottom_targets.hit(r.centre()), Some(close));
         }
+    }
+
+    #[test]
+    fn options_alone_are_disclosed_without_implying_lua() {
+        let mut m = sample_mod(&[], &[], &[]);
+        m.contents = Contents {
+            options: true,
+            ..Contents::default()
+        };
+        m.named_ais = 0;
+        m.maps = 0;
+        m.generators = 0;
+        m.effects = 0;
+        let mut total = Contents::default();
+        total.include(m.contents);
+        total.include(Contents::default());
+        assert_eq!(total.summary(None), "Options");
+        let dialog = ReviewDialog {
+            stage: ReviewStage::Review(m),
+        };
+        let (draw, ..) = dialog.view((320, 480), inset(), None, 0);
+        let text = draw.texts().concat();
+        assert!(text.contains("Capabilities: Options"));
+        assert!(text.contains("No Lua scripts"));
     }
 
     #[test]

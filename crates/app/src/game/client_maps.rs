@@ -157,6 +157,12 @@ impl Client {
 
     /// A setup-screen control pressed (a click or the keyboard).
     pub(super) fn setup_press(&mut self, hit: SetupHit) {
+        if self.options_open {
+            return self.option_press(hit);
+        }
+        if hit == SetupHit::ModOptions && !self.shell.picker.open {
+            return self.open_options();
+        }
         if let SetupHit::Generate(g) = hit {
             return self.generate_press(g);
         }

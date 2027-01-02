@@ -41,6 +41,8 @@ fn first_setup() -> Setup {
     slots[3].kind = SlotKind::Human;
     Setup {
         map: 0,
+        mod_options: Default::default(),
+        option_layout_selected: false,
         slots,
         credits: 2000,
         units: 3,
@@ -53,6 +55,7 @@ fn first_setup() -> Setup {
 fn create() -> ToRelay {
     ToRelay::Create {
         offer: None,
+        constraints: Default::default(),
         name: "Host".into(),
         build: "build-1".into(),
         rules_hash: "rules-1".into(),
@@ -65,6 +68,7 @@ fn create() -> ToRelay {
 fn join(name: &str) -> ToRelay {
     ToRelay::Join {
         content: None,
+        option_layout_selected: false,
         code: "CODE0000".into(),
         name: name.into(),
         build: "build-1".into(),
@@ -149,6 +153,7 @@ fn a_join_with_another_build_rules_or_map_is_refused_naming_the_field() {
             Field::Build,
             ToRelay::Join {
                 content: None,
+                option_layout_selected: false,
                 code: "CODE0000".into(),
                 name: "B".into(),
                 build: "build-2".into(),
@@ -160,6 +165,7 @@ fn a_join_with_another_build_rules_or_map_is_refused_naming_the_field() {
             Field::RulesHash,
             ToRelay::Join {
                 content: None,
+                option_layout_selected: false,
                 code: "CODE0000".into(),
                 name: "B".into(),
                 build: "build-1".into(),
@@ -171,6 +177,7 @@ fn a_join_with_another_build_rules_or_map_is_refused_naming_the_field() {
             Field::MapHash,
             ToRelay::Join {
                 content: None,
+                option_layout_selected: false,
                 code: "CODE0000".into(),
                 name: "B".into(),
                 build: "build-1".into(),
@@ -577,6 +584,7 @@ fn a_create_with_a_bad_setup_is_refused() {
             HOST,
             &ToRelay::Create {
                 offer: None,
+                constraints: Default::default(),
                 name: "Host".into(),
                 build: "build-1".into(),
                 rules_hash: "rules-1".into(),
@@ -618,6 +626,7 @@ fn a_create_with_a_bad_setup_is_refused() {
         HOST,
         &ToRelay::Create {
             offer: None,
+            constraints: Default::default(),
             name: "Host".into(),
             build: "build-1".into(),
             rules_hash: "rules-1".into(),
@@ -814,6 +823,7 @@ fn saved_room_keeps_house_order_and_resolves_vacant_armies_explicitly() {
     let bytes = b"example completed tick";
     let save = Resume {
         file: FileInfo::of(bytes),
+        option_source: None,
         map: map("m4", 4),
         setup: setup.clone(),
         names: ["Ann", "Bea", "Cy", "CPU"].map(str::to_owned).to_vec(),
@@ -957,3 +967,6 @@ fn saved_room_keeps_house_order_and_resolves_vacant_armies_explicitly() {
     assert!(normal.edit(HOST, &idle(0, 1)).is_err());
     assert!(normal.edit(HOST, &assign(0, 0, 1)).is_err());
 }
+
+#[path = "lobby/options.rs"]
+mod options;

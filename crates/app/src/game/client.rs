@@ -279,7 +279,7 @@ pub async fn run_job(job: Job) -> Done {
             // `Result<Session, String>` off `run_job`'s stack frame and state
             // machine before awaiting `load_voices` (native debug stacks and
             // the 1 MiB web stack).
-            let r = Box::pin(start_session(
+            let mut r = Box::pin(start_session(
                 &mut vfs,
                 file,
                 &make,
@@ -297,6 +297,14 @@ pub async fn run_job(job: Job) -> Done {
                 },
             ))
             .await;
+            if !lobby.mod_options.is_empty()
+                && let Ok(s) = &mut *r
+            {
+                match s.play.game.set_mod_options(lobby.mod_options) {
+                    Ok(()) => s.play.capture.refresh_start(&s.play.game),
+                    Err(e) => *r = Err(e.to_string()),
+                }
+            }
             let voices = match &*r {
                 Ok(s) => Box::pin(load_voices(&mut vfs, &speech, s)).await,
                 Err(_) => SoundBank::new(),
@@ -679,6 +687,8 @@ pub struct Client {
     pub menu_focus: Focus<MenuHit>,
     /// The keyboard focus on the setup and room screens.
     pub setup_focus: Focus<SetupHit>,
+    options_open: bool,
+    option_note: Option<String>,
     /// The keyboard focus on the multiplayer screen.
     pub net_focus: Focus<NetHit>,
     /// The keyboard focus on the settings screen.
@@ -877,6 +887,8 @@ impl Client {
             group_held: false,
             menu_focus: Focus::new(),
             setup_focus: Focus::new(),
+            options_open: false,
+            option_note: None,
             net_focus: Focus::new(),
             settings_focus: Focus::new(),
             end_focus: Focus::new(),
@@ -947,6 +959,7 @@ impl Client {
         !self.focused
             && (self.shell.screen == Screen::Game
                 || self.sharing_dialog_open()
+                || self.options_open
                 || self.files.modal()
                 || self.editor.is_some()
                 || self.remote_review.is_some())
@@ -1983,11 +1996,29 @@ impl Client {
     }
 
     fn start_game(&mut self, lobby: Lobby) {
+        if let Err(why) =
+            super::recording::validate_options(self.active_mod(), &lobby.mod_options, None, false)
+        {
+            self.status = why;
+            self.shell.start_failed();
+            return;
+        }
         let (Some(install), Some(file)) = (self.install.as_ref(), self.map_source(lobby.map))
         else {
             self.shell.start_failed();
             return;
         };
+        if lobby.map == install.maps.len() + self.active_mod().map_or(0, |p| p.maps.len())
+            && self
+                .generation
+                .selected
+                .as_ref()
+                .is_none_or(|p| p.options != lobby.mod_options)
+        {
+            self.status = "Options changed. Generate a new map.".into();
+            self.shell.start_failed();
+            return;
+        }
         let Some(vfs) = self.vfs.take() else {
             self.shell.start_failed();
             return;
@@ -2084,6 +2115,10 @@ impl Client {
     }
 
     fn invalidate_list_layout(&mut self) {
+        if self.options_open {
+            self.cancel_game_gesture();
+            self.setup_targets = Default::default();
+        }
         if self.cameo_press.is_some()
             || self.shell.screen == Screen::Menu
             || self.sharing_dialog_open()
@@ -2200,7 +2235,9 @@ impl Client {
             if self.screen_scroll != before {
                 // Input can arrive before the next frame. Invalidate the
                 // moving targets now, keeping the focus order for Tab.
-                if self.remote_review.is_some() {
+                if self.options_open {
+                    self.setup_targets.list.clear();
+                } else if self.remote_review.is_some() {
                     self.menu_targets.list.clear();
                 } else if self.editor.is_some() {
                     self.menu_targets.list.retain(
@@ -2802,10 +2839,12 @@ impl Client {
                 }
                 // These menus can change while a finger is down. Check
                 // the real contact and lift against their respective frames.
-                if matches!(
-                    self.shell.screen,
-                    Screen::Menu | Screen::Multiplayer | Screen::Room
-                ) {
+                if self.options_open
+                    || matches!(
+                        self.shell.screen,
+                        Screen::Menu | Screen::Multiplayer | Screen::Room
+                    )
+                {
                     self.menu_focus.shown = false;
                     self.net_focus.shown = false;
                     self.setup_focus.shown = false;
@@ -2849,6 +2888,7 @@ impl Client {
     fn press_origin(&self, at: Point, touch: bool) -> PressOrigin {
         let ui = || self.ui_scale().to_ui(at);
         let (menu, net, room) = match self.shell.screen {
+            _ if self.options_open => (None, None, self.setup_targets.hit(ui())),
             Screen::Menu => (self.menu_targets.hit(ui()), None, None),
             Screen::Multiplayer => (None, self.net_targets.hit(ui()), None),
             Screen::Room => (None, None, self.setup_targets.hit(ui())),
@@ -2955,6 +2995,14 @@ impl Client {
             _ if b != Button::Left
                 || pressed.is_none()
                 || (self.busy && self.editor.is_none() && self.remote_review.is_none()) => {}
+            _ if self.options_open => {
+                if let Some(hit) = self.setup_targets.hit(q)
+                    && matches!(pressed,Some((Button::Left,origin)) if origin.room==Some(hit))
+                {
+                    self.setup_focus.at = Some(hit);
+                    self.option_press(hit);
+                }
+            }
             Screen::Menu => {
                 if let Some(hit) = self.menu_targets.hit(q) {
                     if !matches!(pressed, Some((Button::Left, origin)) if origin.menu == Some(hit))
@@ -3216,6 +3264,12 @@ impl Client {
             self.group_held = false;
         }
         if self.file_key(k, down, synthetic) {
+            return;
+        }
+        if self.options_open {
+            if down && !synthetic {
+                self.option_key(k);
+            }
             return;
         }
         // Enter presses the open options menu's focused control, or places
@@ -3539,6 +3593,9 @@ impl Client {
         if !on {
             if self.editor.is_some() || self.remote_review.is_some() {
                 self.menu_focus = Focus::new();
+            }
+            if self.options_open {
+                self.setup_focus = Focus::new();
             }
             if self.sharing_dialog_open() {
                 self.net_focus = Focus::new();
@@ -4250,6 +4307,7 @@ impl Client {
         self.keyboard = self.keyboard_layout();
         let safe = self.effective_safe();
         let list = match &self.shell.screen {
+            _ if self.options_open => self.option_frame(hover),
             Screen::Menu if self.remote_review.is_some() => self.remote_review_frame(hover),
             Screen::Menu if self.editor.is_some() => self.mod_manager_frame(hover),
             Screen::Menu => {

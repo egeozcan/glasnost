@@ -5,9 +5,10 @@ use std::sync::Arc;
 
 use glasnost_ini::Document;
 use glasnost_mapgen::{
-    Pack, Palette, Recipe, SIZES, STARTS, THEATERS, generate_with_logs, generators,
+    Pack, Palette, Recipe, SIZES, STARTS, THEATERS, generate_with_options, generators,
 };
 use glasnost_net::lobby::content::FileInfo;
+use glasnost_sim::mod_options::ModOptions;
 use glasnost_ui::mapgen::{GenHit, GeneratorView};
 use glasnost_ui::mappick::{MapList, MapQuery, Shown};
 use glasnost_ui::setup::{MapEntry, SetupHit};
@@ -24,6 +25,7 @@ pub(super) const SEED_LEN: usize = 10;
 pub struct Generation {
     ticket: Arc<()>,
     recipe: Recipe,
+    options: ModOptions,
     name: String,
     source: String,
     palette: Option<Palette>,
@@ -39,6 +41,7 @@ pub struct Generated {
 /// Keep sharing eligibility with the immutable bytes it describes. A local
 /// generator preview can still be played if it exceeds the room limits.
 pub(super) struct Preview {
+    pub(super) options: ModOptions,
     pub(super) map: Arc<LocalMap>,
     pub(super) sharing: Result<FileInfo, String>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -64,33 +67,36 @@ impl Generation {
         let Some(palette) = &self.palette else {
             return self.failed("Load a game folder first".into());
         };
-        let result = generate_with_logs(self.recipe, &self.source, palette).map(|(bytes, logs)| {
-            for line in &logs {
-                log::info!("[mod-mapgen] {}: {line}", self.name);
-            }
-            let (info, starts, sharing) = match super::mod_package::check_layout(&bytes) {
-                Ok((info, starts)) => (info, starts, Ok(FileInfo::of(&bytes))),
-                Err(why) => {
-                    let doc = Document::parse(&bytes, Default::default(), &mut Vec::new());
-                    (map_info_of(&doc), u32::from(self.recipe.players), Err(why))
+        let result = generate_with_options(self.recipe, &self.source, palette, &self.options).map(
+            |(bytes, logs)| {
+                for line in &logs {
+                    log::info!("[mod-mapgen] {}: {line}", self.name);
                 }
-            };
-            let map = Arc::new(LocalMap {
-                hash: glasnost_net::start::content_hash(&bytes),
-                info,
-                entry: MapEntry {
-                    label: format!("{} #{}", self.name, self.recipe.seed),
-                    starts,
-                },
-                bytes,
-            });
-            Preview {
-                map,
-                sharing,
-                #[cfg(not(target_arch = "wasm32"))]
-                logs,
-            }
-        });
+                let (info, starts, sharing) = match super::mod_package::check_layout(&bytes) {
+                    Ok((info, starts)) => (info, starts, Ok(FileInfo::of(&bytes))),
+                    Err(why) => {
+                        let doc = Document::parse(&bytes, Default::default(), &mut Vec::new());
+                        (map_info_of(&doc), u32::from(self.recipe.players), Err(why))
+                    }
+                };
+                let map = Arc::new(LocalMap {
+                    hash: glasnost_net::start::content_hash(&bytes),
+                    info,
+                    entry: MapEntry {
+                        label: format!("{} #{}", self.name, self.recipe.seed),
+                        starts,
+                    },
+                    bytes,
+                });
+                Preview {
+                    options: self.options,
+                    map,
+                    sharing,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    logs,
+                }
+            },
+        );
         Generated {
             ticket: self.ticket,
             palette: self.palette,
@@ -237,7 +243,11 @@ impl State {
         }
     }
 
-    fn request(&mut self, custom: Option<&Result<String, String>>) -> Result<Generation, String> {
+    fn request(
+        &mut self,
+        options: ModOptions,
+        custom: Option<&Result<String, String>>,
+    ) -> Result<Generation, String> {
         self.invalidate();
         let seed = self
             .seed
@@ -259,6 +269,7 @@ impl State {
             theater: THEATERS[self.theater],
         };
         Ok(Generation {
+            options,
             ticket,
             recipe,
             name,
@@ -351,6 +362,35 @@ impl Client {
         }
     }
 
+    /// A preview is an immutable result of its inputs, including mod choices.
+    pub(super) fn invalidate_option_maps(&mut self) -> bool {
+        self.generation.invalidate();
+        self.generation.cancel_pending();
+        self.previews.forget(super::maps::DRAFT);
+        if self.generation.selected.take().is_none() {
+            return false;
+        }
+        if let Some(i) = &self.install {
+            let at = i.maps.len() + self.generation.maps.len();
+            self.previews.forget(at);
+            self.map_list = local_maps(i, &self.generation);
+            if let Some(s) = &mut self.shell.setup
+                && s.map == at
+            {
+                s.choose_map(0, self.map_list.entries());
+            }
+            if self
+                .rules_error
+                .as_ref()
+                .is_some_and(|(index, _)| *index == at)
+            {
+                self.rules_error = None;
+            }
+            self.refilter_maps();
+        }
+        true
+    }
+
     fn preview_map(&mut self) {
         self.shell.picker.typing = false;
         if self.setup_focus.shown {
@@ -359,7 +399,13 @@ impl Client {
             self.setup_focus.at = Some(SetupHit::Generate(GenHit::Preview));
         }
         self.reset_scroll();
-        match self.generation.request(self.lua_map.as_ref()) {
+        let options = self
+            .shell
+            .setup
+            .as_ref()
+            .map(|s| s.mod_options.clone())
+            .unwrap_or_default();
+        match self.generation.request(options, self.lua_map.as_ref()) {
             Ok(request) => {
                 // Use a private search order for a cold look-up. The live
                 // mount remains usable even on failure or cancellation.
@@ -412,6 +458,10 @@ impl Client {
         let Some(m) = self.generation.draft.take() else {
             return;
         };
+        if m.options != setup.mod_options {
+            self.generation.error = Some("Options changed. Generate a new preview.".into());
+            return;
+        }
         let index = install.maps.len() + self.generation.maps.len();
         // Every generated map shares this slot. A previous map's rules
         // error doesn't apply to the newly accepted bytes.

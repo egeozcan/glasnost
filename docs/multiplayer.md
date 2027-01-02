@@ -11,11 +11,15 @@ Only the host needs to pick [mod ZIPs](game/mod-packages.md). Everyone needs the
 3. Invite the other players. Each guest sees the load order, names, download sizes, any generated map and the Lua programs each ZIP declares. Choose **Download and join** once to use the whole list for this room. Gameplay Lua can inspect and change units on all sides. Only accept files from people you trust.
 4. Use the map arrows to move between shared layouts and installed maps. Everyone must already have an installed map you choose. To use the last enabled mod opponent, set a computer row to **Mod Lua**. Gameplay scripts run automatically with any opponent. The guests choose **Ready**, then the host chooses **Start game**.
 
-**Generated layouts.** After applying mods, use **Skirmish → Choose map → Generate map → Use map**, then go back. Choose **Share ZIPs and map** to start with that layout or **Share ZIPs only** to keep it private. For one mod the buttons say **Share ZIP and map** and **Share ZIP only**. Without mods, **Share map and host** shares just the finished map. Guests play the same bytes without running a generator. A generator included in a ZIP travels with the ZIP.
+**Mod options.** If the ZIPs offer [settings](game/mod-packages.md#choose-mod-options), choose **Mod options** on the sharing screen before hosting. In a new room sharing the ZIPs, only the current host can edit the choices. Guests can inspect them before choosing **Ready**. A change clears readiness, even if the host later changes it back. Check the new values and ready up again. Everyone plays with the room's choices, including players who reconnect.
+
+**Generated layouts.** After applying mods and setting any options, use **Skirmish → Choose map → Generate map → Preview → Use map**, then go back. Choose **Share ZIPs and map** to start with that layout or **Share ZIPs only** to keep it private. For one mod the buttons say **Share ZIP and map** and **Share ZIP only**. Without mods, **Share map and host** shares just the finished map. Guests play the same bytes without running a generator. A generator included in a ZIP travels with the ZIP.
+
+Sharing a generated map with mod options locks **all** choices while that map is selected. Switch to an installed or packaged map to edit them. Confirming a return to the shared layout restores its original choices. To play a generated map with different settings, make a new preview in Skirmish, accept it and host a new room.
 
 **What leaves your device.** Share only files you can distribute. Guests can receive every enabled ZIP in full, even before taking a seat. This includes unused files, replaced rules and overridden artwork. Keep private files and game assets out of the archives and share invitations and codes privately. Your game folder, disabled mods, loose overrides and unfinished map drafts stay on your machine. Browser rooms send files over WebRTC. A relay forwards the bytes without keeping a copy. Other players in that room can serve the files after a host change or for a reconnect.
 
-**Keeping content private.** Choose **Host without sharing** to play with the usual installed maps, matching local rules and bundled Lua opponent. Package gameplay scripts are off. With no mods or accepted layout selected, hosting works as usual.
+**Keeping content private.** Choose **Host without sharing** to play with the usual installed maps, matching local rules and bundled Lua opponent. Package gameplay scripts and mod options stay off whenever the room has no shared ZIPs, including rooms sharing only a finished map.
 
 **If a download fails.** Declining, cancelling, losing the connection or leaving keeps your previous selection. A seat is taken only after verification, so it can fill up meanwhile. Ask the host for an open seat and a new invite if needed. The shared ZIPs together can be up to 64 MiB with a separate 4 MiB limit for the finished layout. Use a smaller selection on slow connections, especially if you may need to reconnect.
 
@@ -25,7 +29,7 @@ Any connected player can open **Options → Save & replay → Save game** during
 
 1. Once the old room is gone, load the same base game. Choose **Multiplayer → Host from save → Open file** and pick the `.gsave`. You can also use **Saves & replays** on the main menu. Resolve any missing [match files](match-files.md) before choosing **Host from save**.
 2. Enter a name, choose browser or relay hosting and review **Share and host**. This sends the saved state, original public names and order history, any generated layout and the resolved mod ZIPs to guests. Even a references-only save needs the original files resolved for sharing. Only host files you can distribute. Loose rules overrides stay private and have to match on each device.
-3. Invite guests normally. Each reviews the offer and chooses **Download and join**. Everyone needs the same current build and compatible game files. The room keeps its original map, teams, colours, computer players and seed.
+3. Invite guests normally. Each reviews the offer and chooses **Download and join**. Everyone needs the same current build and compatible game files. The room keeps its original map, teams, colours, computer players and seed. Mod options are fixed for everyone, including the host. A save from a private room keeps options off even if you share its rules ZIPs on resume.
 4. Check the original and current names. A matching name is a seat preference. Guests can **Claim** an empty human seat. The host can choose **Move**, then **Move here** or **Swap**. A replacement can play any available human army.
 5. For each absent player, wait or choose **Set idle**. Idle armies remain in the world and receive no new player orders. **Wait** reverses this choice before play. A player can claim that army before the start, or when hosting a later save. You can resume alone this way.
 6. Guests choose **Ready**, then the host chooses **Resume**. Any seat change, arrival or departure clears readiness. If the seats change while your click is in transit, check your army and confirm again. Every client verifies the original start and saved state before advancing. Use a matching original build or watch the recording if the game cannot verify the save.
@@ -56,7 +60,7 @@ If both players have the same [signaling service](../signaling/README.md) config
 
 ## Relay rooms
 
-A **relay** (`glasnost-relay`) manages rooms and forwards messages for desktop and browser clients. It forwards any shared files and needs no install. Use a relay built with the same protocol as the players (version 18 with skirmish upgrade orders). Optional direct WebRTC links can deliver orders sooner. The relay continues to carry every message if a direct link fails.
+A **relay** (`glasnost-relay`) manages rooms and forwards messages for desktop and browser clients. It forwards any shared files and needs no install. Use protocol **19** on the relay and all clients. Version 18 cannot join, even without mods. Optional direct WebRTC links can deliver orders sooner. The relay continues to carry every message if a direct link fails.
 
 What you need:
 

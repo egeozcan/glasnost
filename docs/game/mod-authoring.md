@@ -14,6 +14,7 @@ Start with a working ZIP, change one thing, then play it. You can make a new arm
 | Mix a rules patch, new unit, map, generator, model and computer opponent | [Signal Reach ZIP](../../site/mods/Signal-Reach.zip?raw=1) · [sources](../../crates/app/examples/signal_reach/) |
 | Make a small mod from scratch | [Opening Funds](#two-files-from-scratch) |
 | Write only one component | [Six independent recipes](#six-independent-recipes) |
+| Let players choose settings before a match | [Mod options](#mod-options) |
 | Automate a build | [Run the checker](#run-the-checker) · [Agent workflow](mods-for-agents.md) |
 
 On GitHub, if clicking a ZIP shows a file page, choose **Download raw file**. The downloads run on the [Free Pack](../free-pack.md). Keep a clean copy of each original ZIP.
@@ -271,6 +272,56 @@ game.notify("Rally! The first unit on each side has extra armour.")
 ```
 
 Choose **Mods → Add ZIP → Apply → Skirmish**. Check **Gameplay Lua** on the menu and the Rally message in the match. The ability is active even with a non-Lua opponent. To check a change during battle, [try Field Repairs](../dev/lua-gameplay.md#try-it-with-two-files). For a timer, events and per-vehicle memory together, edit [Second Wind](../../crates/app/examples/second_wind/content/wind.lua). Increase `game.tick + 90` to `game.tick + 180` for a longer boost. Rebuild the ZIP and use **Watch game** to observe it. The [API reference](../dev/lua-gameplay.md) explains how to work within the event, command, roster and memory limits.
+
+## Mod options
+
+Give players a choice without shipping several ZIPs. **Lake Guard** combines a starting armour bonus with a choice of lake size. Put this complete `mod.json` beside [guard.lua](../dev/lua-gameplay.md#read-mod-options) and [lake.lua](../dev/lua-mapgen.md#read-mod-options). Copy each linked code block into the named file.
+
+```json
+{
+  "schema": 1,
+  "id": "lake-guard",
+  "name": "Lake Guard",
+  "version": "1.0",
+  "scripts": [{ "file": "guard.lua", "events": ["start"], "units": true }],
+  "generators": [{ "name": "Lake", "file": "lake.lua" }],
+  "options": [
+    {
+      "key": "guard_enabled", "label": "Starting guard", "type": "bool",
+      "description": "Give the first mobile unit on each side extra armour.",
+      "default": true
+    },
+    {
+      "key": "guard_armour", "label": "Guard armour (%)", "type": "int",
+      "min": 110, "max": 200, "step": 10, "default": 150
+    },
+    {
+      "key": "lake_size", "label": "Lake size", "type": "enum",
+      "choices": [
+        { "id": "small", "label": "Pond" },
+        { "id": "large", "label": "Deep lake" }
+      ],
+      "default": "small"
+    }
+  ]
+}
+```
+
+[Pack the three files](#pack-the-files) and [check the ZIP](#run-the-checker). Apply it, open **Skirmish → Mod options**, choose **Deep lake**, then preview **Mod Lake**. Try **Pond** with the same seed. Start a match with **Starting guard** on and look for the guard message. Turn it off for the next match. The declarations supply controls and values. The scripts decide what they do.
+
+### Declaration rules
+
+* `options` is optional in schema 1. Omit it or use `[]` for no options. A nonempty list can be the only content of a ZIP, for example to supply settings to a companion script. Older clients that predate this field reject it, even when empty.
+* Use up to **16 options per ZIP** and **32 across enabled ZIPs**. Keep the whole manifest within 64 KiB. Each option needs `key`, `label`, `type` and `default`. You can add a `description`. Option and choice labels take 1–40 printable ASCII characters, descriptions 1–160. Use one line with no leading or trailing spaces.
+* Give the package a stable `id` matching `[a-z0-9][a-z0-9_.-]{0,47}`. If omitted, the game joins the alphanumeric parts of the name with hyphens and lowercases the result (`Lake Guard` becomes `lake-guard`). An option owner's ID must be nonempty and unique among **all** enabled packages. A key must match `[a-z][a-z0-9_]{0,31}` and be unique across the full selection. Prefix keys to avoid clashes. Load order cannot resolve a duplicate.
+
+| `type` | Additional required fields | Accepted values and defaults |
+| --- | --- | --- |
+| `bool` | None | JSON `true` or `false` |
+| `int` | `min`, `max`, `step` | Signed 32-bit JSON integers throughout. Require `min < max` and positive `step`. Starting at `min`, whole steps must reach both the default and `max`, with at most 1,000 steps to `max`. Negative bounds are allowed. |
+| `enum` | `choices` | 2–16 objects with `id` and `label`. IDs match `[a-z0-9][a-z0-9_.-]{0,31}`. Within one list, IDs must be unique and labels must differ ignoring ASCII case. Use an ID such as `"large"` for the default. |
+
+The loader rejects missing, repeated, unknown or misplaced fields, explicit `null`, wrong types and out-of-range defaults. For example, `155` misses the armour step, `150.0` and `15e1` fail integer parsing, and `"Deep lake"` is a label. Run `mod_tool check` with the full load order to catch conflicts. With a game folder it exercises generators and matches using manifest defaults, independent of [local choices](mod-packages.md#choose-mod-options).
 
 ## Combine the components
 

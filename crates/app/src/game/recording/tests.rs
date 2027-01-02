@@ -929,3 +929,237 @@ fn prepare_enforces_target_game_compatibility() {
         "{err:?}"
     );
 }
+
+fn option_set() -> std::sync::Arc<ModSet> {
+    use crate::game::mod_package::{ModLibrary, ModPackage, tests::zip};
+    let bytes = zip(&[(
+        "mod.json",
+        br#"{"schema":1,"name":"Waves","id":"waves","options":[
+        {"key":"count","label":"Count","type":"int","min":-2,"max":6,"step":2,"default":0}
+    ]}"#,
+    )]);
+    ModLibrary::single(std::sync::Arc::new(ModPackage::parse(&bytes).unwrap()))
+        .resolve()
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn option_only_save_replay_and_checkpoint_require_the_same_values() {
+    use glasnost_sim::mod_options::Value;
+    let mods = option_set();
+    let mut values = mods.option_defaults();
+    values.set("waves", "count", Value::Int(-2)).unwrap();
+    let start = || {
+        let mut g = opening();
+        g.set_mod_options(values.clone()).unwrap();
+        g
+    };
+    let mut g = start();
+    let mut ring = capture::Ring::new(&g);
+    for _ in 0..12 {
+        g.step();
+    }
+    ring.index.insert(capture::Snapshot::take(&g));
+    for _ in 0..12 {
+        g.step();
+    }
+    let mut deps = inputs(&g);
+    deps.package = Some(mods.clone());
+    let file = decoded(&MatchFile::capture(
+        &g,
+        &ring,
+        &deps,
+        Kind::Save,
+        View::default(),
+        g.world.game_speed,
+    ));
+    let raw = MatchFile::decode(g.replay().to_bytes().into()).unwrap();
+    assert_eq!(raw.core.journal, file.core.journal);
+    assert_eq!(file.restore(&start()).unwrap().save(), g.save());
+    let mut wrong = opening();
+    wrong.set_mod_options(mods.option_defaults()).unwrap();
+    assert!(file.restore(&wrong).is_none());
+    assert!(Seek::rebuild(&wrong, &file.core.journal).is_err());
+    assert!(Playback::new(file.clone(), &mut wrong).is_err());
+    let mut fresh = start();
+    let mut player = Playback::new(file, &mut fresh).unwrap();
+    player.seek_to(&fresh, player.end()).unwrap();
+    let mut seek = selected_point(&mut player);
+    assert_eq!(seek.start, 12);
+    while !seek.advance(&player.file.core.journal).unwrap() {}
+    assert_eq!(seek.game.save(), g.save());
+    assert_eq!(player.file.core.verify(&seek.game), Origin::Exact);
+    let mut damaged = player.file;
+    damaged.core.formats = Some((1, 1));
+    damaged.core.journal.mod_options = mods.option_defaults();
+    assert_eq!(damaged.core.verify(&g), Origin::Unverified);
+    assert!(damaged.core.check_start(&fresh).is_err());
+}
+
+#[test]
+fn required_options_survive_optional_metadata_recovery_without_lossy_json() {
+    let mut g = opening();
+    g.set_mod_options(option_set().option_defaults()).unwrap();
+    let file = capture(&g, &capture::Ring::new(&g), Kind::Replay);
+    let bytes = file.encode(false, false).unwrap();
+    let mut m: serde_json::Value = serde_json::from_slice(&bytes[44..]).unwrap();
+    assert_eq!(
+        m["required"],
+        serde_json::json!(["journal-v1", "mod-options-v1"])
+    );
+    m["core"]["view"] = serde_json::json!("unsupported");
+    let read = |s: &str| MatchFile::decode(wrap(s.as_bytes(), &[]));
+    let good = m.to_string();
+    assert_eq!(read(&good).unwrap().core.journal, *g.replay());
+    for (field, replacement) in [
+        (r#""key":"count""#, r#""key":"other","key":"count""#),
+        (r#""Int":0"#, r#""Int":1,"Int":0"#),
+        (r#""mod_options":"#, r#""mod_options":[],"mod_options":"#),
+        (r#""journal":"#, r#""journal":{},"journal":"#),
+        (r#""mod_id":"waves""#, r#""extra":1,"mod_id":"waves""#),
+    ] {
+        let changed = good.replacen(field, replacement, 1);
+        assert_ne!(good, changed);
+        assert!(read(&changed).is_err(), "{field}");
+    }
+    m["required"] = serde_json::json!(["journal-v1"]);
+    assert!(read(&m.to_string()).is_err());
+    m["required"] = serde_json::json!(["journal-v1", "mod-options-v1"]);
+    m["core"]["journal"]["mod_options"] = serde_json::json!([]);
+    assert!(read(&m.to_string()).is_err());
+}
+
+#[test]
+fn shared_and_private_option_sources_are_pinned_in_saved_rooms() {
+    use crate::game::mod_package::Work;
+    let mods = option_set();
+    let values = mods.option_defaults();
+    let empty = ModOptions::default();
+    let private = Some(OptionSource::LocalRulesOnly);
+    let shared = Some(OptionSource::Shared);
+    // The installed row can even have the same bytes and public name.
+    let layout = std::sync::Arc::new(
+        crate::game::mod_package::shared_layout(
+            crate::game::mod_package::tests::tiny().text().into_bytes(),
+        )
+        .unwrap(),
+    );
+    for (source, options, generated) in [
+        (private, &empty, false),
+        (shared, &values, false),
+        (shared, &values, true),
+    ] {
+        assert!(validate_options(Some(&mods), options, source, true).is_ok());
+        assert!(validate_options(Some(&mods), options, None, true).is_err());
+        assert!(validate_options(None, options, source, true).is_err());
+        assert_eq!(
+            validate_options(Some(&mods), options, source, false).is_ok(),
+            source == shared
+        );
+        let mut setup = fixture::setup(5);
+        setup.skirmish.network = true;
+        setup.houses[0].ai = false;
+        let mut g = Game::new(
+            fixture::rules(),
+            &fixture::map(),
+            &layout.hash,
+            fixture::catalogue(),
+            setup,
+        )
+        .unwrap();
+        g.set_mod_options(options.clone()).unwrap();
+        let ring = capture::Ring::new(&g);
+        let mut lobby = Setup::new(&crate::game::install::setup_rules(
+            &fixture::ruleset(),
+            &fixture::rules(),
+        ));
+        lobby.resolve_colours(5);
+        lobby.fixes = ring.layers.play_fixes;
+        lobby.mod_options = options.clone();
+        lobby.option_layout_selected = generated;
+        let mut deps = inputs(&g);
+        deps.map.label = layout.entry.label.clone();
+        deps.map.starts = layout.entry.starts;
+        deps.layout = generated.then(|| layout.clone());
+        deps.package = Some(mods.clone());
+        deps.roster = Some(Roster {
+            setup: lobby,
+            names: vec!["A".into(), "B".into()],
+            shared_scripts: false,
+            option_source: source,
+        });
+        let file = decoded(&MatchFile::capture(
+            &g,
+            &ring,
+            &deps,
+            Kind::Save,
+            View::default(),
+            g.world.game_speed,
+        ));
+        let mut work = Work::default();
+        let (mut offer, saved) =
+            pollster::block_on(SavedRoom::host(file.clone(), &mut work)).unwrap();
+        assert_eq!(offer.resume.as_ref().unwrap().option_source, source);
+        assert_eq!(offer.layout.is_some(), generated);
+        assert!(offer.layout_binding.is_none());
+        if generated {
+            // The stripped network file alone must not open from disk via an alias.
+            assert!(MatchFile::decode(saved.bytes.clone()).is_err());
+        }
+        let receive = |offer: &glasnost_net::lobby::content::Offer, work: &mut Work| {
+            pollster::block_on(SavedRoom::receive(saved.bytes.clone(), offer, work))
+        };
+        let received = receive(&offer, &mut work).unwrap();
+        assert_eq!(received.file.core.roster, deps.roster);
+        assert_eq!(received.file.restore(&g).unwrap().save(), g.save());
+        offer.resume.as_mut().unwrap().option_source = None;
+        assert!(receive(&offer, &mut work).is_err());
+        let mut header = serde_json::json!({
+            "version":2, "min_reader":1, "required":["journal-v1","mod-options-v1"],
+            "core":file.core,
+        });
+        header["core"]["roster"]
+            .as_object_mut()
+            .unwrap()
+            .remove("option_source");
+        assert!(MatchFile::decode(wrap(&serde_json::to_vec(&header).unwrap(), &[])).is_err());
+        let mut malformed = file.clone();
+        malformed
+            .core
+            .roster
+            .as_mut()
+            .unwrap()
+            .setup
+            .option_layout_selected = !generated;
+        assert!(malformed.encode(false, false).is_err());
+        let mut malformed = file;
+        if source == shared {
+            malformed.core.journal.mod_options = empty.clone();
+        } else {
+            malformed.core.roster.as_mut().unwrap().shared_scripts = true;
+        }
+        assert!(malformed.encode(false, false).is_err());
+    }
+    assert!(validate_options(Some(&mods), &empty, shared, true).is_err());
+    assert!(validate_options(Some(&mods), &values, private, true).is_err());
+}
+
+#[test]
+fn legacy_room_json_omits_option_fields_and_rejects_an_invalid_source() {
+    let roster = Roster {
+        setup: Setup::new(&crate::game::install::setup_rules(
+            &fixture::ruleset(),
+            &fixture::rules(),
+        )),
+        names: vec!["A".into(), "B".into()],
+        shared_scripts: false,
+        option_source: None,
+    };
+    let bytes = serde_json::to_string(&roster).unwrap();
+    assert!(!bytes.contains("option"));
+    assert_eq!(serde_json::from_str::<Roster>(&bytes).unwrap(), roster);
+    let mut invalid = serde_json::to_value(&roster).unwrap();
+    invalid["option_source"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<Roster>(invalid).is_err());
+}

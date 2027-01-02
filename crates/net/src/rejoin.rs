@@ -152,7 +152,10 @@ impl Transfer {
         let g = crate::sim::load_snapshot(like, &self.save).map_err(RejoinError::Load)?;
         // A Lua replay binds the strategy and public map summary as well
         // as the rules. Check against the rejoining peer's own game.
-        if g.replay().rules_hash != like.replay().rules_hash {
+        if g.replay().rules_hash != like.replay().rules_hash
+            || g.replay().mod_options != like.replay().mod_options
+            || g.replay().setup != like.replay().setup
+        {
             return Err(RejoinError::Load("replay inputs differ".into()));
         }
         // spec: S-0201 claim 1. Count the final tick too. The game hash
@@ -240,6 +243,90 @@ impl Assembler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_and_rejoin_bind_options_even_without_lua() {
+        use crate::Config;
+        use crate::start::{Field, Params, StartInfo, replay_setup_hash, setup_hash};
+        use glasnost_ai::fixture;
+        use glasnost_sim::mod_options::{Entry, ModOptions, Value};
+        use sha2::{Digest, Sha256};
+
+        let make = |waves: Option<bool>| {
+            let mut setup = fixture::setup(5);
+            setup.skirmish.network = true;
+            setup.houses[0].ai = false;
+            let mut game = Game::new(
+                fixture::rules(),
+                &fixture::map(),
+                "fixture",
+                fixture::catalogue(),
+                setup,
+            )
+            .unwrap();
+            if let Some(waves) = waves {
+                game.set_mod_options(
+                    ModOptions::new(vec![Entry {
+                        mod_id: "example".into(),
+                        key: "waves".into(),
+                        value: Value::Bool(waves),
+                    }])
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+            game
+        };
+        let id = [1; 32];
+        let info = |g: &Game, content| {
+            StartInfo::for_game("test", g, "fixture", Params::default(), content)
+        };
+        let empty = make(None);
+        let replay = empty.replay();
+        assert_eq!(replay_setup_hash(replay), setup_hash(&replay.setup));
+        let mut old = Sha256::new();
+        old.update(b"glasnost shared setup v1");
+        old.update(id);
+        old.update(postcard::to_allocvec(&replay.setup).unwrap());
+        old.update(&replay.rules_hash);
+        assert_eq!(
+            info(&empty, Some(id)).setup_hash,
+            hex(&old.finalize().into())
+        );
+
+        let mut game = make(Some(true));
+        let other = make(Some(false));
+        let same = make(Some(true));
+        assert_ne!(
+            replay_setup_hash(game.replay()),
+            replay_setup_hash(other.replay())
+        );
+        for content in [Some(id), None] {
+            let start = info(&game, content);
+            assert_eq!(start, info(&same, content));
+            for wrong in [&empty, &other] {
+                assert_eq!(start.mismatch(&info(wrong, content)), Some(Field::Setup));
+            }
+        }
+        let mut selected = info(&game, Some(id));
+        let mut alias = selected.clone();
+        selected.bind_layout_selection(true);
+        alias.bind_layout_selection(false);
+        assert_eq!(selected.mismatch(&alias), Some(Field::Setup));
+        assert_eq!(alias.mismatch(&info(&game, Some(id))), Some(Field::Setup));
+        let mut session = Session::new(Config::new(30), selected, 0, 0).unwrap();
+        for tick in 0..5 {
+            session.step(tick, &mut game).unwrap();
+        }
+        let transfer = Transfer::of(&session, &game).unwrap();
+        assert!(transfer.load(&other).is_err());
+        assert!(transfer.load(&empty).is_err());
+        let mut restored = transfer.load(&same).unwrap();
+        assert_eq!(restored.replay().mod_options, game.replay().mod_options);
+        restored.step();
+        game.step();
+        assert_eq!(restored.state_hash(), game.state_hash());
+    }
 
     #[test]
     fn lua_checkpoint_rejoins_with_the_bundled_strategy_only() {

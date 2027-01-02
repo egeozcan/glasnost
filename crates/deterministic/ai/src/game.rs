@@ -9,7 +9,7 @@
 //! rules and the pending-order limit apply, and a refused order is simply
 //! not applied). Its state is part of the saved game and of the state
 //! hash, so a save in mid-game, loaded and continued, plays on alike, and
-//! a replay holds only the setup and the person's orders: replaying it runs
+//! a replay holds the setup, mod options and the person's orders: replaying it runs
 //! the AI again.
 //!
 //! A local mod can also supply [`gameplay`] programs. The start batch runs
@@ -22,6 +22,7 @@ use glasnost_map::Map;
 use glasnost_map::terrain::TileCatalogue;
 use glasnost_sim::econ::victory;
 use glasnost_sim::load::{LoadError, new_game};
+use glasnost_sim::mod_options::ModOptions;
 use glasnost_sim::orders::{self, Order};
 use glasnost_sim::probe::{Phase, Probe};
 use glasnost_sim::rules::SimRules;
@@ -45,6 +46,10 @@ pub const GAME_FORMAT_VERSION: u32 = 212;
 const SCRIPTED_FORMAT: u32 = GAME_FORMAT_VERSION | (1 << 31);
 // nocite: design: bit 30 announces trailing extended gameplay script state (e.g. PRNG)
 const SCRIPTED_EXT_FORMAT: u32 = SCRIPTED_FORMAT | (1 << 30);
+// nocite: design: #629, independent of both script bits and the inner World
+const OPTIONS_BIT: u32 = 1 << 28;
+// nocite: design: #629, before the gameplay tag, even for an options-only mod
+const OPTIONS_TAG: &str = ":mod-options-v1:";
 
 /// Bytes reserved beyond the world's save for the rest of a game save: a
 /// first guess at the brains and the replay, not a limit.
@@ -60,17 +65,46 @@ pub struct Game {
     seats: Vec<Seat>,
     /// The setup and the person's orders.
     replay: Replay,
+    /// Only a new game may accept options. Loading even a tick-zero
+    /// snapshot closes this gate, so no additional save field is needed.
+    options_locked: bool,
     /// Only for a selected gameplay mod. Kept apart from AI seats.
     gameplay: Option<Box<Scripts>>,
 }
 
 /// The saved form of the AI's part.
-#[derive(Serialize, Deserialize)]
-struct SavedGame {
+#[derive(Deserialize)]
+struct SavedGame<'a> {
     version: u32,
-    world: Vec<u8>,
+    world: &'a [u8],
     seats: Vec<Seat>,
     replay: Replay,
+}
+
+impl<'a> SavedGame<'a> {
+    /// Check both headers before interpreting the tail as script state.
+    /// Borrow the world so tools inspecting a save don't copy it.
+    fn decode(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), SaveError> {
+        let (mut saved, tail): (Self, _) =
+            postcard::take_from_bytes(bytes).map_err(|e| SaveError::Format(e.to_string()))?;
+        if (saved.version & OPTIONS_BIT == 0) != saved.replay.mod_options.is_empty() {
+            return Err(SaveError::Format(
+                "game and replay mod option markers disagree".into(),
+            ));
+        }
+        saved.version &= !OPTIONS_BIT;
+        match saved.version {
+            GAME_FORMAT_VERSION if tail.is_empty() => {}
+            SCRIPTED_FORMAT | SCRIPTED_EXT_FORMAT if !tail.is_empty() => {}
+            GAME_FORMAT_VERSION | SCRIPTED_FORMAT | SCRIPTED_EXT_FORMAT => {
+                return Err(SaveError::Format(
+                    "unexpected or missing gameplay data".into(),
+                ));
+            }
+            version => return Err(SaveError::Format(format!("game format version {version}"))),
+        }
+        Ok((saved, tail))
+    }
 }
 
 /// [`SavedGame`] written from borrows: the same fields in the same order,
@@ -85,7 +119,7 @@ struct SavedGameRef<'a> {
 
 /// A byte string written with the serializer's byte form. In postcard that
 /// is the length and the bytes, the same encoding as a sequence of `u8`, so
-/// [`SavedGame`] reads it back as its `Vec<u8>`; it is written in one copy
+/// [`SavedGame`] reads it back as a slice; it is written in one copy
 /// instead of one call per byte (#131).
 struct Bytes<'a>(&'a [u8]);
 
@@ -169,10 +203,26 @@ impl Game {
             world,
             seats,
             replay,
+            options_locked: false,
             gameplay: None,
         };
-        game.record_lua_inputs();
+        game.refresh_replay_identity();
         game
+    }
+
+    /// Bind the match's resolved mod values once, before installing scripts
+    /// or running a tick. The caller validates them against the active mods.
+    /// Options also apply to matches with no gameplay programs.
+    pub fn set_mod_options(&mut self, values: ModOptions) -> Result<(), SaveError> {
+        if self.options_locked || tick::ticks_run(&self.world) != 0 {
+            return Err(SaveError::Format(
+                "mod options already fixed for this game".into(),
+            ));
+        }
+        self.options_locked = true;
+        self.replay.mod_options = values;
+        self.refresh_replay_identity();
+        Ok(())
     }
 
     fn lua_ai_tag(&self) -> Option<String> {
@@ -211,9 +261,15 @@ impl Game {
         }
     }
 
-    // Keep the existing AI tag and bind any gameplay programs independently.
-    fn replay_identity(&self, ai: Option<String>) -> String {
-        let mut id = ai.unwrap_or_else(|| self.world.rules().hash.clone());
+    // Keep the existing AI tag and bind mod values and programs independently.
+    fn replay_identity(&self) -> String {
+        let mut id = self
+            .lua_ai_tag()
+            .unwrap_or_else(|| self.world.rules().hash.clone());
+        if !self.replay.mod_options.is_empty() {
+            id.push_str(OPTIONS_TAG);
+            id.push_str(&hex(&self.replay.mod_options.digest()));
+        }
         if let Some(scripts) = &self.gameplay {
             id.push_str(gameplay::REPLAY_TAG);
             id.push_str(&hex(&scripts.identity()));
@@ -221,11 +277,8 @@ impl Game {
         id
     }
 
-    fn record_lua_inputs(&mut self) {
-        let id = self.lua_ai_tag();
-        if id.is_some() || self.gameplay.is_some() {
-            self.replay.rules_hash = self.replay_identity(id);
-        }
+    fn refresh_replay_identity(&mut self) {
+        self.replay.rules_hash = self.replay_identity();
     }
 
     /// Whether any AI seat selects a named mod AI (`MOD_ID_BASE + i`) whose
@@ -234,18 +287,18 @@ impl Game {
         self.seats.iter().any(Seat::is_unbound_named)
     }
 
-    fn lua_inputs_match(&self) -> bool {
+    fn inputs_match(&self) -> bool {
         if self.has_unbound_named_ai() {
             return false;
         }
-        let id = self.lua_ai_tag();
-        if self.replay_identity(id) != self.replay.rules_hash {
+        if self.replay_identity() != self.replay.rules_hash {
             return false;
         }
-        // Gameplay programs run with any opponent. The entire roster must
+        // Gameplay programs and options apply with any opponent. The roster must
         // agree with what Seat::start would create from the replay. Retain
         // the legacy format's check of just the Lua players otherwise.
-        if self.gameplay.is_some() {
+        let full_roster = self.gameplay.is_some() || !self.replay.mod_options.is_empty();
+        if full_roster {
             let setup = &self.replay.setup.houses;
             // spec: S-0009 claim 28 and S-0412 claim 12. A computer slot
             // prevents unused-house cleanup. A saved removal must never
@@ -266,7 +319,7 @@ impl Game {
             .map(|(house, choice)| (house, crate::scripts::known(choice)));
         let saved = self.seats.iter().map(|s| (s.house(), s.choice()));
         let relevant = |(_, choice): &(HouseId, AiSeat)| {
-            self.gameplay.is_some() || crate::scripts::is_lua_script(choice.script)
+            full_roster || crate::scripts::is_lua_script(choice.script)
         };
         expected.filter(relevant).eq(saved.filter(relevant))
     }
@@ -315,7 +368,7 @@ impl Game {
             ));
         }
         self.apply_strategies(default_program, named)?;
-        self.record_lua_inputs();
+        self.refresh_replay_identity();
         Ok(())
     }
 
@@ -334,6 +387,7 @@ impl Game {
                 )));
             }
         }
+        self.options_locked = true;
         for seat in &mut self.seats {
             let script = seat.choice().script;
             if let Some(idx) = crate::scripts::mod_ai_index(script) {
@@ -377,7 +431,7 @@ impl Game {
         if !programs.is_empty() {
             self.bind_gameplay_scripts(programs)?;
         }
-        self.record_lua_inputs();
+        self.refresh_replay_identity();
         Ok(())
     }
 
@@ -402,7 +456,7 @@ impl Game {
             ));
         }
         self.bind_gameplay_scripts(programs)?;
-        self.record_lua_inputs();
+        self.refresh_replay_identity();
         Ok(())
     }
 
@@ -410,6 +464,7 @@ impl Game {
         let scripts = Box::new(Scripts::new(programs)?);
         Self::reserve_gameplay_ids(&mut self.world, &scripts)?;
         let override_v = scripts.override_victory();
+        self.options_locked = true;
         self.gameplay = Some(scripts);
         if override_v {
             self.world.gameplay_ext_mut().override_victory = true;
@@ -535,7 +590,7 @@ impl Game {
         self.world.reset_scripted_secondary();
         let seed = self.replay.setup.seed;
         if let Some(scripts) = &mut self.gameplay {
-            scripts.before_tick(&mut self.world, seed);
+            scripts.before_tick(&mut self.world, seed, &self.replay.mod_options);
         }
         let on = p.on();
         // design: own AI (AP1's seam): one pass over the objects builds a
@@ -613,7 +668,7 @@ impl Game {
         observe(&self.world);
         tick::step_with_continued_budget(&mut self.world, p);
         if let Some(scripts) = &mut self.gameplay {
-            scripts.after_tick(&mut self.world, seed);
+            scripts.after_tick(&mut self.world, seed, &self.replay.mod_options);
         }
         self.replay.ticks = tick::ticks_run(&self.world);
     }
@@ -720,12 +775,12 @@ impl Game {
         .expect("the AI state serializes")
     }
 
-    /// The replay so far: the setup and the person's orders.
+    /// The replay so far, including the fixed mod options and the person's orders.
     pub fn replay(&self) -> &Replay {
         &self.replay
     }
 
-    /// The state hash of the world, AI seats and any gameplay scripts.
+    /// The state hash of the world, AI seats, mod options and gameplay scripts.
     pub fn state_hash(&self) -> String {
         self.hash_with(&save::state_hash(&self.world))
     }
@@ -735,6 +790,12 @@ impl Game {
         let mut h = Sha256::new();
         h.update(world_hash.as_bytes());
         h.update(self.ai_state_bytes());
+        if !self.replay.mod_options.is_empty() {
+            h.update(b"\0mod-options-v1\0");
+            h.update(
+                postcard::to_allocvec(&self.replay.mod_options).expect("mod options serialize"),
+            );
+        }
         if let Some(scripts) = &self.gameplay {
             h.update(b"\0gameplay\0");
             h.update(scripts.encode(Vec::new()));
@@ -747,10 +808,15 @@ impl Game {
     }
 
     fn format_version(&self) -> u32 {
-        match &self.gameplay {
+        let version = match &self.gameplay {
             Some(scripts) if scripts.has_ext_state() => SCRIPTED_EXT_FORMAT,
             Some(_) => SCRIPTED_FORMAT,
             None => GAME_FORMAT_VERSION,
+        };
+        if self.replay.mod_options.is_empty() {
+            version
+        } else {
+            version | OPTIONS_BIT
         }
     }
 
@@ -931,6 +997,7 @@ impl Game {
             setup: r.setup.clone(),
             orders: Vec::new(),
             ticks: r.ticks,
+            mod_options: r.mod_options.clone(),
         };
         self.save_with(&save::save(&self.world), &header)
     }
@@ -957,19 +1024,17 @@ impl Game {
         self.finish_save(bytes)
     }
 
-    /// Does this save header request gameplay programs? Tools that cannot
+    /// Do the game and journal headers request gameplay programs? Tools that cannot
     /// supply them can explain this before looking for a mod's map or rules.
     /// The full save is still validated by [`Game::load_with_scripts`].
     pub fn save_requires_gameplay(bytes: &[u8]) -> bool {
-        postcard::take_from_bytes::<u32>(bytes)
-            .is_ok_and(|(version, _)| matches!(version, SCRIPTED_FORMAT | SCRIPTED_EXT_FORMAT))
+        SavedGame::decode(bytes).is_ok_and(|(s, _)| s.version != GAME_FORMAT_VERSION)
     }
 
     /// Inspect a saved game's seats without reconstructing the world, returning
     /// `(has_default_lua_seat, has_named_lua_seat)`.
     pub fn save_lua_seat_usage(bytes: &[u8]) -> Result<(bool, bool), SaveError> {
-        let (s, _): (SavedGame, _) =
-            postcard::take_from_bytes(bytes).map_err(|e| SaveError::Format(e.to_string()))?;
+        let (s, _) = SavedGame::decode(bytes)?;
         let has_default = s
             .seats
             .iter()
@@ -1092,7 +1157,9 @@ impl Game {
         let r = &mut game.replay;
         let t = r.ticks;
         if !r.orders.is_empty()
+            || r.version != journal.version
             || r.setup != journal.setup
+            || r.mod_options != journal.mod_options
             || r.map != journal.map
             || r.rules_hash != journal.rules_hash
             || t != tick::ticks_run(&game.world)
@@ -1131,6 +1198,7 @@ impl Game {
         if game.replay.version != self.replay.version
             || game.replay.ticks != tick::ticks_run(&game.world)
             || game.replay.setup != self.replay.setup
+            || game.replay.mod_options != self.replay.mod_options
             || game.replay.map != self.replay.map
             || game.replay.rules_hash != self.replay.rules_hash
             || game
@@ -1152,10 +1220,9 @@ impl Game {
         scripts: &[gameplay::Program],
         network: bool,
     ) -> Result<Self, SaveError> {
-        let (s, tail): (SavedGame, _) =
-            postcard::take_from_bytes(bytes).map_err(|e| SaveError::Format(e.to_string()))?;
+        let (s, tail) = SavedGame::decode(bytes)?;
         let gameplay = match s.version {
-            GAME_FORMAT_VERSION if scripts.is_empty() && tail.is_empty() => None,
+            GAME_FORMAT_VERSION if scripts.is_empty() => None,
             SCRIPTED_FORMAT | SCRIPTED_EXT_FORMAT if !scripts.is_empty() => {
                 let has_ext = s.version == SCRIPTED_EXT_FORMAT;
                 Some(Box::new(Scripts::restore(
@@ -1165,19 +1232,13 @@ impl Game {
                     has_ext,
                 )?))
             }
-            GAME_FORMAT_VERSION | SCRIPTED_FORMAT | SCRIPTED_EXT_FORMAT => {
+            _ => {
                 return Err(SaveError::Format(
                     "expected the original gameplay scripts and save data".into(),
                 ));
             }
-            _ => {
-                return Err(SaveError::Format(format!(
-                    "game format version {}",
-                    s.version
-                )));
-            }
         };
-        let mut world = save::load(&s.world, rules, catalogue)?;
+        let mut world = save::load(s.world, rules, catalogue)?;
         // Validate the saved extension and restore the program-derived ID reservation.
         match &gameplay {
             None => {
@@ -1215,10 +1276,26 @@ impl Game {
         }
         // Start and the timer phase follow the simulation's completed ticks.
         // The script states above were validated against the replay's count.
-        if gameplay.is_some() && s.replay.ticks != tick::ticks_run(&world) {
+        if (gameplay.is_some() || !s.replay.mod_options.is_empty())
+            && s.replay.ticks != tick::ticks_run(&world)
+        {
             return Err(SaveError::Format(
-                "gameplay replay and saved world disagree on completed ticks".into(),
+                "replay and saved world disagree on completed ticks".into(),
             ));
+        }
+        // Options may describe a generated map even in sandbox or Deathmatch.
+        // Neither mode grants permission to run custom Lua. Deathmatch adds
+        // commander state to the mode in play, so compare its kind only.
+        if !s.replay.mod_options.is_empty() {
+            let setup = &s.replay.setup;
+            if setup.skirmish.network != network
+                || world.econ.settings.network != network
+                || setup.sandbox == world.econ.end.active
+                || std::mem::discriminant(&setup.skirmish.mode)
+                    != std::mem::discriminant(&world.econ.settings.mode)
+            {
+                return Err(SaveError::Format("mod option game setup mismatch".into()));
+            }
         }
         for seat in &s.seats {
             // ai_state_bytes uses the declared choice to preserve the
@@ -1239,6 +1316,7 @@ impl Game {
             world,
             seats: s.seats,
             replay: s.replay,
+            options_locked: true,
             gameplay,
         };
         for seat in &mut game.seats {
@@ -1288,8 +1366,10 @@ impl Game {
                 seat.mark_named_bound();
             }
         }
-        if !game.lua_inputs_match() {
-            return Err(SaveError::Format("saved Lua inputs do not match".into()));
+        if !game.inputs_match() {
+            return Err(SaveError::Format(
+                "saved mod options or Lua inputs do not match".into(),
+            ));
         }
         Ok(game)
     }
@@ -1361,10 +1441,17 @@ impl Game {
         scripts: &[gameplay::Program],
         mut each: impl FnMut(&Game),
     ) -> Result<Self, SaveError> {
+        if replay.version != save::FORMAT_VERSION {
+            return Err(SaveError::Format(format!(
+                "replay format version {}",
+                replay.version
+            )));
+        }
         let base = replay
             .rules_hash
             .rsplit_once(gameplay::REPLAY_TAG)
             .map_or(replay.rules_hash.as_str(), |(id, _)| id);
+        let base = base.rsplit_once(OPTIONS_TAG).map_or(base, |(id, _)| id);
         let base_matches = replay.rules_hash == rules.hash
             || base == rules.hash
             || base
@@ -1381,6 +1468,7 @@ impl Game {
         }
         let mut g = Self::new(rules, map, &replay.map, catalogue, replay.setup.clone())
             .map_err(SaveError::Load)?;
+        g.set_mod_options(replay.mod_options.clone())?;
         let has_named_seat = g
             .seats
             .iter()
@@ -1397,9 +1485,9 @@ impl Game {
                 g.set_gameplay_scripts(scripts)?;
             }
         }
-        if g.replay.rules_hash != replay.rules_hash {
+        if g.replay.mod_options != replay.mod_options || g.replay.rules_hash != replay.rules_hash {
             return Err(SaveError::Format(
-                "Lua strategy, gameplay scripts or map preview mismatch".into(),
+                "mod options, Lua strategy, gameplay scripts or map preview mismatch".into(),
             ));
         }
         // spec: S-0201 claim 1 and S-0414 claim 8 (the final tick leaves the tick number at itself: count the ticks run; no tick runs after it, #463)
@@ -1427,6 +1515,9 @@ impl Game {
         }
     }
 }
+
+#[cfg(test)]
+mod mod_options_tests;
 
 #[cfg(test)]
 mod tests {

@@ -13,7 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { localCodes } from "./signal-fixture.mjs";
-import { needle, resident } from "./mod-fixture.mjs";
+import { matchOptions, needle, resident } from "./mod-fixture.mjs";
 
 const dist = fileURLToPath(new URL("../dist/site/", import.meta.url));
 const out = fileURLToPath(new URL("./out/", import.meta.url));
@@ -21,6 +21,7 @@ const live = process.argv.includes("--live");
 const mixed = process.argv.includes("--relay-guest");
 const resume = process.argv.includes("--resume");
 const ordered = process.argv.includes("--ordered");
+const options = resume && !ordered;
 const native = ordered ? fs.readFileSync(process.argv[process.argv.indexOf("--ordered") + 1], "utf8") : null;
 assert(!mixed || !live);
 const { signal } = JSON.parse(fs.readFileSync(path.join(dist, "site.json"), "utf8"));
@@ -169,12 +170,22 @@ async function sharedMod() {
   await load(host);
   await selectMods(host, ordered
     ? ["Frost-and-Ember.zip", "Second-Wind-Ability.zip", needle(59), needle(61)]
-    : ["Second-Wind.zip"], ordered);
+    : options ? ["Second-Wind.zip", matchOptions()] : ["Second-Wind.zip"], ordered);
   await multiplayer(host);
   await host.mouse.click(375, 295);
   await waitState(host, "sharing");
   await shot(host, "mod-host");
   assert(await host.locator("#browser-invite").isHidden());
+  if (options) {
+    await host.keyboard.press("ArrowDown");
+    await host.keyboard.press("Enter");
+    await waitState(host, "mod-options");
+    // Toggle waves and step the ticket count once before the room exists.
+    for (const key of ["ArrowDown", "Enter", "ArrowDown", "ArrowDown", "ArrowRight", "Escape"])
+      await host.keyboard.press(key);
+    await waitState(host, "sharing");
+    await host.keyboard.press("ArrowDown");
+  }
   await host.keyboard.press("ArrowDown");
   await host.keyboard.press("Enter");
   await host.locator("#browser-invite").waitFor();
@@ -213,6 +224,27 @@ async function sharedMod() {
   await shot(guest, "mod-lobby");
   await guest.mouse.click(825, 630);
   await waitState(host, "lobby 2 1 0");
+  if (options) {
+    // The host's first two focus stops are map selection and Mod options.
+    for (const key of ["ArrowDown", "ArrowDown", "Enter"]) await host.keyboard.press(key);
+    await waitState(host, "mod-options");
+    // Work backwards from Done past the last Reset to the enum.
+    for (const key of ["ArrowUp", "ArrowUp", "ArrowUp", "ArrowRight"])
+      await host.keyboard.press(key);
+    await waitState(guest, "lobby 2 0 0");
+    await host.keyboard.press("Escape");
+    await waitState(host, "lobby 2 0 0");
+    // A changed revision resets guest focus. Guests cannot edit any value.
+    await guest.keyboard.press("ArrowDown");
+    await guest.keyboard.press("Enter");
+    await waitState(guest, "mod-options");
+    await shot(guest, "mod-options");
+    await guest.keyboard.press("ArrowDown");
+    await guest.keyboard.press("Enter");
+    await waitState(guest, "lobby 2 0 0");
+    await guest.mouse.click(825, 630);
+    await waitState(host, "lobby 2 1 0");
+  }
   console.log("Guest accepted the room ZIP and is ready");
   await host.mouse.click(825, 630);
   await agreed([host, guest]);
@@ -252,6 +284,13 @@ async function resumeRoom() {
   const [download] = await Promise.all([guest.waitForEvent("download"),action(guest,"Save")]);
   const buffer = fs.readFileSync(await download.path());
   const manifest = JSON.parse(buffer.subarray(44,44+buffer.readUInt32LE(8)));
+  if (options) {
+    assert.deepEqual(manifest.core.journal.mod_options, [
+      { mod_id: "weather", key: "sky", value: { Enum: "wet" } },
+      { mod_id: "weather", key: "tickets", value: { Int: 15 } },
+      { mod_id: "weather", key: "waves", value: { Bool: false } },
+    ]);
+  }
   const tick = manifest.core.journal.ticks;
   assert.ok(tick > 0 && manifest.parts.some(p => p.kind === "zip"));
   await Promise.all([guest.close(),host.close()]);
