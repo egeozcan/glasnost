@@ -77,6 +77,27 @@ fn minimum_height_options_accept_keyboard_input_and_discard_held_arrows() {
 }
 
 #[test]
+fn absent_storage_warns_but_keeps_the_session_choice() {
+    on_stack(|| {
+        let mut c = local();
+        c.store = None;
+        c.menu_press(MenuHit::Skirmish);
+        c.setup_press(SetupHit::ModOptions);
+        let before = preferences(&c);
+        choose(&mut c, SetupHit::OptionEdit(0, 1), false);
+        assert_ne!(before, preferences(&c));
+        assert_eq!(c.shell.setup.as_ref().unwrap().mod_options, preferences(&c));
+        assert!(
+            c.frame()
+                .0
+                .texts()
+                .concat()
+                .contains("Could not save options")
+        );
+    });
+}
+
+#[test]
 fn host_can_repeat_keyboard_steps_and_see_a_late_storage_failure() {
     on_stack(|| {
         let mut host = local();
@@ -396,6 +417,26 @@ fn switching_back_to_a_generated_alias_needs_confirmation_and_restores_its_input
         choose(&mut host, SetupHit::ModOptions, false);
         send_edit(&mut host, &w, &mut room, SetupHit::OptionEdit(0, 1));
         choose(&mut host, SetupHit::OptionsDone, false);
+        choose(&mut host, SetupHit::Map(1), false);
+        host.room_press(SetupHit::Map(1));
+        assert!(take_sent(&w).0.is_empty());
+        assert!(
+            host.frame()
+                .0
+                .texts()
+                .concat()
+                .contains("Press again to restore")
+        );
+        choose(&mut host, SetupHit::ModOptions, false);
+        choose(&mut host, SetupHit::OptionsDone, false);
+        assert!(
+            !host
+                .frame()
+                .0
+                .texts()
+                .concat()
+                .contains("Press again to restore")
+        );
         choose(&mut host, SetupHit::Map(1), false);
         assert!(take_sent(&w).0.is_empty());
         send_edit(&mut host, &w, &mut room, SetupHit::Map(1));

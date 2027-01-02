@@ -179,6 +179,13 @@ pub(super) enum Intent {
     Rejoin(Rejoin),
 }
 
+/// A second click is meaningful only after drawing the warning for the first.
+struct LayoutConfirmation {
+    revision: u64,
+    delta: i32,
+    shown: bool,
+}
+
 /// One room connection, including the lobby and the game it starts.
 pub(super) struct Net {
     sharing: content::Sharing,
@@ -196,7 +203,7 @@ pub(super) struct Net {
     pending_options: Option<(u64, glasnost_sim::mod_options::ModOptions)>,
     /// Local feedback awaiting a room frame, independent of relay notices.
     option_notice: Option<String>,
-    confirm_layout: Option<(u64, i32)>,
+    confirm_layout: Option<LayoutConfirmation>,
     /// Chat lines and notices with their host time of arrival.
     pub(super) chat: Vec<(i64, Line)>,
     /// The chat line being typed.
@@ -1257,9 +1264,7 @@ impl Client {
                 let changed = net.room.as_ref().map_or(saved.is_some(), |old| {
                     old.seat_revision != v.seat_revision || old.host != v.host || old.you != v.you
                 });
-                if changed || net.confirm_layout.is_none() {
-                    net.note = None;
-                }
+                net.note = None;
                 let confirmed = net.confirm_options(&v);
                 net.room = Some(v);
                 if changed {
@@ -1996,7 +2001,7 @@ impl Client {
         {
             if let (SetupHit::Map(delta), ToRelay::Edit(Edit::SelectBoundLayout { revision })) =
                 (hit, &m)
-                && confirm != Some((*revision, delta))
+                && !confirm.is_some_and(|c| c.shown && c.revision == *revision && c.delta == delta)
                 && let (Some(binding), Some(room)) = (
                     n.sharing
                         .active
@@ -2006,11 +2011,12 @@ impl Client {
                 )
                 && binding.options != room.setup.mod_options
             {
-                n.note = Some((
-                    "Press again to restore the map's original mod options.".into(),
-                    false,
-                ));
-                n.confirm_layout = Some((*revision, delta));
+                n.note = None;
+                n.confirm_layout = Some(LayoutConfirmation {
+                    revision: *revision,
+                    delta,
+                    shown: false,
+                });
                 return;
             }
             n.send(&m);
@@ -2142,6 +2148,7 @@ impl Client {
     pub(super) fn room_frame(&mut self, hover: Option<Point>) -> DrawList {
         let size = self.ui_size();
         if let Some(net) = &mut self.net
+            && net.confirm_layout.is_none()
             && net.note.is_none()
             && let Some(message) = net.option_notice.take()
         {
@@ -2213,7 +2220,9 @@ impl Client {
             ("Ready".into(), local.is_some())
         };
         frame.note = net.note.clone().or_else(|| {
-            if local.is_none() {
+            if net.confirm_layout.is_some() {
+                Some(("Press again to restore map options.".into(), false))
+            } else if local.is_none() {
                 Some(("You do not have this room's map.".into(), true))
             } else if host
                 && resumed.is_some()
@@ -2302,6 +2311,9 @@ impl Client {
             } else {
                 None
             };
+        }
+        if let Some(confirm) = self.net.as_mut().and_then(|n| n.confirm_layout.as_mut()) {
+            confirm.shown = true;
         }
         self.update_scroll_metrics(metrics);
         if std::mem::take(&mut self.pending_typing_scroll) && self.reveal_active_typing_rect() {

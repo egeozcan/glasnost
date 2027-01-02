@@ -258,8 +258,10 @@ impl Client {
         if self.invalidate_option_maps() {
             self.option_note = Some("Options changed. Generate a new map.".into());
         }
-        if let Some(store) = &self.store
-            && store.write(&self.settings.to_text()).is_err()
+        if self
+            .store
+            .as_ref()
+            .is_none_or(|store| store.write(&self.settings.to_text()).is_err())
         {
             self.option_note = Some("Could not save options on this device.".into());
         }
