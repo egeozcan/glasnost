@@ -82,19 +82,21 @@ impl Client {
             }
             SettingsHit::Reset => {
                 // The relay address, a game to rejoin, the map picker's
-                // search and filters, and user-added catalog feeds (kept from
+                // search and filters, catalog feeds and mod choices (kept from
                 // their own screens) are not preferences to reset.
                 let relay = std::mem::take(&mut self.settings.relay);
                 let rejoin = self.settings.rejoin.take();
                 let maps = std::mem::take(&mut self.settings.maps);
                 let catalog_feeds = std::mem::take(&mut self.settings.catalog_feeds);
                 let catalog_active = std::mem::take(&mut self.settings.catalog_active);
+                let mod_options = std::mem::take(&mut self.settings.mod_options);
                 self.settings = Settings {
                     relay,
                     rejoin,
                     maps,
                     catalog_feeds,
                     catalog_active,
+                    mod_options,
                     ..Settings::default()
                 };
                 self.settings_changed();
@@ -278,5 +280,173 @@ fn label(a: Action) -> &'static str {
         Action::Mark => "Mark (pathing report)",
         Action::Trace => "Trace under pointer",
         Action::MakeGroup => "Make a group, web (+digit)",
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::game::mod_package::{ModLibrary, ModPackage, ModSet, tests::zip};
+    use glasnost_sim::mod_options::{ModOptions, Value};
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn package(version: &str, description: &str) -> Arc<ModSet> {
+        let manifest = json!({
+            "schema":1, "name":"New Dawn", "version":version, "description":description,
+            "options":[
+                {"key":"waves","label":"Waves","type":"bool","default":false},
+                {"key":"tickets","label":"Tickets","type":"int","min":-10,"max":10,"step":5,"default":0},
+                {"key":"weather","label":"Weather","type":"enum","default":"dry",
+                 "choices":[{"id":"dry","label":"Dry"},{"id":"wet","label":"Rain"}]}
+            ]
+        });
+        let bytes = zip(&[("mod.json", manifest.to_string().as_bytes())]);
+        let package = ModPackage::parse(&bytes).unwrap();
+        ModLibrary::single(Arc::new(package))
+            .resolve()
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn exact_archive_choices_survive_reset_and_reverting_a_mod_update() {
+        let set = package("v1+X", "Original");
+        let mut values = set.option_defaults();
+        values.set("new-dawn", "waves", Value::Bool(true)).unwrap();
+        values.set("new-dawn", "tickets", Value::Int(-5)).unwrap();
+        values
+            .set("new-dawn", "weather", Value::Enum("wet".into()))
+            .unwrap();
+        let mut client = Client::new();
+        client.settings.mod_options.remember(&set, &values);
+        client.settings_click(SettingsHit::Reset);
+        let text = client.settings.to_text();
+        let mut loaded = Settings::from_text(&text);
+        assert_eq!(loaded.mod_options.resolve(&set), values);
+        for updated in [package("v1+X", "Changed ZIP"), package("v2", "Original")] {
+            assert_eq!(
+                loaded.mod_options.resolve(&updated),
+                updated.option_defaults()
+            );
+            let mut changed = updated.option_defaults();
+            changed.set("new-dawn", "tickets", Value::Int(5)).unwrap();
+            loaded.mod_options.remember(&updated, &changed);
+            assert_eq!(loaded.mod_options.resolve(&updated), changed);
+        }
+        assert_eq!(
+            Settings::from_text(&loaded.to_text())
+                .mod_options
+                .resolve(&set),
+            values
+        );
+        // Version is checked independently of ZIP digest, including case.
+        let other_version = Settings::from_text(&text.replace("v1+X", "v1+x"));
+        assert_eq!(
+            other_version.mod_options.resolve(&set),
+            set.option_defaults()
+        );
+
+        let before = loaded.clone();
+        let mut invalid = values.clone();
+        invalid.set("new-dawn", "tickets", Value::Int(4)).unwrap();
+        loaded.mod_options.remember(&set, &invalid);
+        loaded.mod_options.remember(&set, &ModOptions::default());
+        assert_eq!(loaded, before);
+        loaded.mod_options.remember(&set, &set.option_defaults());
+        assert_eq!(loaded.mod_options.resolve(&set), set.option_defaults());
+    }
+
+    #[test]
+    fn editing_moves_an_owner_ahead_of_the_eviction_boundary() {
+        let set = package("v1", "Original");
+        let mut s = Settings::default();
+        let mut values = set.option_defaults();
+        values.set("new-dawn", "waves", Value::Bool(true)).unwrap();
+        s.mod_options.remember(&set, &values);
+        let mut full = String::new();
+        for i in 0..31 {
+            let row = json!([1, format!("mod{i}"), null, "ab".repeat(32), [["a", {"Bool":true}]]]);
+            full.push_str(&format!("mod.options={row}\n"));
+        }
+        full.push_str(&s.to_text());
+        let mut loaded = Settings::from_text(&full);
+        assert_eq!(loaded.mod_options.resolve(&set), values);
+        loaded.mod_options.remember(&set, &set.option_defaults());
+        let second = package("v2", "Updated");
+        loaded.mod_options.remember(&second, &values);
+        let written = loaded.to_text();
+        assert_eq!(written.matches("mod.options=").count(), 32);
+        assert_eq!(written.matches("\"new-dawn\"").count(), 2);
+        assert!(!written.contains("\"mod30\""));
+        assert!(written.contains("\"mod29\""));
+    }
+
+    #[test]
+    fn editing_a_second_enabled_mod_never_evicts_the_first() {
+        let first = package("v1", "Original");
+        let mut settings = Settings::default();
+        let mut previous = first.option_defaults();
+        previous
+            .set("new-dawn", "waves", Value::Bool(true))
+            .unwrap();
+        settings.mod_options.remember(&first, &previous);
+        let mut full = String::new();
+        for i in 0..31 {
+            let row = json!([1,format!("mod{i}"),null,"ab".repeat(32),[["a",{"Bool":true}]]]);
+            full.push_str(&format!("mod.options={row}\n"));
+        }
+        full.push_str(&settings.to_text());
+        let mut loaded = Settings::from_text(&full);
+        let second = zip(&[(
+            "mod.json",
+            br#"{"schema":1,"name":"Sky","options":[
+            {"key":"rain","label":"Rain","type":"bool","default":false}
+        ]}"#,
+        )]);
+        let mut library = ModLibrary::single(first.packages[0].clone());
+        library
+            .add(Arc::new(ModPackage::parse(&second).unwrap()))
+            .unwrap();
+        let both = library.resolve().unwrap().unwrap();
+        let mut values = loaded.mod_options.resolve(&both);
+        values.set("sky", "rain", Value::Bool(true)).unwrap();
+        loaded.mod_options.remember(&both, &values);
+        let text = loaded.to_text();
+        assert_eq!(text.matches("mod.options=").count(), 32);
+        assert_eq!(
+            Settings::from_text(&text).mod_options.resolve(&both),
+            values
+        );
+    }
+
+    #[test]
+    fn bad_local_preferences_default_individually_and_stale_keys_are_ignored() {
+        let set = package("v1", "Original");
+        let hash = set.packages[0].sha256_hex();
+        let mut expected = set.option_defaults();
+        expected
+            .set("new-dawn", "waves", Value::Bool(true))
+            .unwrap();
+        for bad in [
+            json!({"Int":3}),
+            json!({"Int":15}),
+            json!({"Bool":true}),
+            json!({"Int":2147483648_i64}),
+            json!({"Int":5.5}),
+            json!(null),
+        ] {
+            let row = json!([1, "new-dawn", "v1", hash, [
+                ["tickets", bad], ["weather", {"Enum":"fog"}], ["stale", {"Int":7}],
+                ["waves", {"Bool":true}]
+            ]]);
+            let mut s = Settings::from_text(&format!("mod.options={row}\n"));
+            let before = s.clone();
+            assert_eq!(s.mod_options.resolve(&set), expected);
+            assert_eq!(s, before, "reading must not change preferences");
+            s.mod_options.remember(&set, &expected);
+            assert!(!s.to_text().contains("stale"));
+            assert!(!s.to_text().contains("fog"));
+        }
     }
 }

@@ -15,7 +15,7 @@ pub(super) mod tests;
 use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
-use glasnost_net::lobby::MapChoice;
+use glasnost_net::lobby::{MapChoice, content::OptionSource};
 use glasnost_ui::{
     geom::Point,
     records::Hit,
@@ -292,6 +292,32 @@ impl Client {
         let begin = self.net.as_ref().and_then(|n| n.begin.as_ref());
         let (package, room_layout) = self.room_files();
         let resumed = self.resumed_game();
+        if let Some(b) = begin {
+            if b.setup.mod_options != s.play.game.replay().mod_options {
+                return None;
+            }
+            if let Some(saved) = resumed
+                && (saved.map != b.map
+                    || saved.setup.option_layout_selected != b.setup.option_layout_selected
+                    || saved.setup.mod_options != b.setup.mod_options)
+            {
+                return None;
+            }
+            if !b.setup.mod_options.is_empty() {
+                let generated = s.selected_map_origin == Some(MapOrigin::Generated);
+                if generated != b.setup.option_layout_selected
+                    || (resumed.is_some() && room_layout.is_some() != generated)
+                    || (generated
+                        && room_layout.is_none_or(|m| {
+                            b.map.hash != m.hash
+                                || b.map.starts != m.entry.starts
+                                || b.map.label != "Generated map"
+                        }))
+                {
+                    return None;
+                }
+            }
+        }
         // An identical hash on an installed or packaged map is not consent
         // to attach the generated layout, even when the room offered both.
         let layout = match s.selected_map_origin {
@@ -330,6 +356,18 @@ impl Client {
         let roster = begin.map(|b| Roster {
             setup: b.setup.clone(),
             names: b.names.clone(),
+            option_source: resumed.map_or_else(
+                || {
+                    if !b.setup.mod_options.is_empty() {
+                        Some(OptionSource::Shared)
+                    } else if package.as_ref().is_some_and(|p| !p.options().is_empty()) {
+                        Some(OptionSource::LocalRulesOnly)
+                    } else {
+                        None
+                    }
+                },
+                |s| s.option_source,
+            ),
             shared_scripts: resumed.map_or_else(
                 || b.content.is_some() && self.room_has_programs(),
                 |s| s.shared_scripts,
@@ -947,8 +985,19 @@ impl Client {
                 (format!("{h:?}"), [r.x + r.w / 2, r.y + r.h / 2])
             })
             .collect::<std::collections::BTreeMap<_, _>>();
+        let mod_options = if self.shell.screen == Screen::Room && !self.options_open {
+            self.setup_targets
+                .rect_of(&super::SetupHit::ModOptions)
+                .map(|r| {
+                    let r = self.ui_scale().rect(r);
+                    [r.x + r.w / 2, r.y + r.h / 2]
+                })
+        } else {
+            None
+        };
         serde_json::json!({
             "state": state,
+            "modOptions":mod_options,
             "wasmBytes": wasm_bytes,
             "tick": s.map(|s|s.play.game.replay().ticks),
             "end": viewer.map(|v|v.end()),

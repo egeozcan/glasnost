@@ -8,6 +8,8 @@
 //! compares the same two values it refuses too.
 
 use glasnost_ai::lua;
+use glasnost_sim::mod_options::ModOptions;
+use glasnost_sim::save::Replay;
 use glasnost_sim::world::{GameSetup, HouseRole};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -171,14 +173,28 @@ pub fn content_hash(bytes: &[u8]) -> String {
 /// The SHA-256 of the saved setup alone. Path reports already bind the
 /// actual strategy in their snapshot, which may use a local Lua file.
 pub fn setup_hash(setup: &GameSetup) -> String {
-    fingerprint(setup, None)
+    fingerprint(setup, None, &ModOptions::default())
 }
 
-fn fingerprint(setup: &GameSetup, program: Option<&lua::Program>) -> String {
+/// Path report identity, including any immutable inputs outside GameSetup.
+pub fn replay_setup_hash(replay: &Replay) -> String {
+    fingerprint(&replay.setup, None, &replay.mod_options)
+}
+
+fn fingerprint(setup: &GameSetup, program: Option<&lua::Program>, options: &ModOptions) -> String {
     let mut hash = Sha256::new();
     hash.update(postcard::to_allocvec(setup).expect("a setup serializes"));
     if let Some(program) = program {
         hash.update(program.digest());
+    }
+    finish_setup_hash(hash, options)
+}
+
+// Keep the original byte stream for games without options.
+fn finish_setup_hash(mut hash: Sha256, options: &ModOptions) -> String {
+    if !options.is_empty() {
+        hash.update(b"glasnost setup mod options v1");
+        hash.update(postcard::to_allocvec(options).expect("mod options serialize"));
     }
     crate::sim::hex(&hash.finalize().into())
 }
@@ -213,19 +229,49 @@ impl StartInfo {
         setup: &GameSetup,
         params: Params,
     ) -> Self {
+        Self::for_setup(
+            build,
+            rules_hash,
+            map_hash,
+            setup,
+            params,
+            &ModOptions::default(),
+            None,
+        )
+    }
+
+    fn for_setup(
+        build: &str,
+        rules_hash: &str,
+        map_hash: &str,
+        setup: &GameSetup,
+        params: Params,
+        options: &ModOptions,
+        shared: Option<(crate::lobby::content::ContentId, &str)>,
+    ) -> Self {
         let slots = slots_of(setup);
-        let program = slots
-            .iter()
-            .any(|slot| {
-                slot.kind == SlotKind::Computer
-                    && setup.ai_seat(usize::from(slot.house)).script == lua::ID
-            })
-            .then(lua::Program::bundled);
+        let setup_hash = if let Some((id, replay_identity)) = shared {
+            let mut hash = Sha256::new();
+            hash.update(b"glasnost shared setup v1");
+            hash.update(id);
+            hash.update(postcard::to_allocvec(setup).expect("a setup serializes"));
+            hash.update(replay_identity);
+            finish_setup_hash(hash, options)
+        } else {
+            let program = slots
+                .iter()
+                .any(|slot| {
+                    slot.kind == SlotKind::Computer
+                        && setup.ai_seat(usize::from(slot.house)).script == lua::ID
+                })
+                .then(lua::Program::bundled);
+            fingerprint(setup, program.as_ref(), options)
+        };
         Self {
             build: build.to_owned(),
             rules_hash: rules_hash.to_owned(),
             map_hash: map_hash.to_owned(),
-            setup_hash: fingerprint(setup, program.as_ref()),
+            setup_hash,
             seed: setup.seed,
             slots,
             params: params.sane(),
@@ -244,22 +290,25 @@ impl StartInfo {
         content: Option<crate::lobby::content::ContentId>,
     ) -> Self {
         let replay = game.replay();
-        let mut info = Self::new(
+        Self::for_setup(
             build,
             &game.world.rules().hash,
             map_hash,
             &replay.setup,
             params,
-        );
-        if let Some(id) = content {
-            let mut hash = Sha256::new();
-            hash.update(b"glasnost shared setup v1");
-            hash.update(id);
-            hash.update(postcard::to_allocvec(&replay.setup).expect("a setup serializes"));
-            hash.update(&replay.rules_hash);
-            info.setup_hash = crate::sim::hex(&hash.finalize().into());
-        }
-        info
+            &replay.mod_options,
+            content.map(|id| (id, replay.rules_hash.as_str())),
+        )
+    }
+
+    /// Call once for a fresh offer with a layout binding, including when
+    /// an installed row has the same bytes and name as the offered layout.
+    pub fn bind_layout_selection(&mut self, selected: bool) {
+        let mut hash = Sha256::new();
+        hash.update(b"glasnost setup layout selection v1");
+        hash.update(&self.setup_hash);
+        hash.update([u8::from(selected)]);
+        self.setup_hash = crate::sim::hex(&hash.finalize().into());
     }
 
     /// The first field in which `other` differs from these values, in the

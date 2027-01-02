@@ -89,6 +89,29 @@ After each tick, including the final one, the engine delivers one batch to each 
 
 The main menu warns when two enabled scripts have identical source text, event subscriptions, timer and manifest options. Open **Mods** to find each mod and script number. Both still run and count towards the four-script limit.
 
+## Read mod options
+
+Both gameplay API versions expose `game.options` on every batch, including `start`, when the match has [mod options](../game/mod-authoring.md#mod-options). Each gameplay script sees the same fixed values from all enabled option owners. Lua opponents have a separate API without this table.
+
+Look up a key directly. A toggle is a Lua boolean, a number is a signed integer and a choice is its string ID. For an optional companion, guard the lookup with `if game.options and game.options.guard_enabled then`. The table is absent when there are no active options.
+
+Save this as `guard.lua` for **Lake Guard**. Its manifest requests the mobile roster at the start of the match.
+
+```lua
+local options = game.options
+if not options.guard_enabled then return end
+local seen = {}
+for _, u in ipairs(game.units) do
+    if not seen[u.owner] then
+        unit.set_armour(u, options.guard_armour)
+        seen[u.owner] = true
+    end
+end
+game.notify("Starting guards equipped.")
+```
+
+Read values again in later batches. Replacing `game.options`, writing or deleting a key through any alias, or saving the table anywhere in `memory` faults the script and discards the batch. Individual scalars can be copied. Reading a setting consumes no random draw.
+
 ## Read the batch
 
 * `game.version` is `1` (retained for v1 compatibility). In v2 scripts, `game.api_version` is `2` (legacy v1 scripts omit `game.api_version`, `game.map`, `u.tags`, and `e.attacker_building`). `game.tick` counts completed ticks.
@@ -684,7 +707,7 @@ end
 
 Run [mod_tool check](../game/mod-authoring.md#run-the-checker) with a game folder. The default sample runs up to 90 ticks. Use `--ticks` to sample longer and `--seed` to vary the match. A sampled script fault fails the check. The `scripts` count is separate from the `lua` opponent flag. Each entry in `script_activations` counts successful batches for one gameplay script in global order, including any start batch.
 
-Unshared rooms, Deathmatch and the map viewer exclude gameplay Lua. In shared rooms, the start handshake binds the exact ZIPs and the ordered program identities. A reconnect uses the same accepted programs and restores the snapshot's memory, PRNG state, world extensions and faults. Saves retain the ordered program identifiers, memory, PRNG state, power offsets, tags, `override_victory` and fault state. Replays identify the inputs and rerun the match. Neither carries executable code. Keep the same build, resolved rules, map, exact script sources, order, options and any AI strategy.
+Unshared rooms, Deathmatch and the map viewer exclude gameplay Lua. In rooms sharing ZIPs, the start handshake binds the exact ZIPs, ordered program identities and mod options. A reconnect uses the same accepted programs and restores the snapshot's memory, PRNG state, world extensions and faults. Saves retain the ordered program identifiers, memory, PRNG state, power offsets, tags, `override_victory` and fault state. Replays identify the inputs and rerun the match. Both preserve the chosen options. Script sources come from the original ZIPs, which players can [include in either file](../match-files.md#take-mods-with-you).
 
 ## Measure the cost
 

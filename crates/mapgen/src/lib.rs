@@ -10,6 +10,7 @@ mod writer;
 
 pub use glasnost_lua::SOURCE_LIMIT;
 use glasnost_map::Theater;
+use glasnost_sim::mod_options::ModOptions;
 pub use lua::check_script;
 pub use palette::Palette;
 pub use writer::{PreviewRole, PreviewRoles};
@@ -97,7 +98,7 @@ pub fn generators(pack: Pack) -> [Generator; 4] {
     }
 }
 
-/// All public inputs to one invocation besides the source. Never a match seed.
+/// Generation settings independent of the source and mod options. Never a match seed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Recipe {
     /// Content pack.
@@ -197,7 +198,18 @@ pub fn generate_with_logs(
     source: &str,
     palette: &Palette,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
-    let generated = generate_with_metadata(recipe, source, palette, true)?;
+    generate_with_options(recipe, source, palette, &ModOptions::default())
+}
+
+/// Generate a map and bounded logs using the frozen match options. Both API
+/// versions expose nonempty inputs as the read-only `map.options` table.
+pub fn generate_with_options(
+    recipe: Recipe,
+    source: &str,
+    palette: &Palette,
+    options: &ModOptions,
+) -> Result<(Vec<u8>, Vec<String>), String> {
+    let generated = generate_with_metadata_and_options(recipe, source, palette, true, options)?;
     Ok((generated.bytes, generated.logs))
 }
 
@@ -213,11 +225,29 @@ pub fn generate_with_metadata(
     palette: &Palette,
     allow_biome_call: bool,
 ) -> Result<GeneratedMap, String> {
+    generate_with_metadata_and_options(
+        recipe,
+        source,
+        palette,
+        allow_biome_call,
+        &ModOptions::default(),
+    )
+}
+
+/// Generate the map, log and local biome preview with frozen match inputs.
+pub fn generate_with_metadata_and_options(
+    recipe: Recipe,
+    source: &str,
+    palette: &Palette,
+    allow_biome_call: bool,
+    options: &ModOptions,
+) -> Result<GeneratedMap, String> {
     generate_script(
         recipe,
         lua::Script::Plain(source),
         palette,
         allow_biome_call,
+        options,
     )
 }
 
@@ -228,7 +258,17 @@ pub fn generate_linked_with_metadata(
     linked: &glasnost_lua::Linked,
     palette: &Palette,
 ) -> Result<GeneratedMap, String> {
-    generate_script(recipe, lua::Script::Linked(linked), palette, false)
+    generate_linked_with_options(recipe, linked, palette, &ModOptions::default())
+}
+
+/// Linked generators get the same read-only options and packaged biome policy.
+pub fn generate_linked_with_options(
+    recipe: Recipe,
+    linked: &glasnost_lua::Linked,
+    palette: &Palette,
+    options: &ModOptions,
+) -> Result<GeneratedMap, String> {
+    generate_script(recipe, lua::Script::Linked(linked), palette, false, options)
 }
 
 fn generate_script(
@@ -236,12 +276,14 @@ fn generate_script(
     source: lua::Script<'_>,
     palette: &Palette,
     allow_biome_call: bool,
+    options: &ModOptions,
 ) -> Result<GeneratedMap, String> {
     recipe.validate()?;
     if palette.theater != recipe.theater {
         return Err("The map needs a different theater".into());
     }
-    let (field, logs, biome) = lua::draw_with_metadata(recipe, source, palette, allow_biome_call)?;
+    let (field, logs, biome) =
+        lua::draw_with_metadata(recipe, source, palette, allow_biome_call, options)?;
     let (bytes, preview_roles) = writer::encode(&field, palette);
     Ok(GeneratedMap {
         bytes,

@@ -22,6 +22,20 @@ export function needle(damage) {
   };
 }
 
+// Only the host installs this ZIP. The guest saves the resolved inputs.
+export function matchOptions() {
+  const manifest = { schema: 1, name: "Weather", id: "weather", options: [
+    { type: "bool", key: "waves", label: "Enable waves", default: true },
+    { type: "int", key: "tickets", label: "Tickets", min: 0, max: 100, step: 5, default: 10 },
+    { type: "enum", key: "sky", label: "Sky", default: "dry",
+      choices: [{ id: "dry", label: "Sun" }, { id: "wet", label: "Rain" }] },
+  ] };
+  return {
+    name: "weather.zip", mimeType: "application/zip",
+    buffer: zip([["mod.json", JSON.stringify(manifest)]]),
+  };
+}
+
 // Keep a substantial, unrelated library resident throughout a room join.
 export function resident() {
   const manifest = { schema: 1, name: "Local", ai: "ai.lua" };

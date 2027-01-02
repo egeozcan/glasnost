@@ -211,6 +211,13 @@
         "properties": { "file": { "$ref": "#/$defs/lua" } }
       }
     },
+    "options": {
+      "description": "Match controls in display order. Up to 32 across enabled mods. Each key must be unique across the set and each declaring mod must have a unique effective ID. Use mod_tool check for these checks, strict integer tokens, range and step alignment, and enum membership and uniqueness.",
+      "type": "array",
+      "maxItems": 16,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/option" }
+    },
     "scripts": {
       "description": "Gameplay Lua programs for local skirmishes, in execution order.",
       "type": "array",
@@ -451,18 +458,31 @@
           "rules": { "maxItems": 0 },
           "ais": { "maxItems": 0 },
           "scripts": { "maxItems": 0 },
+          "options": { "maxItems": 0 },
           "generators": { "maxItems": 0 },
           "maps": { "maxItems": 0 }
         }
       }
     }
   ],
+  "dependentSchemas": {
+    "options": {
+      "if": { "properties": { "options": { "minItems": 1 } } },
+      "then": {
+        "anyOf": [
+          { "required": ["id"] },
+          { "properties": { "name": { "pattern": "[A-Za-z0-9]" } } }
+        ]
+      }
+    }
+  },
   "anyOf": [
     { "required": ["exports"] },
     { "required": ["imports"], "properties": { "imports": { "$ref": "#/$defs/importedContent" } } },
     { "required": ["rules"], "properties": { "rules": { "minItems": 1 } } },
     { "required": ["ai"] },
     { "required": ["ais"], "properties": { "ais": { "minItems": 1 } } },
+    { "required": ["options"], "properties": { "options": { "minItems": 1 } } },
     { "required": ["scripts"], "properties": { "scripts": { "minItems": 1 } } },
     { "required": ["generators"], "properties": { "generators": { "minItems": 1 } } },
     { "required": ["maps"], "properties": { "maps": { "minItems": 1 } } },
@@ -475,6 +495,91 @@
     { "required": ["effects"], "properties": { "effects": { "minItems": 1 } } }
   ],
   "$defs": {
+    "optionLabel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 40,
+      "pattern": "^[!-~]([ -~]{0,38}[!-~])?$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "optionInteger": {
+      "type": "integer",
+      "minimum": -2147483648,
+      "maximum": 2147483647
+    },
+    "choiceId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "pattern": "^[a-z0-9][a-z0-9_.-]{0,31}$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "option": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["key", "label", "type", "default"],
+      "properties": {
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-z][a-z0-9_]{0,31}$",
+          "not": { "pattern": "[\\r\\n]" }
+        },
+        "label": { "$ref": "#/$defs/optionLabel" },
+        "description": { "$ref": "#/properties/description" },
+        "type": { "enum": ["bool", "int", "enum"] },
+        "default": {},
+        "min": { "$ref": "#/$defs/optionInteger" },
+        "max": { "$ref": "#/$defs/optionInteger" },
+        "step": {
+          "description": "The range must span 1 to 1000 whole steps, with the default on a step from min.",
+          "$ref": "#/$defs/optionInteger",
+          "minimum": 1
+        },
+        "choices": {
+          "description": "Unique IDs, distinct labels ignoring ASCII case, and a default equal to one of the IDs.",
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "label"],
+            "properties": {
+              "id": { "$ref": "#/$defs/choiceId" },
+              "label": { "$ref": "#/$defs/optionLabel" }
+            }
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "properties": {
+            "type": { "const": "bool" },
+            "default": { "type": "boolean" },
+            "min": false, "max": false, "step": false, "choices": false
+          }
+        },
+        {
+          "required": ["min", "max", "step"],
+          "properties": {
+            "type": { "const": "int" },
+            "default": { "$ref": "#/$defs/optionInteger" },
+            "choices": false
+          }
+        },
+        {
+          "required": ["choices"],
+          "properties": {
+            "type": { "const": "enum" },
+            "default": { "$ref": "#/$defs/choiceId" },
+            "min": false, "max": false, "step": false
+          }
+        }
+      ]
+    },
     "version": {
       "type": "string",
       "minLength": 1,

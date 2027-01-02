@@ -222,6 +222,7 @@ fn ready_room(persons: &[&str]) -> (Room, MemberId) {
     let rules = install().setup;
     let rules_hash = fixture::rules().hash.clone();
     let create = ToRelay::Create {
+        constraints: Default::default(),
         offer: None,
         name: persons[0].into(),
         build: BUILD.into(),
@@ -255,6 +256,7 @@ fn ready_room(persons: &[&str]) -> (Room, MemberId) {
     }
     for (k, name) in persons.iter().enumerate().skip(1) {
         let join = ToRelay::Join {
+            option_layout_selected: false,
             content: None,
             code: CODE.into(),
             name: (*name).into(),
@@ -342,6 +344,7 @@ fn a_game_put_in_place_has_no_surrender_pending() {
 /// The game a client could rejoin: slot `slot` of the scripted room.
 fn rejoin_entry(slot: u8) -> Rejoin {
     Rejoin {
+        options_digest: None,
         content: None,
         relay: SCRIPTED.into(),
         code: CODE.into(),

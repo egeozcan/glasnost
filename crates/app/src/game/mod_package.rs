@@ -9,6 +9,7 @@ use declarations::Declarations;
 pub use declarations::Dependency;
 use linking::{Entry, Libraries, Programs};
 mod library;
+mod options;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pack;
 #[cfg(not(target_arch = "wasm32"))]
@@ -27,12 +28,14 @@ use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
 use glasnost_net::lobby::content::{FileInfo, ModInfo, Scripts};
+use glasnost_sim::mod_options::valid_mod_id as valid_slug;
 use glasnost_ui::mods::Contents;
+use glasnost_ui::setup::ModOption;
 use sha2::{Digest, Sha256};
 
 use glasnost_ai::{gameplay, lua::Program};
 use glasnost_mapgen::Pack;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::{RuleFiles, install::LocalMap, mod_audio, mod_tileset, mod_vfx, strings};
@@ -258,6 +261,11 @@ struct Manifest {
     ais: Vec<Box<RawValue>>,
     #[serde(default)]
     scripts: Vec<Box<RawValue>>,
+    // Bind declarations only after validating the explicit ID or fallback name.
+    #[serde(rename = "options", default, deserialize_with = "present")]
+    raw_options: Option<Box<RawValue>>,
+    #[serde(skip)]
+    options: Vec<ModOption>,
     #[serde(default)]
     generators: Vec<Box<RawValue>>,
     #[serde(default)]
@@ -280,7 +288,8 @@ struct Manifest {
 
 impl Manifest {
     fn has_gameplay(&self) -> bool {
-        !self.modules.is_empty()
+        !self.options.is_empty()
+            || !self.modules.is_empty()
             || !self.dependencies.is_empty()
             || self.exports.is_some()
             || self.imports.is_some()
@@ -298,7 +307,7 @@ impl Manifest {
     }
 
     fn parse(manifest: &[u8], verified: Option<&ModInfo>) -> Result<(Self, Declarations), String> {
-        let m: Self = object(manifest).map_err(|why| format!("mod.json: {why}"))?;
+        let mut m: Self = object(manifest).map_err(|why| format!("mod.json: {why}"))?;
         if m.schema != 1 {
             return Err("mod.json: expected schema 1".into());
         }
@@ -352,11 +361,15 @@ impl Manifest {
                 ));
             }
         }
+        if let Some(raw) = m.raw_options.take() {
+            m.options = options::parse(&raw, self_id)
+                .map_err(|why| format!("{} mod.json options: {why}", m.name))?;
+        }
         if (m.client_only.unwrap_or(false) || m.vfx.is_some() || m.tilesets.is_some())
             && m.has_gameplay()
         {
             return Err(
-                "mod.json: client_only, vfx and tilesets cannot be combined with gameplay fields (rules, ai, ais, scripts, generators, maps, modules, dependencies, imports or exports); place client-only visuals under visuals/ and run 'mod_tool pack --split-cosmetics' or ship a separate client_only: true ZIP"
+                "mod.json: client_only, vfx and tilesets cannot be combined with gameplay fields (rules, ai, ais, scripts, options, generators, maps, modules, dependencies, imports or exports); place client-only visuals under visuals/ and run 'mod_tool pack --split-cosmetics' or ship a separate client_only: true ZIP"
                     .into(),
             );
         }
@@ -393,6 +406,7 @@ impl Manifest {
             && m.ai.is_none()
             && m.ais.is_empty()
             && m.scripts.is_empty()
+            && m.options.is_empty()
             && m.generators.is_empty()
             && m.maps.is_empty()
             && m.art.is_none()
@@ -407,7 +421,7 @@ impl Manifest {
             && decl.import_assets.is_empty()
         {
             return Err(
-                "mod.json: declare rules, ai, ais, scripts, generators, maps, art, strings, audio, vfx, tilesets, vehicle_destroyed or effects"
+                "mod.json: declare rules, ai, ais, scripts, options, generators, maps, art, strings, audio, vfx, tilesets, vehicle_destroyed or effects"
                     .into(),
             );
         }
@@ -562,6 +576,7 @@ pub struct ModPackage {
     name: String,
     fallback_id: String,
     metadata: Metadata,
+    options: Vec<ModOption>,
     client_only: bool,
     has_gameplay: bool,
     pub(super) rules: RuleFiles,
@@ -594,16 +609,7 @@ fn label(name: &str, max: usize) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn valid_slug(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    (1..=48).contains(&bytes.len())
-        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
-        && bytes[1..].iter().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
-        })
-}
-
-fn valid_version(s: &str) -> bool {
+pub(crate) fn valid_version(s: &str) -> bool {
     let bytes = s.as_bytes();
     (1..=32).contains(&bytes.len())
         && bytes[0].is_ascii_alphanumeric()
@@ -659,7 +665,7 @@ fn validate_relations(field: &str, items: &[String], self_id: &str) -> Result<()
 
 // A derived struct also accepts a positional JSON array. Require an object
 // at both levels, retaining duplicate-field detection and source order.
-fn object<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+fn object<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, String> {
     if !bytes.trim_ascii_start().starts_with(b"{") {
         return Err("expected a JSON object".into());
     }
@@ -907,6 +913,11 @@ impl ModPackage {
         &self.metadata
     }
 
+    /// Validated match options in this manifest's declaration order.
+    pub fn options(&self) -> &[ModOption] {
+        &self.options
+    }
+
     /// Includes shared library declarations even without a direct entry point.
     pub fn has_gameplay(&self) -> bool {
         self.has_gameplay
@@ -975,6 +986,7 @@ impl ModPackage {
         Contents {
             rules: !self.rules.is_empty() || !self.libraries.rule_imports.is_empty(),
             gameplay: self.script_count(),
+            options: !self.options.is_empty(),
             ai: self.programs.has_ai(),
             maps: !self.maps.is_empty(),
             generators: self.generator_count() != 0,
@@ -1331,6 +1343,7 @@ impl ModPackage {
             name: m.name,
             fallback_id,
             metadata,
+            options: m.options,
             client_only,
             has_gameplay,
             rules,

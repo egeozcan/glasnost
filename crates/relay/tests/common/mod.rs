@@ -196,6 +196,8 @@ pub fn setup(rows: &[SlotKind]) -> Setup {
     }
     Setup {
         map: 0,
+        mod_options: Default::default(),
+        option_layout_selected: false,
         slots,
         credits: 2000,
         units: 3,
@@ -218,6 +220,7 @@ pub fn map_choice(hash: &str, starts: u32) -> MapChoice {
 pub fn create(rows: &[SlotKind], hash: &str, starts: u32) -> ToRelay {
     ToRelay::Create {
         offer: None,
+        constraints: Default::default(),
         name: "Host".into(),
         build: "build-1".into(),
         rules_hash: "rules-1".into(),
@@ -237,6 +240,7 @@ pub fn create(rows: &[SlotKind], hash: &str, starts: u32) -> ToRelay {
 pub fn join(code: &str, name: &str, build: &str, map_hash: &str) -> ToRelay {
     ToRelay::Join {
         content: None,
+        option_layout_selected: false,
         code: code.into(),
         name: name.into(),
         build: build.into(),

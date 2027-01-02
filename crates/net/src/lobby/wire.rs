@@ -28,6 +28,7 @@ use super::MemberId;
 use super::content::{Chunk, ContentId, Offer};
 use crate::start::{Field, Params, Slot, StartInfo};
 use crate::wire::WIRE_VERSION;
+use glasnost_sim::mod_options::{self, Constraints};
 use glasnost_sim::world::{AiSeat, GameSetup};
 
 /// The first two bytes of every lobby message.
@@ -102,8 +103,33 @@ pub enum Edit {
         /// Whether this army may start without a player.
         idle: bool,
     },
-    /// The host chooses the map.
+    /// The host chooses the map in a room without a layout binding.
     Map(MapChoice),
+    /// Choose an installed or packaged row in a room with a layout binding.
+    UnboundMap {
+        /// Revision seen when the host chose this row.
+        revision: u64,
+        /// May have exactly the same hash and name as the generated row.
+        map: MapChoice,
+    },
+    /// Restore the offered layout together with its original options.
+    SelectBoundLayout {
+        /// Revision seen when the host confirmed the switch.
+        revision: u64,
+    },
+    /// The host replaces one typed value in the current setup.
+    ModOption {
+        /// Revision seen when the host chose the new value.
+        revision: u64,
+        /// Effective package ID.
+        #[serde(deserialize_with = "option_owner")]
+        mod_id: String,
+        /// Unique key in the active set.
+        #[serde(deserialize_with = "option_key")]
+        key: String,
+        /// Proposed value, checked against the room's frozen constraints.
+        value: mod_options::Value,
+    },
     /// The host opens a row for a person ([`SlotKind::Human`]), gives it to
     /// a computer player or closes it. A row a person has taken is not
     /// changed this way.
@@ -146,6 +172,21 @@ pub enum Edit {
     },
 }
 
+// Check the borrowed postcard strings before copying either identifier.
+fn option_owner<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let id = <&str>::deserialize(d)?;
+    mod_options::valid_mod_id(id)
+        .then(|| id.to_owned())
+        .ok_or_else(|| serde::de::Error::custom("invalid mod ID"))
+}
+
+fn option_key<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let key = <&str>::deserialize(d)?;
+    mod_options::valid_key(key)
+        .then(|| key.to_owned())
+        .ok_or_else(|| serde::de::Error::custom("invalid mod option key"))
+}
+
 /// A client's message to the relay.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
@@ -167,6 +208,8 @@ pub enum ToRelay {
         map: MapChoice,
         /// The first setup (the client's defaults).
         setup: Setup,
+        /// Compact domains for validation. Peers derive their own from the ZIPs.
+        constraints: Constraints,
     },
     /// Ask what a room is, before joining it.
     Peek {
@@ -187,6 +230,8 @@ pub enum ToRelay {
         rules_hash: String,
         /// The content hash of its copy of the room's map.
         map_hash: String,
+        /// Echo the map source from the last preview, even for equal hashes.
+        option_layout_selected: bool,
     },
     /// Pull one window of content before joining or resuming a room.
     Fetch {
@@ -213,7 +258,7 @@ pub enum ToRelay {
     /// Say ready, or not, for the current setup, with the content hash of
     /// the client's copy of the room's map.
     Ready {
-        /// Saved seats as shown to the guest, zero in an ordinary room.
+        /// Revision of the saved seats or mod options shown to the guest.
         seat_revision: u64,
         /// Ready or not.
         ready: bool,
@@ -222,7 +267,7 @@ pub enum ToRelay {
     },
     /// The host starts the game.
     Start {
-        /// Saved seats as shown to the host, zero in an ordinary room.
+        /// Revision of the saved seats or mod options shown to the host.
         seat_revision: u64,
     },
     /// A chat line to everyone in the room, before or during its game. It
@@ -377,6 +422,8 @@ pub enum Value {
     Starts,
     /// The offered values.
     Offered,
+    /// Unknown, missing or invalid mod option.
+    ModOption,
 }
 
 impl Value {
@@ -395,6 +442,7 @@ impl Value {
             Value::Speed => "game speed",
             Value::Starts => "start count",
             Value::Offered => "offered values",
+            Value::ModOption => "mod option",
         }
     }
 }
@@ -430,7 +478,7 @@ pub enum Refusal {
     /// The setup has a problem (two players share a colour or a start, too
     /// many or too few players, an unknown country, no map).
     Setup(Problem),
-    /// An action refers to an earlier saved seat assignment.
+    /// An action refers to earlier seats, mod options or layout selection.
     SeatsChanged,
     /// A person's row has nobody on it.
     Open(u8),
@@ -466,7 +514,7 @@ impl std::fmt::Display for Refusal {
             Refusal::Bad(v) => write!(f, "bad {}", v.name()),
             Refusal::Setup(p) => write!(f, "{p}"),
             Refusal::SeatsChanged => {
-                f.write_str("the seats changed. Check your army and try again.")
+                f.write_str("the setup or seats changed. Check the room and try again.")
             }
             Refusal::Open(r) => write!(f, "nobody is on row {}", r + 1),
             Refusal::NotReady(r) => write!(f, "the person on row {} is not ready", r + 1),
@@ -499,7 +547,7 @@ pub struct MemberView {
 /// The room as a member sees it, sent after every change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomView {
-    /// Changes on every saved seat edit, join and departure. Zero for a new game.
+    /// Changes on saved seat updates and on fresh mod option or bound map edits.
     pub seat_revision: u64,
     /// Vacant saved rows the host explicitly allowed to stay idle.
     pub idle: [bool; glasnost_ui::setup::MAX_SLOTS],
@@ -539,6 +587,8 @@ pub struct RoomInfo {
     pub rules_hash: String,
     /// The map.
     pub map: MapChoice,
+    /// Whether this is the generated row bound to the setup's options.
+    pub option_layout_selected: bool,
     /// The persons in the room.
     pub persons: u8,
     /// Open persons' rows.
@@ -593,6 +643,9 @@ impl Begin {
     /// The lobby identifies a person by row, the game by slot. Random
     /// colours must be resolved before comparing the two (S-0009 claim 19).
     pub fn check_room(&self, room: &RoomView) -> Result<(), Field> {
+        if self.content != room.content {
+            return Err(Field::Content);
+        }
         if self.map != room.map {
             return Err(Field::MapHash);
         }
@@ -666,7 +719,10 @@ impl Begin {
     /// seed is not the room's is refused on that field. Shared content
     /// requires the loaded programs and rules in [`StartInfo::for_game`].
     pub fn start_info(&self, game: &GameSetup) -> Result<StartInfo, Field> {
-        if self.content.is_some() {
+        if self.content.is_some()
+            || !self.setup.mod_options.is_empty()
+            || self.setup.option_layout_selected
+        {
             return Err(Field::Content);
         }
         self.check_setup(game)?;

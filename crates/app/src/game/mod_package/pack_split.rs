@@ -491,6 +491,7 @@ mod tests {
                 "name": "Alpha",
                 "id": "alpha",
                 "requires": ["core"],
+                "options": [{"type":"bool","key":"tide","label":"High tide","default":false}],
                 "rules": ["balance.jsonc"]
             })
             .to_string(),
@@ -526,6 +527,8 @@ mod tests {
         // Pairwise check allowed external `requires: ["core"]` at pack time, while activating
         // {alpha, alpha-visuals} without `core` still fails until `core` is supplied!
         let base_pkg = ModPackage::read(&out2).unwrap();
+        assert_eq!(base_pkg.options().len(), 1);
+        assert!(sidecar_pkg.options().is_empty());
         let mut lib = ModLibrary::default();
         lib.add(std::sync::Arc::new(base_pkg)).unwrap();
         lib.add(std::sync::Arc::new(sidecar_pkg)).unwrap();

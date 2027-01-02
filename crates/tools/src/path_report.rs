@@ -513,7 +513,19 @@ pub fn analyse_with_mods(
             b.map_hash
         )));
     }
-    let setup = glasnost_net::start::setup_hash(&g.replay().setup);
+    if g.replay().setup.skirmish.network != b.network || g.world.econ.settings.network != b.network
+    {
+        return Err(Refused(
+            "The snapshot and report disagree on network play.".into(),
+        ));
+    }
+    // Loading checked both option markers and the replay identity. A report
+    // has no roster, so an unmarked network game can have a private rules
+    // ZIP with inactive declarations. Never add its defaults to the game.
+    if !b.network || !g.replay().mod_options.is_empty() {
+        crate::headless::check_replay_options(g.replay(), mods).map_err(Refused)?;
+    }
+    let setup = glasnost_net::start::replay_setup_hash(g.replay());
     if setup != b.setup_hash {
         return Err(Refused(format!(
             "the snapshot's setup hashes to {setup}, the report's to {}",

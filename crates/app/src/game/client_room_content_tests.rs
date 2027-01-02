@@ -81,17 +81,24 @@ fn map_biomes() -> Vec<u8> {
 }
 
 fn example() -> Vec<u8> {
+    water(false)
+}
+
+fn water(options: bool) -> Vec<u8> {
     let mut extra = vec![0; 320_000];
     Fake(321).fill(&mut extra);
-    let z = zip(&[
-        (
-            "mod.json",
-            br#"{"schema":1,"name":"High Water","ai":"bot.lua",
+    let mut manifest = serde_json::json!({"schema":1,"name":"High Water","ai":"bot.lua",
             "maps":[{"name":"Lagoon","file":"a.map"}],
             "rules":["patch.jsonc"],
             "scripts":[{"file":"effect.lua","events":["start"],"units":true},
-                       {"file":"check.lua","every":1,"units":true}]}"#,
-        ),
+                       {"file":"check.lua","every":1,"units":true}]});
+    if options {
+        manifest["options"] = serde_json::json!([
+            {"key":"tide","type":"bool","label":"High tide","default":false}
+        ]);
+    }
+    let z = zip(&[
+        ("mod.json", manifest.to_string().as_bytes()),
         (
             "patch.jsonc",
             br#"{"schema":1,"mode":"patch","sim":{
@@ -840,48 +847,84 @@ fn map_arrows_step_past_a_duplicate_layout_in_both_directions() {
 
 #[test]
 fn room_recordings_embed_only_the_selected_generated_layout_on_reopen_and_reexport() {
+    check_layout_recording(false);
+}
+
+#[test]
+fn option_layout_recordings_keep_generated_and_packaged_aliases_distinct_with_cosmetics() {
+    check_layout_recording(true);
+}
+
+fn check_layout_recording(with_options: bool) {
     use crate::game::{
         client::records::tests::{export, hit, on_stack, panel, read},
         recording::MatchFile,
     };
     use glasnost_ui::records::Hit;
 
-    on_stack(|| {
+    on_stack(move || {
         let (_rt, relay) = relay(415);
         let clock = Clock::new();
         let mut source = player(&relay, "Ann", None);
         let hash = generate(&mut source);
         let layout = source.generation.selected.take().unwrap().map;
         drop(source);
+        let mut manifest = serde_json::json!({"schema":1,"name":"Tide","maps":[{"name":"Copy","file":"copy.map"}]});
+        if with_options {
+            manifest["options"] = serde_json::json!([{"type":"bool","key":"tide","label":"High tide","default":true}]);
+        }
         let copy = zip(&[
-            (
-                "mod.json",
-                br#"{"schema":1,"name":"Tide","maps":[{"name":"Copy","file":"copy.map"}]}"#,
-            ),
+            ("mod.json", manifest.to_string().as_bytes()),
             ("copy.map", &layout.bytes),
         ]);
         let biomes = map_biomes();
-        let with_copy = || player_with_alias(&relay, "Bea", &biomes, &layout.bytes, "Mod Copy");
-        for (origin, label) in [
-            (MapOrigin::Generated, "Generated map"),
-            (MapOrigin::Packaged { index: 0 }, "Mod Copy"),
-        ] {
-            let generated = origin == MapOrigin::Generated;
-            let mut a = player(&relay, "Ann", Some(&copy));
+        let mut cases = vec![(true, "Generated map"), (false, "Mod Copy")];
+        if with_options {
+            // Same label and bytes as the offered layout, but selected
+            // independently from the installed list.
+            cases.push((false, "Generated map"));
+        }
+        for (generated, label) in cases {
+            let installed = !generated && label == "Generated map";
+            let alias = if with_options { label } else { "Mod Copy" };
+            let with_copy = || player_with_alias(&relay, "Bea", &biomes, &layout.bytes, alias);
+            let mut a = if installed {
+                player_with_alias(&relay, "Ann", &copy, &layout.bytes, alias)
+            } else {
+                player(&relay, "Ann", Some(&copy))
+            };
             let mut b = with_copy();
             assert_eq!(generate(&mut a), hash);
             host(&mut a, &clock, true);
             if !generated {
+                cycle_map(&mut a, &clock, -1, "Mod Copy");
+            }
+            if installed {
+                let i = a.install.as_ref().unwrap();
+                let row = i.map_hashes.iter().position(|h| h == &hash).unwrap();
+                if row == 0 {
+                    cycle_map(&mut a, &clock, -1, "North");
+                }
                 cycle_map(&mut a, &clock, -1, label);
             }
             ask(&mut a, &mut b, &clock);
             accept(&mut a, &mut b, &clock);
             begin(&mut a, &mut b, &clock);
             let s = b.session.as_ref().unwrap();
+            let origin = if installed {
+                let i = b.install.as_ref().unwrap();
+                let row = i.map_hashes.iter().position(|h| h == &hash).unwrap();
+                MapOrigin::Installed { row }
+            } else if generated {
+                MapOrigin::Generated
+            } else {
+                MapOrigin::Packaged { index: 0 }
+            };
             assert_eq!(s.selected_map_origin, Some(origin));
             // Mod Copy would bind ash, but the installed row and ZIP both
-            // match its canonical pair. Generated map has a unique binding.
-            let expected_biome = generated.then_some("frost");
+            // match its canonical pair. The generated layout and its installed
+            // alias are unambiguous because the setup distinguishes them.
+            let expected_biome = (generated || installed).then_some("frost");
             assert_eq!(
                 s.resolved_biome_trace().map(|t| t.biome_id.as_str()),
                 expected_biome
@@ -893,6 +936,20 @@ fn room_recordings_embed_only_the_selected_generated_layout_on_reopen_and_reexpo
             let check_file = |file: MatchFile| {
                 assert_eq!(file.core.map.label, label);
                 assert_eq!(file.core.map.hash, hash);
+                assert_eq!(file.core.mods.len(), 1);
+                assert_eq!(
+                    file.core.journal.mod_options.len(),
+                    usize::from(with_options)
+                );
+                assert_eq!(
+                    file.core
+                        .roster
+                        .as_ref()
+                        .unwrap()
+                        .setup
+                        .option_layout_selected,
+                    generated && with_options
+                );
                 assert!(
                     file.layout.as_deref() == generated.then_some(layout.bytes.as_slice()),
                     "unexpected layout attachment for {label}"
@@ -1159,7 +1216,7 @@ fn cosmetic_only_host_disclosure_and_two_client_lockstep_isolation() {
     //     Peer A (cosmetic sidecar + VfxQuality::High) vs Peer B (stock visuals +
     //     VfxQuality::Low + deferred redraws) agree on identical state hashes.
     let (_rt3, relay_c) = relay(413);
-    let mut a = player(&relay_c, "Ann", Some(&example()));
+    let mut a = player(&relay_c, "Ann", Some(&water(true)));
     let mut lib = a.library.clone();
     lib.add(Arc::new(ModPackage::parse(&cosmetic_zip).unwrap()))
         .unwrap();
@@ -1184,6 +1241,7 @@ fn cosmetic_only_host_disclosure_and_two_client_lockstep_isolation() {
     let offer_mods = &a.shared_offer().expect("mixed room offer").mods;
     assert_eq!(offer_mods.len(), 1);
     assert_eq!(offer_mods[0].name, "High Water");
+    assert_eq!(a.room().unwrap().setup.mod_options.len(), 1);
 
     ask(&mut a, &mut b, &clock);
     accept(&mut a, &mut b, &clock);

@@ -2,6 +2,7 @@ use super::*;
 use crate::field::{Field, Material};
 use glasnost_map::CellXY;
 use glasnost_sim::econ::resource::TOP_STAGE;
+use glasnost_sim::mod_options::{Entry, Value};
 
 fn recipe() -> Recipe {
     Recipe {
@@ -11,6 +12,112 @@ fn recipe() -> Recipe {
         size: 80,
         theater: Theater::Temperate,
     }
+}
+
+fn match_options() -> ModOptions {
+    ModOptions::new(vec![
+        Entry {
+            mod_id: "companion".into(),
+            key: "surface".into(),
+            value: Value::Enum("sand".into()),
+        },
+        Entry {
+            mod_id: "mode".into(),
+            key: "offset".into(),
+            value: Value::Int(-3),
+        },
+        Entry {
+            mod_id: "mode".into(),
+            key: "paint".into(),
+            value: Value::Bool(true),
+        },
+    ])
+    .unwrap()
+}
+
+#[test]
+fn match_options_drive_reproducible_maps_in_both_apis() {
+    let r = recipe();
+    let p = palette(r.theater);
+    for version in [VERSION, MAX_VERSION] {
+        let source = format!(
+            r#"
+            map.require_version({version})
+            local o = map.options
+            if o ~= map.options or o.paint ~= true or o.offset >= 0 or o.surface ~= "sand"
+                or o.missing ~= nil or o.companion ~= nil or map.version ~= {version}
+                or rawset or getmetatable or setmetatable or debug
+                or guard_options_field or reject_option_write then missing() end
+            map.scratch = o.surface
+            map.log(o.offset)
+            map.log(map.rand(1, 1000))
+            map.start(-20, 0)
+            map.start(20, 0)
+            if o.paint then map.cell(o.offset, 0, map.scratch) end
+            "#
+        );
+        let mut options = match_options();
+        let first = generate_with_options(r, &source, &p, &options).unwrap();
+        assert_eq!(
+            first,
+            generate_with_options(r, &source, &p, &options).unwrap()
+        );
+        assert_eq!(first.1[0], "-3");
+        options.set("mode", "offset", Value::Int(-6)).unwrap();
+        let changed = generate_with_options(r, &source, &p, &options).unwrap();
+        assert!(first.0 != changed.0);
+        assert_eq!(changed.1[0], "-6");
+        assert_eq!(first.1[1], changed.1[1]);
+    }
+}
+
+#[test]
+fn map_option_writes_discard_a_complete_drawing() {
+    let r = recipe();
+    let p = palette(r.theater);
+    let options = match_options();
+    for version in [VERSION, MAX_VERSION] {
+        for action in [
+            "o.surface = 'rough'",
+            "o.paint = nil",
+            "o.extra = false",
+            "map.options = {}",
+            "local m = map; m['opt' .. 'ions'] = nil",
+        ] {
+            let source = format!(
+                "map.require_version({version})
+                 map.start(-20, 0)
+                 map.start(20, 0)
+                 local o = map.options
+                 {action}"
+            );
+            let err = generate_with_options(r, &source, &p, &options).unwrap_err();
+            assert!(err.contains("options are read-only"), "{action}: {err}");
+        }
+    }
+}
+
+#[test]
+fn empty_options_preserve_map_bytes_and_leave_map_options_available_to_scripts() {
+    let r = recipe();
+    let p = palette(r.theater);
+    let plain =
+        "map.require_version(1) map.start(-20, 0) map.start(20, 0) map.log(map.rand(1, 1000))";
+    let legacy = format!(
+        "if map.options ~= nil then missing() end
+         map.options = {{ custom = true }}
+         if not map.options.custom then missing() end
+         {plain}"
+    );
+    let expected = generate_with_logs(r, plain, &p).unwrap();
+    assert_eq!(
+        generate_with_options(r, &legacy, &p, &ModOptions::default()).unwrap(),
+        expected
+    );
+    assert_eq!(
+        generate_with_options(r, plain, &p, &match_options()).unwrap(),
+        expected
+    );
 }
 
 fn palette(theater: Theater) -> Palette {

@@ -7,13 +7,21 @@ use crate::game::{
     recording::MatchFile,
 };
 use bytes::Bytes;
+use glasnost_net::lobby::content::OptionSource;
+use glasnost_sim::mod_options::Value;
 use glasnost_ui::records::Hit;
 
 fn save_modded_room() -> Bytes {
     let (_rt, relay) = relay(170);
     let clock = Clock::new();
-    let mut a = player(&relay, "Ann", Some(&example()));
-    add_tide(&mut a, b"memory.decisions = (memory.decisions or 0) + 1");
+    let mut a = player(&relay, "Ann", Some(&water(true)));
+    // A companion v2 program reads the first ZIP's non-default value.
+    add_tide(&mut a, b"if not game.options.tide then missing_tide() end memory.decisions = (memory.decisions or 0) + 1");
+    a.menu_press(MenuHit::Skirmish);
+    press_room(&mut a, SetupHit::ModOptions);
+    press_room(&mut a, SetupHit::OptionEdit(0, 1));
+    press_room(&mut a, SetupHit::OptionsDone);
+    a.setup_press(SetupHit::Back);
     let mut b = player(&relay, "Bea", None);
     generate(&mut a);
     host(&mut a, &clock, true);
@@ -47,7 +55,14 @@ fn save_modded_room() -> Bytes {
     assert_eq!(file.core.speed, 2);
     assert_eq!(file.core.mods.len(), 2);
     assert!(file.layout.is_some());
-    assert!(file.core.roster.as_ref().unwrap().shared_scripts);
+    let roster = file.core.roster.as_ref().unwrap();
+    assert!(roster.shared_scripts);
+    assert_eq!(roster.option_source, Some(OptionSource::Shared));
+    assert!(roster.setup.option_layout_selected);
+    assert_eq!(
+        file.core.journal.mod_options.as_slice()[0].value,
+        Value::Bool(true)
+    );
     assert!(!file.core.journal.orders.is_empty());
     assert_eq!(
         file.core.hash,
@@ -215,6 +230,15 @@ fn resume_after_shutdown_with_replacement_swap_recold_rejoin_and_idle_rehost() {
         assert_eq!(a.room().unwrap().members[0].row, 1);
         assert!(a.active_mod().is_none());
         screen(&mut a, "saved-lobby");
+        press_room(&mut a, SetupHit::ModOptions);
+        let _ = a.frame();
+        assert!(
+            a.setup_targets
+                .rect_of(&SetupHit::OptionEdit(0, 1))
+                .is_none()
+        );
+        press_room(&mut a, SetupHit::OptionsDone);
+        assert!(a.settings.rejoin.is_none());
         let mut b = player(&relay, "Cy", None);
         ask(&mut a, &mut b, &clock);
         screen(&mut b, "saved-offer");
@@ -328,6 +352,7 @@ fn resume_after_shutdown_with_replacement_swap_recold_rejoin_and_idle_rehost() {
             c.session.as_mut().unwrap().play.clock_units = played;
         }
         let kept = b.settings.rejoin.clone().unwrap();
+        assert!(kept.options_digest.is_some());
         drop(b);
         pump(&clock, &mut [&mut a], "Cy left", |c| {
             notice(c[0], |s| s.starts_with("Cy left the game"))
@@ -348,6 +373,10 @@ fn resume_after_shutdown_with_replacement_swap_recold_rejoin_and_idle_rehost() {
         assert!(resaved.core.view.clock_units >= played);
         assert!(resaved.core.view.clock_units < played * 2);
         assert_eq!(resaved.core.journal.ticks, tick_of(&b));
+        assert_eq!(
+            resaved.core.journal.mod_options,
+            file.core.journal.mod_options
+        );
         assert_eq!(
             resaved.core.hash,
             b.session.as_ref().unwrap().play.game.state_hash()
@@ -593,11 +622,16 @@ fn sharing_a_private_save_does_not_turn_on_dormant_mod_scripts() {
     on_stack(|| {
         let (_rt, relay) = relay(173);
         let clock = Clock::new();
-        let data = private_save(&relay, &clock, Some(&example()));
+        let data = private_save(&relay, &clock, Some(&water(true)));
         let file = MatchFile::decode(data.clone()).unwrap();
         assert_eq!(file.core.mods.len(), 1);
         assert!(file.core.mods[0].scripts.gameplay > 0);
         assert!(!file.core.roster.as_ref().unwrap().shared_scripts);
+        assert_eq!(
+            file.core.roster.as_ref().unwrap().option_source,
+            Some(OptionSource::LocalRulesOnly)
+        );
+        assert!(file.core.journal.mod_options.is_empty());
         let mut a = player(&relay, "Ann", None);
         let mut b = player(&relay, "Bea", None);
         from_disk(&mut a, &clock, data);
@@ -607,6 +641,7 @@ fn sharing_a_private_save_does_not_turn_on_dormant_mod_scripts() {
         for p in [&a, &b] {
             let g = &p.session.as_ref().unwrap().play.game;
             assert_eq!(g.gameplay_script_count(), 0);
+            assert!(g.replay().mod_options.is_empty());
             assert_eq!(g.replay().rules_hash, file.core.journal.rules_hash);
         }
         agree(&mut a, &mut b, &clock, file.core.journal.ticks + 20);

@@ -1281,6 +1281,28 @@ mod tests {
     }
 
     #[test]
+    fn option_defaults_reach_the_checked_generators_and_all_skirmishes() {
+        let samples = sample(&[
+            ("mod.json", br#"{"schema":1,"name":"Tide","options":[
+                {"type":"bool","key":"waves","label":"Enable waves","default":true},
+                {"type":"int","key":"count","label":"Count","min":-9,"max":9,"step":3,"default":-3},
+                {"type":"enum","key":"sky","label":"Sky","choices":[{"id":"dry","label":"Sun"},{"id":"wet","label":"Rain"}],"default":"wet"}
+            ],"generators":[{"name":"Bay","file":"bay.lua"}],
+            "scripts":[{"file":"game.lua","events":["start"]}]}"#),
+            ("bay.lua",br#"map.require_version(1)
+                local o=map.options
+                if not o.waves or o.count~=-3 or o.sky~="wet" then missing() end
+                for _,p in ipairs(map.ring(55)) do map.start(p.x,p.y) end"#),
+            ("game.lua",br#"local o=game.options
+                if not o.waves or o.count~=-3 or o.sky~="wet" then missing() end"#),
+        ]).unwrap();
+        assert_eq!(samples.len(), 2);
+        for sample in samples {
+            assert_eq!(sample.script_activations, [1]);
+        }
+    }
+
+    #[test]
     fn checks_each_map_and_each_design_in_manifest_order() {
         let manifest = json!({"schema":1,"name":"Sound",
             "maps":[{"name":"Quartz","file":"a.map"},{"name":"Amber","file":"b.map"}],
@@ -1402,12 +1424,26 @@ mod tests {
         ])).unwrap());
         let check = |fail: &str| {
             let module = format!(
-                "return function(role)\n if role == '{fail}' then\n missing()\n end\n if map then map.log(role) else game.log(role) end\nend"
+                r#"return function(role)
+                    if role == '{fail}' then
+                        missing()
+                    end
+                    if map then
+                        if not map.options.enabled then missing() end
+                        map.log(role)
+                    else
+                        if (role == 'first' or role == 'second') and not game.options.enabled then
+                            missing()
+                        end
+                        game.log(role)
+                    end
+                end"#
             );
             let provider = ModPackage::parse(&zip(&[
                 (
                     "mod.json",
                     br#"{"schema":1,"id":"base","name":"Library","version":"1",
+                    "options":[{"type":"bool","key":"enabled","label":"Enable","default":true}],
                     "modules":[{"name":"tools.probe","file":"probe.lua"}],
                     "exports":{"modules":["tools.probe"]}}"#,
                 ),

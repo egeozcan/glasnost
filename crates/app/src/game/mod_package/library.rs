@@ -10,12 +10,14 @@ use bytes::Bytes;
 use glasnost_ai::{gameplay, lua::Program};
 use glasnost_mapgen::Pack;
 use glasnost_net::lobby::content::{FileInfo, MAX_MODS, ModInfo, valid_label};
+use glasnost_sim::mod_options::{Constraints, ModOptions};
+use glasnost_ui::setup::ModOption;
 use serde::{Deserialize, Serialize};
 
 use super::{
     ArtLayers, Contents, Design, EffectTrigger, LocalMap, MAX_EFFECTS, ModEffects, ModPackage,
     NamedAi, PresentationContent, ProviderId, RuleFiles, Work, archive, layout, mod_audio,
-    mod_tileset, mod_vfx, strings,
+    mod_tileset, mod_vfx, options, strings,
 };
 
 /// Maximum number of installed mods retained in a local [`ModLibrary`]
@@ -1029,6 +1031,7 @@ fn dependency_order(packages: &[Arc<ModPackage>]) -> Result<Option<Vec<usize>>, 
 /// result. Disabled archives cannot be reached through this type.
 pub struct ModSet {
     pub(in crate::game) packages: Vec<Arc<ModPackage>>,
+    options: options::Definitions,
     title: String,
     pub(in crate::game) summary: String,
     pub(in crate::game) overrides: Vec<String>,
@@ -1136,6 +1139,38 @@ impl ModSet {
     /// Ordered gameplay Lua scripts across all enabled mods.
     pub fn scripts(&self) -> &[gameplay::Program] {
         &self.scripts
+    }
+
+    /// Settings need the verified archive identities of the option owners.
+    pub(crate) fn option_packages(&self) -> impl Iterator<Item = &ModPackage> {
+        self.packages
+            .iter()
+            .map(AsRef::as_ref)
+            .filter(|package| !package.options().is_empty())
+    }
+
+    /// Did the room inherit these option owners from the local selection?
+    /// Sharing may project the list, but a separately loaded ZIP (even one
+    /// with identical bytes) must not grant ownership of local preferences.
+    pub(in crate::game) fn shares_option_owners(&self, local: &Self) -> bool {
+        self.option_packages()
+            .map(std::ptr::from_ref)
+            .eq(local.option_packages().map(std::ptr::from_ref))
+    }
+
+    /// Options in package load order and then manifest declaration order.
+    pub fn options(&self) -> &[ModOption] {
+        &self.options.declarations
+    }
+
+    /// Complete initial values for a fresh match, in canonical owner/key order.
+    pub fn option_defaults(&self) -> ModOptions {
+        self.options.defaults.clone()
+    }
+
+    /// Exact domains for validating received or recorded values without UI metadata.
+    pub fn option_constraints(&self) -> &Constraints {
+        &self.options.constraints
     }
 
     /// Effective maps packaged across enabled mods.
@@ -1422,6 +1457,7 @@ impl ModSet {
             }
         }
         Self::check_relations(&packages, disabled)?;
+        let options = options::Definitions::compose(&packages)?;
         let resolved = super::linking::resolve(&packages)?;
         let mut rules = RuleFiles::default();
         let mut scripts = Vec::new();
@@ -1608,6 +1644,7 @@ impl ModSet {
         let duplicate_scripts = first_script.len() != scripts.len();
         Ok(Self {
             packages,
+            options,
             title,
             summary: contents.summary(None),
             overrides,

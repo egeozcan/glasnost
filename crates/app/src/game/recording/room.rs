@@ -14,9 +14,11 @@ pub(in crate::game) struct SavedRoom {
 }
 
 impl SavedRoom {
-    fn describe(file: &MatchFile, info: FileInfo) -> Result<Box<Resume>, String> {
+    fn describe(file: &MatchFile, info: FileInfo, has_layout: bool) -> Result<Box<Resume>, String> {
         let c = &file.core;
         let roster = c.roster.as_ref().ok_or("Missing saved players.")?;
+        c.check_roster_options()?;
+        c.check_layout(has_layout)?;
         if c.kind != Kind::Save
             || !c.journal.setup.skirmish.network
             || c.origin != Origin::Exact
@@ -45,6 +47,7 @@ impl SavedRoom {
             speed: c.speed,
             state: glasnost_net::sim::hash_from_hex(&c.hash).ok_or("Missing saved state hash.")?,
             shared_scripts: roster.shared_scripts,
+            option_source: roster.option_source,
             local_rules: c.loose_rules,
         }))
     }
@@ -54,7 +57,7 @@ impl SavedRoom {
         // Yield between encoding and the transport hashes in a browser.
         // Work also checks for cancellation between chunks of a long file.
         work.pause().await?;
-        let resume = Self::describe(&file, work.file_info(&bytes).await?)?;
+        let resume = Self::describe(&file, work.file_info(&bytes).await?, file.layout.is_some())?;
         let layout = match &file.layout {
             Some(m) => Some(work.file_info(m).await?),
             None => None,
@@ -73,13 +76,19 @@ impl SavedRoom {
         offer: &Offer,
         work: &mut Work,
     ) -> Result<Arc<Self>, String> {
-        let file = MatchFile::read(bytes.clone(), work).await?;
+        let file = MatchFile::read_with_layout(bytes.clone(), work, offer.layout.is_some()).await?;
         if file.core.mods != offer.mods
             || !file.warnings.is_empty()
             || file.layout.is_some()
             || !file.index.points().is_empty()
             || file.zips.iter().any(Option::is_some)
-            || offer.resume.as_ref() != Some(&Self::describe(&file, work.file_info(&bytes).await?)?)
+            || offer.layout_binding.is_some()
+            || offer.resume.as_ref()
+                != Some(&Self::describe(
+                    &file,
+                    work.file_info(&bytes).await?,
+                    offer.layout.is_some(),
+                )?)
         {
             return Err("The received save differs from the accepted match.".into());
         }

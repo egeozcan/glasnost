@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use glasnost_ini::Document;
 use glasnost_mapgen::{
-    BiomeSlug, Pack, Palette, Recipe, SIZES, STARTS, THEATERS, generate_linked_with_metadata,
-    generate_with_metadata, generators,
+    BiomeSlug, Pack, Palette, Recipe, SIZES, STARTS, THEATERS, generate_linked_with_options,
+    generate_with_metadata_and_options, generators,
 };
 use glasnost_net::lobby::content::FileInfo;
+use glasnost_sim::mod_options::ModOptions;
 use glasnost_ui::mapgen::{GenHit, GeneratorView};
 use glasnost_ui::mappick::{MapList, MapQuery, Shown};
 use glasnost_ui::setup::{MapEntry, SetupHit};
@@ -31,6 +32,7 @@ enum Script<'a> {
 pub struct Generation {
     ticket: Arc<()>,
     recipe: Recipe,
+    options: ModOptions,
     design: Arc<Design>,
     theater_idx: usize,
     palette: Option<Palette>,
@@ -48,6 +50,7 @@ pub struct Generated {
 /// Keep sharing eligibility with the immutable bytes it describes. A local
 /// generator preview can still be played if it exceeds the room limits.
 pub(super) struct Preview {
+    pub(super) options: ModOptions,
     pub(super) map: Arc<LocalMap>,
     /// Projection metadata stays with this local draft or accepted preview.
     /// Only the map itself is eligible for sharing.
@@ -85,12 +88,15 @@ impl Generation {
             return self.failed("Load a game folder first".into());
         };
         let result = match &self.design.linked {
-            Some(linked) => generate_linked_with_metadata(self.recipe, linked, palette),
-            None => generate_with_metadata(
+            Some(linked) => {
+                generate_linked_with_options(self.recipe, linked, palette, &self.options)
+            }
+            None => generate_with_metadata_and_options(
                 self.recipe,
                 &self.design.source,
                 palette,
                 self.allow_biome_call,
+                &self.options,
             ),
         }
         .map(|generated| {
@@ -118,6 +124,7 @@ impl Generation {
                 biome: auto_biome.clone(),
             });
             Preview {
+                options: self.options,
                 map,
                 roles: generated.preview_roles,
                 sharing,
@@ -282,7 +289,11 @@ impl State {
         }
     }
 
-    fn request(&mut self, custom: Option<&Result<String, String>>) -> Result<Generation, String> {
+    fn request(
+        &mut self,
+        options: ModOptions,
+        custom: Option<&Result<String, String>>,
+    ) -> Result<Generation, String> {
         self.invalidate();
         let seed = self
             .seed
@@ -313,6 +324,7 @@ impl State {
             theater: THEATERS[theater_idx],
         };
         Ok(Generation {
+            options,
             ticket,
             recipe,
             theater_idx,
@@ -406,6 +418,38 @@ impl Client {
         }
     }
 
+    /// A preview is an immutable result of its inputs, including mod choices.
+    pub(super) fn invalidate_option_maps(&mut self) -> bool {
+        self.generation.invalidate();
+        self.generation.cancel_pending();
+        self.previews.forget(super::maps::DRAFT);
+        if self.generation.selected.take().is_none() {
+            return false;
+        }
+        if let Some(i) = &self.install {
+            let at = i.maps.len() + self.generation.maps.len();
+            self.previews.forget(at);
+            self.map_list = local_maps(i, &self.generation);
+            // Choose the filtered replacement directly. Visiting a smaller
+            // map first would discard seats and starts the replacement fits.
+            self.refilter_maps();
+            if let Some(s) = &mut self.shell.setup
+                && s.map == at
+            {
+                // No rows match the filter. Keep a valid underlying index.
+                s.choose_map(0, self.map_list.entries());
+            }
+            if self
+                .rules_error
+                .as_ref()
+                .is_some_and(|(index, _)| *index == at)
+            {
+                self.rules_error = None;
+            }
+        }
+        true
+    }
+
     fn preview_map(&mut self) {
         self.shell.picker.typing = false;
         if self.setup_focus.shown {
@@ -414,7 +458,13 @@ impl Client {
             self.setup_focus.at = Some(SetupHit::Generate(GenHit::Preview));
         }
         self.reset_scroll();
-        match self.generation.request(self.lua_map.as_ref()) {
+        let options = self
+            .shell
+            .setup
+            .as_ref()
+            .map(|s| s.mod_options.clone())
+            .unwrap_or_default();
+        match self.generation.request(options, self.lua_map.as_ref()) {
             Ok(request) => {
                 // Use a private search order for a cold look-up. The live
                 // mount remains usable even on failure or cancellation.
@@ -523,6 +573,10 @@ impl Client {
         let Some(mut m) = self.generation.draft.take() else {
             return;
         };
+        if m.options != setup.mod_options {
+            self.generation.error = Some("Options changed. Generate a new preview.".into());
+            return;
+        }
         // A manual selection wins even if its slug equals the automatic one.
         if self.generation.biome != 0 {
             m.generator_binding = None;

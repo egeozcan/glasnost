@@ -489,6 +489,7 @@ fn state_hash_is_the_same_under_any_settings() {
                 },
                 catalog_feeds: vec!["https://mods.example.com/catalog.json".into()],
                 catalog_active: "https://mods.example.com/catalog.json".into(),
+                mod_options: Default::default(),
             };
             c.settings_changed();
         }

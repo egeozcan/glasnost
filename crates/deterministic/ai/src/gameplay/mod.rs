@@ -11,6 +11,7 @@ mod vm;
 use std::sync::{Arc, LazyLock};
 
 use glasnost_sim::gameplay::{ApplyCtx, EventKind, Events, Interests};
+use glasnost_sim::mod_options::ModOptions;
 use glasnost_sim::save::{Replay, SaveError};
 use glasnost_sim::tick::ticks_run;
 use glasnost_sim::world::World;
@@ -483,10 +484,10 @@ impl Scripts {
         &self.activations[..self.len()]
     }
 
-    pub fn before_tick(&mut self, w: &mut World, seed: u32) {
+    pub fn before_tick(&mut self, w: &mut World, seed: u32, options: &ModOptions) {
         self.notices.clear();
         if ticks_run(w) == 0 {
-            self.dispatch(w, None, true, seed);
+            self.dispatch(w, None, true, seed, options);
         }
         let mut interests = Interests::default();
         for (program, state) in self.programs.iter().zip(&self.states) {
@@ -501,13 +502,20 @@ impl Scripts {
         }
     }
 
-    pub fn after_tick(&mut self, w: &mut World, seed: u32) {
+    pub fn after_tick(&mut self, w: &mut World, seed: u32, options: &ModOptions) {
         let events = w.gameplay_events.take();
-        self.dispatch(w, events.as_deref(), false, seed);
+        self.dispatch(w, events.as_deref(), false, seed, options);
         self.buffer = events;
     }
 
-    fn dispatch(&mut self, w: &mut World, facts: Option<&Events>, start: bool, seed: u32) {
+    fn dispatch(
+        &mut self,
+        w: &mut World,
+        facts: Option<&Events>,
+        start: bool,
+        seed: u32,
+        options: &ModOptions,
+    ) {
         let tick = ticks_run(w);
         let mut mutated = false;
         for index in 0..self.programs.len() {
@@ -521,6 +529,7 @@ impl Scripts {
                 continue;
             }
             let batch = vm::Batch {
+                options,
                 tick,
                 start,
                 timed,

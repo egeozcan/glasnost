@@ -37,6 +37,8 @@ pub enum NetHit {
     JoinBrowser,
     /// Rejoin the network game this client was in (M9 N5).
     Reconnect,
+    /// Edit local match options before sharing the active packages.
+    ModOptions,
     /// Host with the selected ZIP and optionally the last accepted map.
     Share {
         /// Include the generated layout.

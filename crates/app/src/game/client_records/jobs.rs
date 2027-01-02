@@ -13,7 +13,10 @@ use crate::game::{
     client::{load_voices, net::Shared},
     install::Install,
     mod_package::{Content, ModPackage, Work, layer_presentation_content},
-    recording::{Dependencies, InputError, Inputs, Kind, MatchFile, Origin, Seek, View, map_label},
+    recording::{
+        Dependencies, InputError, Inputs, Kind, MatchFile, Origin, Seek, View, map_label,
+        validate_options,
+    },
     session::{CursorPaletteKeep, MapOrigin, MapSource, Session, content_hash},
 };
 
@@ -149,6 +152,14 @@ impl Open {
         inputs.map = self.review.file.core.map.clone();
         work.pause().await?;
         let package = inputs.package.as_deref();
+        // Raw replays have no roster. Like local files, they need an
+        // exact set of declared options even when the map is available.
+        validate_options(
+            package,
+            &core.journal.mod_options,
+            core.roster.as_ref().and_then(|r| r.option_source),
+            core.roster.is_some(),
+        )?;
         let rules = package.map_or(&self.loose, |p| &p.rules);
         let options = *vfs.game_options();
         vfs.mount_startup(options).await;
@@ -369,6 +380,11 @@ impl Open {
         session.selected_map_label = resolved_map_label;
         session.selected_map_origin = Some(resolved_origin);
         work.check()?;
+        session
+            .play
+            .game
+            .set_mod_options(core.journal.mod_options.clone())
+            .map_err(|why| why.to_string())?;
         if core.journal.setup.skirmish.network {
             if core.roster.as_ref().is_some_and(|r| r.shared_scripts)
                 && let Some(p) = package
@@ -379,7 +395,6 @@ impl Open {
                     .game
                     .install_room_scripts_with_named(p.ai.as_ref(), &named, &p.scripts)
                     .map_err(|why| why.to_string())?;
-                session.play.capture.refresh_start(&session.play.game);
             } else if session.play.game.has_unbound_named_ai() {
                 return Err("Named mod AI requires shared mod scripts.".into());
             }
@@ -420,6 +435,7 @@ impl Open {
                     .any(|seat| seat.choice().script == glasnost_ai::lua::ID);
         }
         core.check_start(&session.play.game)?;
+        session.play.capture.refresh_start(&session.play.game);
         // An explicitly picked ZIP can provide an identical copy of
         // previously loose inputs. Keep the actual source for re-export.
         inputs.loose_rules = package.is_none() && !rules.is_empty();

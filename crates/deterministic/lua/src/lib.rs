@@ -1,6 +1,8 @@
 //! The integer Lua source profile shared by maps, AI and gameplay mods.
 //! Each host supplies its own isolated VM, fuel limits and capabilities.
 
+pub mod options;
+
 use moonseed::{CompileLimits, CompiledChunk};
 
 /// Largest script accepted by the host and the compiler, in bytes.

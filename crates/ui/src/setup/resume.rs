@@ -112,7 +112,11 @@ impl SavedSeats<'_> {
             "Claim an open army or ask the host to move you. Choose Ready when you have the right seat."
         };
         let lines = font::lines_med(hint, w - 10);
-        let seats_h = 49 + lines.len() as i32 * 18 + row_h * self.setup.players().count() as i32;
+        let show_options = !self.setup.mod_options.is_empty();
+        let seats_h = 49
+            + lines.len() as i32 * 18
+            + row_h * self.setup.players().count() as i32
+            + if show_options { 50 } else { 0 };
         let chat_h = if frame.chat.is_some() {
             (viewport.h - seats_h).max(106)
         } else {
@@ -135,12 +139,24 @@ impl SavedSeats<'_> {
             colour::TEXT,
         );
         y += 25;
+        let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
+        if show_options {
+            let button = Rect::new(x, y, w, 44);
+            widget::button(
+                &mut body,
+                button,
+                "Mod options",
+                hot(button) && hot(viewport),
+                true,
+            );
+            t.push_scrolled(button, viewport, SetupHit::ModOptions);
+            y += 50;
+        }
         for line in lines {
             body.text_left_med(Rect::new(x, y, w, 18), line, colour::DIM);
             y += 18;
         }
         y += 8;
-        let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
         for (i, s) in self.setup.players() {
             let mine = frame.mine == Some(i);
             let host = frame.host_row == Some(i);

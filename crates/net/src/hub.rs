@@ -1865,6 +1865,7 @@ mod tests {
         }
         let create = lobby::wire::encode(&ToRelay::Create {
             offer: None,
+            constraints: Default::default(),
             name: "Host".into(),
             build: "b1".into(),
             rules_hash: "r1".into(),
@@ -1882,6 +1883,8 @@ mod tests {
             },
             setup: Setup {
                 map: 0,
+                mod_options: Default::default(),
+                option_layout_selected: false,
                 slots,
                 credits: 2000,
                 units: 3,
@@ -1903,6 +1906,7 @@ mod tests {
             let c = h.connect(0).unwrap();
             let j = lobby::wire::encode(&ToRelay::Join {
                 content: None,
+                option_layout_selected: false,
                 code: code.clone(),
                 name: format!("P{i}"),
                 build: "b1".into(),

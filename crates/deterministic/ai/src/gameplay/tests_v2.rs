@@ -685,7 +685,7 @@ fn regicide_mode_transform_tags_and_refusals() {
     let mut scripts = Scripts::new(&[prog]).unwrap();
     w.gameplay_ext_mut().override_victory = true;
 
-    scripts.before_tick(&mut w, 193);
+    scripts.before_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     // Blocked, incompatible-terrain, incoming-infantry, and stale-house units MUST stay alive!
     assert_eq!(
@@ -706,7 +706,7 @@ fn regicide_mode_transform_tags_and_refusals() {
     );
 
     w.tick = 1;
-    scripts.after_tick(&mut w, 193);
+    scripts.after_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     let MemValue::Int(king_raw) = scripts.states[0].memory.0["king_id"] else {
         panic!("expected king_id");
@@ -714,10 +714,10 @@ fn regicide_mode_transform_tags_and_refusals() {
     let king_id = ObjectId(king_raw as u32);
 
     // Destroy the king -> triggers destroyed event -> declare_winner(1).
-    scripts.before_tick(&mut w, 193);
+    scripts.before_tick(&mut w, 193, &ModOptions::default());
     hit(&mut w, king_id, None, 10_000);
     w.tick = 2;
-    scripts.after_tick(&mut w, 193);
+    scripts.after_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(w.houses[1].econ.result.verdict, Some(victory::Verdict::Win));
     assert_eq!(
@@ -813,7 +813,7 @@ fn aircraft_spawn_and_transform_and_building_lifecycle() {
     )
     .unwrap();
     let mut scripts = Scripts::new(&[prog]).unwrap();
-    scripts.before_tick(&mut w, 193);
+    scripts.before_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
 
     // Owned laser-fence building under `gate_cell` was removed by `put_instant`!
@@ -840,7 +840,7 @@ fn aircraft_spawn_and_transform_and_building_lifecycle() {
 
     // Tick 1 despawns the airborne jet cleanly without underflowing occ.others.
     w.tick = 1;
-    scripts.after_tick(&mut w, 193);
+    scripts.after_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     let MemValue::Int(jet_raw) = scripts.states[0].memory.0["jet_id"] else {
         panic!("expected jet_id");
@@ -917,7 +917,7 @@ fn all_v2_events_buildings_production_weapons_superweapons_defeat_victory() {
     )
     .unwrap();
     let mut scripts = Scripts::new(&[prog]).unwrap();
-    scripts.before_tick(&mut w, 193);
+    scripts.before_tick(&mut w, 193, &ModOptions::default());
 
     // 1. building_constructed (by_order = true) and an instant building for selling.
     let yard_ti = w.rules().index_of(Kind::Building, "YARD").unwrap();
@@ -1049,7 +1049,7 @@ fn all_v2_events_buildings_production_weapons_superweapons_defeat_victory() {
     victory::declare_outcome(&mut w, &[HouseId(0)]);
 
     w.tick = 1;
-    scripts.after_tick(&mut w, 193);
+    scripts.after_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
 
     let m = &scripts.states[0].memory.0;
@@ -1179,7 +1179,7 @@ fn diplomacy_shroud_ore_overlay_terrain_power_and_read_queries() {
     let prog =
         Program::compile_with(&src, &["start"], Some(1), false, ProgramOptions::v2()).unwrap();
     let mut scripts = Scripts::new(&[prog]).unwrap();
-    scripts.before_tick(&mut w, 193);
+    scripts.before_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(
         w.houses[0].credits, credits_before,
@@ -1214,7 +1214,7 @@ fn diplomacy_shroud_ore_overlay_terrain_power_and_read_queries() {
     }
 
     w.tick = 1;
-    scripts.after_tick(&mut w, 193);
+    scripts.after_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     assert!(shroud::explored(&w, HouseId(0), c_shroud));
     assert_eq!(
@@ -1252,7 +1252,7 @@ fn diplomacy_shroud_ore_overlay_terrain_power_and_read_queries() {
     )
     .unwrap();
     let mut sc_notib = Scripts::new(&[p_notib]).unwrap();
-    sc_notib.before_tick(&mut w_notib, 193);
+    sc_notib.before_tick(&mut w_notib, 193, &ModOptions::default());
     assert_eq!(sc_notib.faults().next(), None);
 }
 
@@ -1597,7 +1597,7 @@ fn adversarial_memory_postcard_nesting_cycles_handles_and_weights() {
         .unwrap();
         let mut scripts = Scripts::new(&[prog]).unwrap();
         let before = glasnost_sim::save::state_hash(&w);
-        scripts.before_tick(&mut w, 193);
+        scripts.before_tick(&mut w, 193, &ModOptions::default());
         assert_eq!(
             scripts.faults().collect::<Vec<_>>(),
             [(1, 0, Fault::Vm(VmFault::State))],
@@ -1888,7 +1888,7 @@ fn adversarial_queries_budgets_handles_and_atomic_rollback() {
             Program::compile("game.notify('sibling-ok')", &["start"], None, false).unwrap();
 
         let mut scripts = Scripts::new(&[fault_prog, sibling]).unwrap();
-        scripts.before_tick(&mut w, 193);
+        scripts.before_tick(&mut w, 193, &ModOptions::default());
         let faults: Vec<_> = scripts.faults().collect();
         match expected_fault {
             Fault::Vm(VmFault::Runtime(_)) => {
@@ -1943,7 +1943,7 @@ fn adversarial_queries_budgets_handles_and_atomic_rollback() {
     )
     .unwrap();
     let mut sc_tags = Scripts::new(&[tag_over]).unwrap();
-    sc_tags.before_tick(&mut w_tags, 193);
+    sc_tags.before_tick(&mut w_tags, 193, &ModOptions::default());
     assert_eq!(sc_tags.faults().next(), Some((1, 0, Fault::Budget)));
 }
 
@@ -1967,7 +1967,7 @@ fn order_group_snapshots_dense_arrays_without_spending_world_queries() {
     )
     .unwrap();
     let mut scripts = Scripts::new(&[p]).unwrap();
-    scripts.before_tick(&mut w, 193);
+    scripts.before_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(scripts.notices, ["ordered"]);
 }
@@ -1981,7 +1981,7 @@ fn prelude_fuel_neutrality_and_query_exhaustion() {
     let runs_ok = |w: &mut World, src: &str| {
         let p = compile_v2(src, &["start"], None, false).unwrap();
         let mut sc = Scripts::new(&[p]).unwrap();
-        sc.before_tick(w, 193);
+        sc.before_tick(w, 193, &ModOptions::default());
         sc.faults().next()
     };
     // Calibrate: `while i < N do i = i + 1 end` uses 4 Moonseed instructions/iter.
@@ -2046,7 +2046,7 @@ fn world_object_cap_accounts_for_full_creation_sets_and_paradrop_payloads() {
         )
         .unwrap();
         let mut sc = Scripts::new(&[p]).unwrap();
-        sc.before_tick(&mut w, 193);
+        sc.before_tick(&mut w, 193, &ModOptions::default());
         assert_eq!(sc.faults().next(), None);
         assert!(
             w.objects.len() <= MAX_WORLD_OBJECTS,
@@ -2086,7 +2086,7 @@ fn world_object_cap_accounts_for_full_creation_sets_and_paradrop_payloads() {
     )
     .unwrap();
     let mut sc = Scripts::new(&[p]).unwrap();
-    sc.before_tick(&mut w, 193);
+    sc.before_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(sc.faults().next(), None);
     assert_eq!(w.objects.len(), MAX_WORLD_OBJECTS);
     assert!(
@@ -2145,7 +2145,7 @@ fn parasite_host_transform_refusal_and_teleport_vehicle_transform() {
     )
     .unwrap();
     let mut sc = Scripts::new(&[p]).unwrap();
-    sc.before_tick(&mut w, 193);
+    sc.before_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(sc.faults().next(), None);
 
     // Parasite host preserved: same ID, HP, tag, and parasite attachment intact!
@@ -2213,7 +2213,7 @@ fn delayed_kill_building_emits_building_destroyed_once_and_tag_capacity_is_atomi
     )
     .unwrap();
     let mut sc = Scripts::new(&[p]).unwrap();
-    sc.before_tick(&mut w, 193);
+    sc.before_tick(&mut w, 193, &ModOptions::default());
     // Initial delayed-kill demolition hit (returns PostMortem, sets combat.killed = true, HP = 1).
     damage::apply(
         &mut w,
@@ -2230,16 +2230,16 @@ fn delayed_kill_building_emits_building_destroyed_once_and_tag_capacity_is_atomi
     );
     assert!(w.obj(bldg).unwrap().combat.killed);
     w.tick += 1;
-    sc.after_tick(&mut w, 193);
+    sc.after_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(sc.faults().next(), None);
     assert_eq!(sc.states[0].memory.0["b_destroyed"], MemValue::Int(1));
     assert!(!sc.states[0].memory.0.contains_key("b_damaged"));
 
     // Run until delayed-kill countdown expires -> MUST NOT emit a second building_destroyed!
     for _ in 0..10 {
-        sc.before_tick(&mut w, 193);
+        sc.before_tick(&mut w, 193, &ModOptions::default());
         glasnost_sim::tick::step(&mut w);
-        sc.after_tick(&mut w, 193);
+        sc.after_tick(&mut w, 193, &ModOptions::default());
     }
     assert_eq!(sc.faults().next(), None);
     assert_eq!(sc.states[0].memory.0["b_destroyed"], MemValue::Int(1));
@@ -2286,7 +2286,7 @@ fn delayed_kill_building_emits_building_destroyed_once_and_tag_capacity_is_atomi
     )
     .unwrap();
     let mut sc2 = Scripts::new(&[p_ok]).unwrap();
-    sc2.before_tick(&mut w2, 193);
+    sc2.before_tick(&mut w2, 193, &ModOptions::default());
     assert_eq!(sc2.faults().next(), None);
     assert_eq!(
         w2.gameplay_ext
@@ -2339,7 +2339,7 @@ fn delayed_kill_building_emits_building_destroyed_once_and_tag_capacity_is_atomi
     .unwrap();
     let mut sc_dc = Scripts::new(&[p_despawn_cap]).unwrap();
     let before_dc = glasnost_sim::save::state_hash(&w2);
-    sc_dc.before_tick(&mut w2, 193);
+    sc_dc.before_tick(&mut w2, 193, &ModOptions::default());
     assert_eq!(sc_dc.faults().next(), Some((1, 0, Fault::Budget)));
     assert_eq!(glasnost_sim::save::state_hash(&w2), before_dc);
 
@@ -2361,7 +2361,7 @@ fn delayed_kill_building_emits_building_destroyed_once_and_tag_capacity_is_atomi
     )
     .unwrap();
     let mut sc_x = Scripts::new(&[p_xform_511]).unwrap();
-    sc_x.before_tick(&mut w2, 193);
+    sc_x.before_tick(&mut w2, 193, &ModOptions::default());
     assert_eq!(sc_x.faults().next(), None);
     assert_eq!(
         w2.gameplay_ext.as_ref().unwrap().tags.len(),
@@ -2460,7 +2460,7 @@ fn house_classification_mind_control_transfer_out_of_order_winners_and_malformed
     )
     .unwrap();
     let mut sc_h = Scripts::new(&[p_houses]).unwrap();
-    sc_h.before_tick(&mut w, 193);
+    sc_h.before_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(sc_h.faults().next(), None);
 
     // 2. Postcard maps encode like sequences of pairs. Use pairs so we can
@@ -2561,7 +2561,7 @@ fn house_classification_mind_control_transfer_out_of_order_winners_and_malformed
     )
     .unwrap();
     let mut sc_mc = Scripts::new(&[p_mc]).unwrap();
-    sc_mc.before_tick(&mut w_mc, 193);
+    sc_mc.before_tick(&mut w_mc, 193, &ModOptions::default());
     assert_eq!(sc_mc.faults().next(), None);
     assert!(!glasnost_sim::mind::mind_controlled(&w_mc, vic_u));
     assert!(!glasnost_sim::mind::mind_controlled(&w_mc, vic_b));
@@ -2662,7 +2662,7 @@ fn defeated_house_orders_blocked_power_health_synced_and_scripted_survivors_capp
     )
     .unwrap();
     let mut sc_hp = Scripts::new(&[p_hp]).unwrap();
-    sc_hp.before_tick(&mut w, 193);
+    sc_hp.before_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(sc_hp.faults().next(), None);
     // Full power restored immediately: 100 (plant at max HP) + 10 (offset) = 110!
     assert_eq!(glasnost_sim::econ::power::totals(&w, HouseId(0)).0, 110);
@@ -2736,7 +2736,7 @@ fn defeated_house_orders_blocked_power_health_synced_and_scripted_survivors_capp
     )
     .unwrap();
     let mut sc_below = Scripts::new(&[p_below]).unwrap();
-    sc_below.before_tick(&mut w_below, 193);
+    sc_below.before_tick(&mut w_below, 193, &ModOptions::default());
     assert_eq!(sc_below.faults().next(), None);
     let after_inf = w_below
         .objects
@@ -2779,7 +2779,7 @@ fn defeated_house_orders_blocked_power_health_synced_and_scripted_survivors_capp
     )
     .unwrap();
     let mut sc_kill = Scripts::new(&[p_kill]).unwrap();
-    sc_kill.before_tick(&mut w_cap, 193);
+    sc_kill.before_tick(&mut w_cap, 193, &ModOptions::default());
     assert_eq!(sc_kill.faults().next(), None);
     assert!(
         w_cap.objects.len() <= MAX_WORLD_OBJECTS,
@@ -2829,7 +2829,7 @@ fn foundation_oom_guard_factory_restart_cap_defeated_alliance_break_and_altitude
     )
     .unwrap();
     let mut sc_spawn_huge = Scripts::new(&[p_spawn_huge]).unwrap();
-    sc_spawn_huge.before_tick(&mut w_huge, 201);
+    sc_spawn_huge.before_tick(&mut w_huge, 201, &ModOptions::default());
     assert!(
         matches!(sc_spawn_huge.faults().next(), Some((1, _, Fault::Value))),
         "huge foundation spawn_building must fail fast with Fault::Value"
@@ -2846,7 +2846,7 @@ fn foundation_oom_guard_factory_restart_cap_defeated_alliance_break_and_altitude
     )
     .unwrap();
     let mut sc_xf_huge = Scripts::new(&[p_xf_huge]).unwrap();
-    sc_xf_huge.before_tick(&mut w_huge, 201);
+    sc_xf_huge.before_tick(&mut w_huge, 201, &ModOptions::default());
     assert_eq!(sc_xf_huge.faults().next(), None);
     assert!(
         w_huge.obj(orig_b).is_some(),
@@ -2954,7 +2954,7 @@ fn foundation_oom_guard_factory_restart_cap_defeated_alliance_break_and_altitude
     )
     .unwrap();
     let mut sc_xf_fa = Scripts::new(&[p_xf_fa]).unwrap();
-    sc_xf_fa.after_tick(&mut w_prod, 202);
+    sc_xf_fa.after_tick(&mut w_prod, 202, &ModOptions::default());
     assert_eq!(sc_xf_fa.faults().next(), None);
     assert!(
         w_prod.obj(fa).is_none(),
@@ -3000,7 +3000,7 @@ fn foundation_oom_guard_factory_restart_cap_defeated_alliance_break_and_altitude
     ));
     let p_def = compile_v2("game.defeat_house(0, false)", &[], Some(1), true).unwrap();
     let mut sc_def = Scripts::new(&[p_def]).unwrap();
-    sc_def.after_tick(&mut w_ally, 203);
+    sc_def.after_tick(&mut w_ally, 203, &ModOptions::default());
     assert_eq!(sc_def.faults().next(), None);
     assert!(glasnost_sim::econ::victory::defeated(&w_ally, HouseId(0)));
     // Only the alliance order should remain pending; applying it must break the alliance.
@@ -3081,7 +3081,7 @@ fn foundation_oom_guard_factory_restart_cap_defeated_alliance_break_and_altitude
     )
     .unwrap();
     let mut sc_air_spawn = Scripts::new(&[p_air_spawn]).unwrap();
-    sc_air_spawn.before_tick(&mut w_air, 204);
+    sc_air_spawn.before_tick(&mut w_air, 204, &ModOptions::default());
     assert_eq!(sc_air_spawn.faults().next(), None);
     assert_eq!(
         w_air.objects.len(),
@@ -3100,7 +3100,7 @@ fn foundation_oom_guard_factory_restart_cap_defeated_alliance_break_and_altitude
     )
     .unwrap();
     let mut sc_air_xf = Scripts::new(&[p_air_xf]).unwrap();
-    sc_air_xf.before_tick(&mut w_air, 204);
+    sc_air_xf.before_tick(&mut w_air, 204, &ModOptions::default());
     assert_eq!(sc_air_xf.faults().next(), None);
     assert_eq!(
         w_air.objects.len(),
@@ -3155,7 +3155,7 @@ fn deploy_oom_flight_altitude_trigger_cap_v2_digest_and_published_wave_survival(
     )
     .unwrap();
     let mut sc_dep = Scripts::new(&[p_dep]).unwrap();
-    sc_dep.before_tick(&mut w_dep, 210);
+    sc_dep.before_tick(&mut w_dep, 210, &ModOptions::default());
     assert_eq!(sc_dep.faults().next(), None);
     for _ in 0..8 {
         glasnost_sim::tick::step(&mut w_dep);
@@ -3215,7 +3215,7 @@ fn deploy_oom_flight_altitude_trigger_cap_v2_digest_and_published_wave_survival(
     )
     .unwrap();
     let mut sc_bad_air = Scripts::new(&[p_bad_air]).unwrap();
-    sc_bad_air.before_tick(&mut w_air, 211);
+    sc_bad_air.before_tick(&mut w_air, 211, &ModOptions::default());
     assert_eq!(sc_bad_air.faults().next(), None);
     assert_eq!(
         w_air.objects.len(),
@@ -3238,7 +3238,7 @@ fn deploy_oom_flight_altitude_trigger_cap_v2_digest_and_published_wave_survival(
     )
     .unwrap();
     let mut sc_good_air = Scripts::new(&[p_good_air]).unwrap();
-    sc_good_air.before_tick(&mut w_air, 211);
+    sc_good_air.before_tick(&mut w_air, 211, &ModOptions::default());
     assert_eq!(sc_good_air.faults().next(), None);
     assert_eq!(w_air.objects.len(), before_air + 1);
     for _ in 0..10 {
@@ -3332,7 +3332,7 @@ fn deploy_oom_flight_altitude_trigger_cap_v2_digest_and_published_wave_survival(
     )
     .unwrap();
     let mut sc_trig = Scripts::new(&[p_trig]).unwrap();
-    sc_trig.before_tick(&mut w_trig, 212);
+    sc_trig.before_tick(&mut w_trig, 212, &ModOptions::default());
     assert_eq!(sc_trig.faults().next(), None);
     assert!(
         w_trig.objects.len() <= MAX_WORLD_OBJECTS,
@@ -3381,17 +3381,17 @@ fn deploy_oom_flight_altitude_trigger_cap_v2_digest_and_published_wave_survival(
     )
     .unwrap();
     let mut sc_v1 = Scripts::new(&[p_v1]).unwrap();
-    sc_v1.before_tick(&mut w_compat, 216);
+    sc_v1.before_tick(&mut w_compat, 216, &ModOptions::default());
     assert_eq!(sc_v1.faults().next(), None);
     assert_eq!(sc_v1.states[0].memory.0["version"], MemValue::Int(1));
     let mut sc_v2 = Scripts::new(&[p_v2]).unwrap();
-    sc_v2.before_tick(&mut w_compat, 216);
+    sc_v2.before_tick(&mut w_compat, 216, &ModOptions::default());
     assert_eq!(sc_v2.faults().next(), None);
     assert_eq!(sc_v2.states[0].memory.0["version"], MemValue::Int(2));
     // Legacy v1 must still reject nested tables in `memory`.
     let p_v1_nested = Program::compile("memory.t = { a = 1 }", &["start"], None, false).unwrap();
     let mut sc_v1_nested = Scripts::new(&[p_v1_nested]).unwrap();
-    sc_v1_nested.before_tick(&mut w_compat, 216);
+    sc_v1_nested.before_tick(&mut w_compat, 216, &ModOptions::default());
     assert!(matches!(
         sc_v1_nested.faults().next(),
         Some((1, 0, Fault::Vm(VmFault::State)))
@@ -3668,7 +3668,7 @@ fn r5_deploy_rejects_zero_height() {
     )
     .unwrap();
     let mut sc_asym = Scripts::new(&[p_asym]).unwrap();
-    sc_asym.before_tick(&mut w_asym, 220);
+    sc_asym.before_tick(&mut w_asym, 220, &ModOptions::default());
     assert_eq!(sc_asym.faults().next(), None);
     for _ in 0..8 {
         glasnost_sim::tick::step(&mut w_asym);
@@ -3714,10 +3714,10 @@ fn r5_v1_hides_attacker_building() {
     )
     .unwrap();
     let mut sc_ev = Scripts::new(&[p_v1_atk, p_v2_atk]).unwrap();
-    sc_ev.before_tick(&mut w_v1_ev, 221);
+    sc_ev.before_tick(&mut w_v1_ev, 221, &ModOptions::default());
     hit(&mut w_v1_ev, victim_u, Some(attacker_bldg), 10);
     w_v1_ev.tick = 1;
-    sc_ev.after_tick(&mut w_v1_ev, 221);
+    sc_ev.after_tick(&mut w_v1_ev, 221, &ModOptions::default());
     assert_eq!(sc_ev.faults().next(), None);
     assert!(
         !sc_ev.states[0].memory.0.contains_key("leaked"),
@@ -3746,7 +3746,7 @@ fn r5_v1_state_fault_precedes_command_fault() {
         &fixture::setup(222),
     )
     .unwrap();
-    sc_prec.before_tick(&mut w_prec, 222);
+    sc_prec.before_tick(&mut w_prec, 222, &ModOptions::default());
     assert_eq!(
         sc_prec.faults().next(),
         Some((1, 0, Fault::Vm(VmFault::State))),
@@ -3837,7 +3837,7 @@ fn r5_deferred_refinery_unit_respects_live_cap() {
     )
     .unwrap();
     let mut sc_ref1 = Scripts::new(&[p_ref1]).unwrap();
-    sc_ref1.before_tick(&mut w_ref1, 224);
+    sc_ref1.before_tick(&mut w_ref1, 224, &ModOptions::default());
     assert_eq!(sc_ref1.faults().next(), None);
     assert_eq!(
         w_ref1.objects.len(),
@@ -3860,7 +3860,7 @@ fn r5_deferred_refinery_unit_respects_live_cap() {
     )
     .unwrap();
     let mut instant = Scripts::new(&[p]).unwrap();
-    instant.before_tick(&mut w_ref1, 224);
+    instant.before_tick(&mut w_ref1, 224, &ModOptions::default());
     assert_eq!(instant.faults().next(), None);
     assert_eq!(w_ref1.objects.len(), MAX_WORLD_OBJECTS);
     assert_eq!(
@@ -3879,7 +3879,7 @@ fn r5_deferred_refinery_unit_respects_live_cap() {
     )
     .unwrap();
     let mut transform = Scripts::new(&[p]).unwrap();
-    transform.before_tick(&mut w_ref1, 224);
+    transform.before_tick(&mut w_ref1, 224, &ModOptions::default());
     assert_eq!(transform.faults().next(), None);
     assert_eq!(w_ref1.objects.len(), MAX_WORLD_OBJECTS);
     assert!(w_ref1.obj(instant_id).is_none());
@@ -3912,7 +3912,7 @@ fn r5_deferred_refinery_unit_respects_live_cap() {
     )
     .unwrap();
     let mut sc_ref2 = Scripts::new(&[p_ref2]).unwrap();
-    sc_ref2.before_tick(&mut w_ref2, 225);
+    sc_ref2.before_tick(&mut w_ref2, 225, &ModOptions::default());
     assert_eq!(sc_ref2.faults().next(), None);
     assert_eq!(w_ref2.objects.len(), MAX_WORLD_OBJECTS - 1);
     // Fill the last slot before grand_opening runs on subsequent ticks.
@@ -3974,7 +3974,7 @@ fn r5_deep_aircraft_chain_fits_exactly() {
     )
     .unwrap();
     let mut sc_deep = Scripts::new(&[p_deep]).unwrap();
-    sc_deep.before_tick(&mut w_deep, 226);
+    sc_deep.before_tick(&mut w_deep, 226, &ModOptions::default());
     assert_eq!(sc_deep.faults().next(), None);
     let created = w_deep.objects.len() - before_deep;
     assert_eq!(
@@ -4003,7 +4003,7 @@ fn r5_deep_aircraft_chain_fits_exactly() {
     )
     .unwrap();
     let mut sc_deep_cap = Scripts::new(&[p_deep_cap]).unwrap();
-    sc_deep_cap.before_tick(&mut w_deep_cap, 227);
+    sc_deep_cap.before_tick(&mut w_deep_cap, 227, &ModOptions::default());
     assert_eq!(sc_deep_cap.faults().next(), None);
     assert_eq!(
         w_deep_cap.objects.len(),
@@ -4104,7 +4104,7 @@ fn r6_triggered_refinery_reserves_free_unit_across_reload() {
     )
     .unwrap();
     let mut sc_tr = Scripts::new(&[p_tr]).unwrap();
-    sc_tr.before_tick(&mut w_tr, 230);
+    sc_tr.before_tick(&mut w_tr, 230, &ModOptions::default());
     assert_eq!(sc_tr.faults().next(), None);
     assert!(
         w_tr.gameplay_ext.as_ref().is_some_and(|g| g.object_cap),
@@ -4206,7 +4206,7 @@ fn r6_transfer_during_construction_round_trips() {
     )
     .unwrap();
     let mut sc_own = Scripts::new(&[p_own]).unwrap();
-    sc_own.before_tick(&mut w_own, 232);
+    sc_own.before_tick(&mut w_own, 232, &ModOptions::default());
     assert_eq!(sc_own.faults().next(), None);
     let own_save = glasnost_sim::save::save(&w_own);
     assert!(
@@ -4249,7 +4249,7 @@ fn r7_id_headroom_precedes_scripted_changes() {
     .unwrap();
     let mut sc_id = Scripts::new(&[p_id]).unwrap();
     let before_count = w_id.objects.len();
-    sc_id.before_tick(&mut w_id, 240);
+    sc_id.before_tick(&mut w_id, 240, &ModOptions::default());
     assert_eq!(sc_id.faults().next(), None);
     assert_eq!(w_id.objects.len(), before_count);
     assert!(w_id.obj(existing).is_some());
@@ -4271,7 +4271,7 @@ fn r7_id_headroom_precedes_scripted_changes() {
     )
     .unwrap();
     let mut sc_id_zero = Scripts::new(&[p_id_zero]).unwrap();
-    sc_id_zero.before_tick(&mut w_id, 240);
+    sc_id_zero.before_tick(&mut w_id, 240, &ModOptions::default());
     assert_eq!(sc_id_zero.faults().next(), None);
     assert_eq!(w_id.objects.len(), before_count);
     assert_eq!(w_id.next_id, u32::MAX - 1);
@@ -4292,7 +4292,7 @@ fn r7_id_headroom_precedes_scripted_changes() {
     )
     .unwrap();
     let mut sc_id_one = Scripts::new(&[p_id_one]).unwrap();
-    sc_id_one.before_tick(&mut w_id, 240);
+    sc_id_one.before_tick(&mut w_id, 240, &ModOptions::default());
     assert_eq!(sc_id_one.faults().next(), None);
     assert_eq!(w_id.objects.len(), before_count + 1);
     assert_eq!(w_id.next_id, u32::MAX - 1);
@@ -4363,7 +4363,7 @@ fn r7_gate_replaces_own_laser_fence() {
     )
     .unwrap();
     let mut sc_lf = Scripts::new(&[p_lf]).unwrap();
-    sc_lf.before_tick(&mut w_lf, 241);
+    sc_lf.before_tick(&mut w_lf, 241, &ModOptions::default());
     assert_eq!(sc_lf.faults().next(), None);
     assert!(
         w_lf.obj(f_gate).is_none(),
@@ -4550,7 +4550,7 @@ fn r8_nuclear_launch_reserves_both_ids() {
     )
     .unwrap();
     let mut sc_nr = Scripts::new(&[p_nuke_refuse]).unwrap();
-    sc_nr.before_tick(&mut w_nuke, 250);
+    sc_nr.before_tick(&mut w_nuke, 250, &ModOptions::default());
     assert_eq!(sc_nr.faults().next(), None);
     assert!(w_nuke.projectiles.is_empty());
     assert_eq!(w_nuke.next_id, u32::MAX - 2);
@@ -4564,7 +4564,7 @@ fn r8_nuclear_launch_reserves_both_ids() {
     )
     .unwrap();
     let mut sc_nok = Scripts::new(&[p_nuke_ok]).unwrap();
-    sc_nok.before_tick(&mut w_nuke, 250);
+    sc_nok.before_tick(&mut w_nuke, 250, &ModOptions::default());
     assert_eq!(sc_nok.faults().next(), None);
     assert_eq!(w_nuke.projectiles.len(), 1);
     assert!(w_nuke.next_id < u32::MAX);
@@ -4661,7 +4661,7 @@ fn r8_delayed_mutation_rechecks_capacity_after_reload() {
     )
     .unwrap();
     let mut sc_mut = Scripts::new(&[p_mut]).unwrap();
-    sc_mut.before_tick(&mut w_mut, 251);
+    sc_mut.before_tick(&mut w_mut, 251, &ModOptions::default());
     assert_eq!(sc_mut.faults().next(), None);
     assert!(w_mut.obj(victim).is_none(), "victim converted into maker");
     assert_eq!(
@@ -4752,7 +4752,7 @@ fn r8_scripted_deploy_respects_live_cap() {
     )
     .unwrap();
     let mut sc_dep = Scripts::new(&[p_dep]).unwrap();
-    sc_dep.before_tick(&mut w_dep, 253);
+    sc_dep.before_tick(&mut w_dep, 253, &ModOptions::default());
     assert_eq!(sc_dep.faults().next(), None);
     // Advance until Unload is active/turning, then issue a scatter order (refused during deploy turn).
     glasnost_sim::tick::step(&mut w_dep);
@@ -4892,7 +4892,7 @@ fn r9_removing_deep_docked_chain_is_iterative() {
     )
     .unwrap();
     let mut sc_desp = Scripts::new(&[p_desp]).unwrap();
-    sc_desp.before_tick(&mut w_deep, 260);
+    sc_desp.before_tick(&mut w_deep, 260, &ModOptions::default());
     assert_eq!(sc_desp.faults().next(), None);
     assert_eq!(
         w_deep.objects.len(),
@@ -4933,7 +4933,7 @@ fn r9_carrier_transfer_preserves_regeneration_headroom() {
     )
     .unwrap();
     let mut sc_own = Scripts::new(&[p_own]).unwrap();
-    sc_own.before_tick(&mut w_sp, 261);
+    sc_own.before_tick(&mut w_sp, 261, &ModOptions::default());
     assert_eq!(sc_own.faults().next(), None);
     w_sp.next_id = u32::MAX - 1;
     for _ in 0..30 {
@@ -5024,7 +5024,7 @@ fn r9_bouncing_maker_retries() {
     )
     .unwrap();
     let mut sc_b = Scripts::new(&[p_b]).unwrap();
-    sc_b.before_tick(&mut w_bounce, 262);
+    sc_b.before_tick(&mut w_bounce, 262, &ModOptions::default());
     assert_eq!(sc_b.faults().next(), None);
     for _ in 0..30 {
         glasnost_sim::tick::step(&mut w_bounce);
@@ -5125,7 +5125,7 @@ fn r9_exploding_building_survivors_and_nuclear_impact() {
     )
     .unwrap();
     let mut sc_nk = Scripts::new(&[p_nk]).unwrap();
-    sc_nk.before_tick(&mut w_nk, 263);
+    sc_nk.before_tick(&mut w_nk, 263, &ModOptions::default());
     assert_eq!(sc_nk.faults().next(), None);
     assert_eq!(w_nk.projectiles.len(), 1);
     // Save/load while nuclear missile is falling, then advance through impact and exploding removal!
@@ -5263,7 +5263,7 @@ fn r10_defeat_bounds_destruction_debris() {
     );
     let p_deb = compile_v2("game.defeat_house(1, true)", &["start"], None, false).unwrap();
     let mut sc_deb = Scripts::new(&[p_deb]).unwrap();
-    sc_deb.before_tick(&mut w_deb, 272);
+    sc_deb.before_tick(&mut w_deb, 272, &ModOptions::default());
     assert_eq!(sc_deb.faults().next(), None);
     assert!(
         w_deb.effects.len() <= 512,
@@ -5465,7 +5465,7 @@ fn r11_nuclear_cluster_bounds_shrapnel() {
         )
         .unwrap();
         let mut sc_cl = Scripts::new(&[p_cl]).unwrap();
-        sc_cl.before_tick(&mut w_cl, 280);
+        sc_cl.before_tick(&mut w_cl, 280, &ModOptions::default());
         assert_eq!(sc_cl.faults().next(), None);
         assert_eq!(w_cl.projectiles.len(), 1);
         let mut max_proj = 0usize;
@@ -5616,7 +5616,7 @@ fn r11_ore_stage_clamps_at_twelve() {
     )
     .unwrap();
     let mut sc_ore = Scripts::new(&[p_ore]).unwrap();
-    sc_ore.before_tick(&mut w_ore, 284);
+    sc_ore.before_tick(&mut w_ore, 284, &ModOptions::default());
     assert_eq!(
         sc_ore.faults().next(),
         None,
@@ -5719,7 +5719,7 @@ fn r12_shrapnel_cluster_and_debris_share_budget() {
     )
     .unwrap();
     let mut sc_comb = Scripts::new(&[p_comb]).unwrap();
-    sc_comb.before_tick(&mut w_comb, 290);
+    sc_comb.before_tick(&mut w_comb, 290, &ModOptions::default());
     assert_eq!(sc_comb.faults().next(), None);
     let mut peak_tick_effects = 0usize;
     for _ in 0..250 {
@@ -5796,7 +5796,7 @@ fn r12_cyclic_nuclear_payload_stops() {
     )
     .unwrap();
     let mut sc_cyc = Scripts::new(&[p_cyc]).unwrap();
-    sc_cyc.before_tick(&mut w_cyc, 291);
+    sc_cyc.before_tick(&mut w_cyc, 291, &ModOptions::default());
     let id_before = w_cyc.next_id;
     for _ in 0..250 {
         glasnost_sim::tick::step(&mut w_cyc);
@@ -5948,7 +5948,7 @@ fn r12_cruising_jumpjet_uses_current_position() {
     )
     .unwrap();
     let mut sc_jj = Scripts::new(&[p_jj]).unwrap();
-    sc_jj.before_tick(&mut w_jj, 293);
+    sc_jj.before_tick(&mut w_jj, 293, &ModOptions::default());
     assert_eq!(sc_jj.faults().next(), None);
     assert_eq!(
         sc_jj.states[0].memory.0.get("at_old"),
@@ -6030,7 +6030,7 @@ fn r12_targeted_weapon_disarms_bomb() {
     )
     .unwrap();
     let mut sc_disarm = Scripts::new(&[p_disarm]).unwrap();
-    sc_disarm.before_tick(&mut w_sp, 294);
+    sc_disarm.before_tick(&mut w_sp, 294, &ModOptions::default());
     assert_eq!(sc_disarm.faults().next(), None);
     assert!(
         !glasnost_sim::bomb::carries(&w_sp, carrier),
@@ -6053,7 +6053,7 @@ fn r12_targeted_weapon_disarms_bomb() {
     ] {
         let p_bad = compile_v2(&bad_src, &["start"], None, false).unwrap();
         let mut sc_bad = Scripts::new(&[p_bad]).unwrap();
-        sc_bad.before_tick(&mut w_sp, 294);
+        sc_bad.before_tick(&mut w_sp, 294, &ModOptions::default());
         assert!(
             matches!(sc_bad.faults().next(), Some((_, _, Fault::Value))),
             "unsupported special weapon must fault with Fault::Value for: {bad_src}"
@@ -6352,7 +6352,7 @@ fn r13_vertical_payload_handles_maximum_acceleration() {
         )
         .unwrap();
         let mut sc_va = Scripts::new(&[p_va]).unwrap();
-        sc_va.before_tick(&mut w_va, 302);
+        sc_va.before_tick(&mut w_va, 302, &ModOptions::default());
         assert_eq!(w_va.projectiles.len(), 1);
         for _ in 0..5 {
             glasnost_sim::tick::step(&mut w_va);
@@ -6700,7 +6700,7 @@ fn r13_same_house_transfer_detaches_mind_control() {
     )
     .unwrap();
     let mut sc_mc = Scripts::new(&[p_mc]).unwrap();
-    sc_mc.before_tick(&mut w_mc, 307);
+    sc_mc.before_tick(&mut w_mc, 307, &ModOptions::default());
     assert_eq!(sc_mc.faults().next(), None);
     // Release controller: neither unit nor building should revert to House 1!
     glasnost_sim::mind::release_all(&mut w_mc, ctrl);
@@ -6917,7 +6917,7 @@ fn r14_steering_nuclear_payload_handles_extreme_speed() {
     )
     .unwrap();
     let mut sc_st = Scripts::new(&[p_st]).unwrap();
-    sc_st.before_tick(&mut w_st, 311);
+    sc_st.before_tick(&mut w_st, 311, &ModOptions::default());
     assert_eq!(w_st.projectiles.len(), 1);
     for _ in 0..10 {
         glasnost_sim::tick::step(&mut w_st);
@@ -7225,7 +7225,7 @@ fn r15_force_shield_handles_maximum_duration() {
     )
     .unwrap();
     let mut sc_fs = Scripts::new(&[p_fs]).unwrap();
-    sc_fs.before_tick(&mut w_fs, 330);
+    sc_fs.before_tick(&mut w_fs, 330, &ModOptions::default());
     assert_eq!(sc_fs.faults().next(), None);
     assert!(
         w_fs.sw.houses[0]
@@ -8337,7 +8337,7 @@ fn r17_aircraft_disc_burst_stops_at_cap() {
     )
     .unwrap();
     let mut sc_d = Scripts::new(&[p_att]).unwrap();
-    sc_d.before_tick(&mut w_disc, 360);
+    sc_d.before_tick(&mut w_disc, 360, &ModOptions::default());
     assert_eq!(sc_d.faults().next(), None);
     for _ in 0..40 {
         glasnost_sim::tick::step(&mut w_disc);
@@ -8471,7 +8471,7 @@ fn r17_landable_strafer_handles_extreme_altitude() {
     )
     .unwrap();
     let mut sc_str = Scripts::new(&[p_str]).unwrap();
-    sc_str.before_tick(&mut w_str, 362);
+    sc_str.before_tick(&mut w_str, 362, &ModOptions::default());
     assert_eq!(sc_str.faults().next(), None);
     for _ in 0..20 {
         glasnost_sim::tick::step(&mut w_str);
@@ -8918,7 +8918,7 @@ fn r18_burning_infantry_share_live_and_per_tick_animation_limits() {
     .unwrap();
     let mut scripts = Scripts::new(&[prog]).unwrap();
     w.tick = 1;
-    scripts.after_tick(&mut w, 370);
+    scripts.after_tick(&mut w, 370, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     walker::turn(&mut w, old);
     assert!(!w.walkers.contains_key(&old));
@@ -8951,7 +8951,7 @@ fn r18_burning_infantry_share_live_and_per_tick_animation_limits() {
     for (tick, expected) in [(2, 4_091), (3, 4_095), (4, 4_095)] {
         w.tick = tick;
         w.reset_scripted_secondary();
-        scripts.after_tick(&mut w, 370);
+        scripts.after_tick(&mut w, 370, &ModOptions::default());
         assert_eq!(scripts.faults().next(), None);
         assert_eq!(w.walkers.len(), expected);
     }
@@ -9216,9 +9216,9 @@ fn r18_ctf_transferred_carrier_cannot_score_for_its_previous_owner() {
         let home = w.houses[0].base.start.unwrap();
         let base = w.houses[1].base.start.unwrap();
         let carrier = testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, base, 0);
-        scripts.before_tick(&mut w, 377);
+        scripts.before_tick(&mut w, 377, &ModOptions::default());
         w.tick = 10;
-        scripts.after_tick(&mut w, 377);
+        scripts.after_tick(&mut w, 377, &ModOptions::default());
         assert_eq!(scripts.faults().next(), None);
         assert_eq!(
             w.gameplay_ext.as_ref().unwrap().tags[&carrier]["flag"],
@@ -9228,9 +9228,9 @@ fn r18_ctf_transferred_carrier_cannot_score_for_its_previous_owner() {
         objects::take_inside(&mut w, carrier);
         objects::place(&mut w, carrier, Pos::centre(home, 0), 0);
         mind::set_owner(&mut w, carrier, owner);
-        scripts.before_tick(&mut w, 377);
+        scripts.before_tick(&mut w, 377, &ModOptions::default());
         w.tick = 20;
-        scripts.after_tick(&mut w, 377);
+        scripts.after_tick(&mut w, 377, &ModOptions::default());
         assert_eq!(scripts.faults().next(), None);
         let memory = &scripts.states[0].memory.0;
         let MemValue::Table(captures) = &memory["captures"] else {
@@ -9275,7 +9275,7 @@ fn r18_regicide_hidden_before_discovery_ignores_unrelated_destruction() {
         let mut w = skirmish_game(378).world;
         w.gameplay_ext_mut().override_victory = true;
         let mut scripts = Scripts::new(std::slice::from_ref(&prog)).unwrap();
-        scripts.before_tick(&mut w, 378);
+        scripts.before_tick(&mut w, 378, &ModOptions::default());
         assert_eq!(scripts.faults().next(), None);
         let king = w
             .gameplay_ext
@@ -9290,7 +9290,7 @@ fn r18_regicide_hidden_before_discovery_ignores_unrelated_destruction() {
         let other = testkit::spawn(&mut w, Kind::Vehicle, "CART", 1, fixture::at(0, 0), 0);
         hit(&mut w, other, None, 50_000);
         w.tick = 1;
-        scripts.after_tick(&mut w, 378);
+        scripts.after_tick(&mut w, 378, &ModOptions::default());
         assert_eq!(scripts.faults().next(), None);
         assert!(!victory::ended(&w));
         let MemValue::Table(ids) = &scripts.states[0].memory.0["king_ids"] else {
@@ -9299,20 +9299,20 @@ fn r18_regicide_hidden_before_discovery_ignores_unrelated_destruction() {
         assert!(!ids.contains_key(&MemKey::Int(1)));
         assert!(ids.contains_key(&MemKey::Int(0)));
 
-        scripts.before_tick(&mut w, 378);
+        scripts.before_tick(&mut w, 378, &ModOptions::default());
         if reappears {
             objects::place(&mut w, king, pos, 0);
         }
         w.tick = 300;
-        scripts.after_tick(&mut w, 378);
+        scripts.after_tick(&mut w, 378, &ModOptions::default());
         assert_eq!(scripts.faults().next(), None);
         assert!(!victory::ended(&w));
-        scripts.before_tick(&mut w, 378);
+        scripts.before_tick(&mut w, 378, &ModOptions::default());
         if reappears {
             hit(&mut w, king, None, 50_000);
         }
         w.tick = 301;
-        scripts.after_tick(&mut w, 378);
+        scripts.after_tick(&mut w, 378, &ModOptions::default());
         assert_eq!(scripts.faults().next(), None);
         assert_eq!(w.houses[0].econ.result.verdict, Some(victory::Verdict::Win));
         assert_eq!(
@@ -9375,7 +9375,7 @@ fn r19_gap_budget_survives_reactivation_and_reload() {
     )
     .unwrap();
     let mut scripts = Scripts::new(&[program]).unwrap();
-    scripts.before_tick(&mut w, 380);
+    scripts.before_tick(&mut w, 380, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     assert!(!running(&w, old));
     shroud::crate_reveal(&mut w, HouseId(1));
@@ -9495,7 +9495,7 @@ fn r19_jumpjet_extreme_height_on_a_plateau() {
     )
     .unwrap();
     let mut scripts = Scripts::new(&[p]).unwrap();
-    scripts.before_tick(&mut w, 381);
+    scripts.before_tick(&mut w, 381, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     let jets: Vec<_> = w
         .objects
@@ -9581,7 +9581,7 @@ fn r19_nuclear_impact_creates_radiation_with_extreme_colour() {
             )
             .unwrap();
             let mut scripts = Scripts::new(&[program]).unwrap();
-            scripts.before_tick(&mut w, 382);
+            scripts.before_tick(&mut w, 382, &ModOptions::default());
             assert_eq!(scripts.faults().next(), None);
             assert!(w.gameplay_ext.as_ref().unwrap().object_cap);
         } else {
@@ -9750,7 +9750,7 @@ fn r19_capped_refinery_requires_room_for_both_objects() {
     let mut w = testkit::game_with(&r, fixture::SIZE, 385);
     let p = compile_v2("house.add_credits(0, 1)", &["start"], None, false).unwrap();
     let mut scripts = Scripts::new(&[p]).unwrap();
-    scripts.before_tick(&mut w, 385);
+    scripts.before_tick(&mut w, 385, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     assert!(w.gameplay_ext.as_ref().unwrap().object_cap);
     testkit::spawn(&mut w, Kind::Building, "YARD", 0, fixture::at(-6, 0), 0);
@@ -10063,7 +10063,7 @@ fn r20_ground_approach_skips_distant_rings_and_budgets_both_passes() {
     )
     .unwrap();
     let mut scripts = Scripts::new(&[program]).unwrap();
-    scripts.before_tick(&mut w, 394);
+    scripts.before_tick(&mut w, 394, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     let actor = w
         .objects
@@ -10143,12 +10143,12 @@ fn r20_wide_nuclear_fields_share_a_persistent_clipped_cell_budget() {
     )
     .unwrap();
     let mut scripts = Scripts::new(&[program]).unwrap();
-    scripts.before_tick(&mut w, 395);
+    scripts.before_tick(&mut w, 395, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(w.projectiles.len(), 4);
     for _ in 0..260 {
         tick::step(&mut w);
-        scripts.after_tick(&mut w, 395);
+        scripts.after_tick(&mut w, 395, &ModOptions::default());
         assert_eq!(scripts.faults().next(), None);
         if w.tick == 1 {
             assert_eq!(w.projectiles.len(), 8);
@@ -10203,7 +10203,7 @@ fn r20_wide_nuclear_fields_share_a_persistent_clipped_cell_budget() {
     )
     .unwrap();
     let mut scripts = Scripts::new(&[program]).unwrap();
-    scripts.before_tick(&mut legacy, 396);
+    scripts.before_tick(&mut legacy, 396, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(legacy.radiation, retained);
     check(&legacy);
@@ -10377,7 +10377,7 @@ fn r21_trigger_weapon_destroys_walls_with_extreme_damage_levels_without_a_draw()
         w.cells.grid.get_mut(c).unwrap().overlay = wall as u8;
         let rng = w.rng.clone();
         let mut scripts = Scripts::new(std::slice::from_ref(&program)).unwrap();
-        scripts.before_tick(&mut w, 404);
+        scripts.before_tick(&mut w, 404, &ModOptions::default());
         assert_eq!(scripts.faults().next(), None);
         assert_eq!(w.cells.cell(c).unwrap().overlay, glasnost_map::NO_OVERLAY);
         assert_eq!(w.rng, rng);
@@ -10523,7 +10523,7 @@ fn r22_natural_railgun_first_turn_after_building_placement() {
             )
             .unwrap();
             let mut scripts = Scripts::new(&[program]).unwrap();
-            scripts.before_tick(&mut w, 406);
+            scripts.before_tick(&mut w, 406, &ModOptions::default());
             assert_eq!(scripts.faults().next(), None);
             assert!(w.gameplay_ext.as_ref().unwrap().object_cap);
         } else {
@@ -11117,7 +11117,7 @@ fn ai_counts_scripted_output_after_summing_plants_even_during_temporary_blackout
         )
         .unwrap();
         let mut scripts = Scripts::new(&[p]).unwrap();
-        scripts.before_tick(&mut w, 416);
+        scripts.before_tick(&mut w, 416, &ModOptions::default());
         assert_eq!(scripts.faults().next(), None);
         assert_eq!(w.houses[0].econ.power.output, expected);
         assert_eq!(w.houses[0].econ.power.drain, drain);
@@ -11183,7 +11183,7 @@ fn ai_applies_negative_offsets_after_pending_and_prospective_buildings() {
         )
         .unwrap();
         let mut scripts = Scripts::new(&[p]).unwrap();
-        scripts.before_tick(&mut w, 417);
+        scripts.before_tick(&mut w, 417, &ModOptions::default());
         assert_eq!(scripts.faults().next(), None);
         if let Some(name) = pending {
             let item = building(name);
@@ -11265,7 +11265,7 @@ fn ai_projects_wrapped_building_sums_before_saturating_script_offsets() {
         )
         .unwrap();
         let mut scripts = Scripts::new(&[p]).unwrap();
-        scripts.before_tick(&mut w, 426);
+        scripts.before_tick(&mut w, 426, &ModOptions::default());
         assert_eq!(scripts.faults().next(), None);
         let short = |w: &World| {
             let meter = &w.houses[0].econ.power;
@@ -11356,7 +11356,7 @@ fn r23_ai_projects_scripted_power_at_the_limit_with_and_without_a_running_item()
             }
             if capped {
                 let mut scripts = Scripts::new(std::slice::from_ref(&p)).unwrap();
-                scripts.before_tick(&mut w, 414);
+                scripts.before_tick(&mut w, 414, &ModOptions::default());
                 assert_eq!(scripts.faults().next(), None);
             } else {
                 // A v2 mutation activates the cap. Reach the identical
@@ -11423,7 +11423,7 @@ fn r23_ai_sums_both_building_lines_before_comparing_power() {
 fn r24_after_launch(w: &mut World, source: &str) {
     let p = compile_v2(source, &[], Some(1), false).unwrap();
     let mut scripts = Scripts::new(&[p]).unwrap();
-    scripts.after_tick(w, 412);
+    scripts.after_tick(w, 412, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(scripts.activations(), &[1]);
 }
@@ -11566,7 +11566,7 @@ fn r24_storm_cloud_height_and_expiry_at_integer_limits() {
             w.cells.grid.get_mut(cell).unwrap().level = 1;
             if capped {
                 let mut scripts = Scripts::new(std::slice::from_ref(&p)).unwrap();
-                scripts.before_tick(&mut w, 416);
+                scripts.before_tick(&mut w, 416, &ModOptions::default());
                 assert_eq!(scripts.faults().next(), None);
             } else {
                 storm::request(&mut w, Some(HouseId(0)), cell, 0, 0);
@@ -11814,7 +11814,7 @@ fn r25_dominator_sweep_thresholds_widen_only_in_scripted_matches() {
         let mut w = r25_dominator_world(i32::MIN, 0);
         if capped {
             let mut scripts = Scripts::new(&[r25_dominator_program()]).unwrap();
-            scripts.before_tick(&mut w, 425);
+            scripts.before_tick(&mut w, 425, &ModOptions::default());
             assert_eq!(scripts.faults().next(), None);
         } else {
             domination::launch(&mut w, HouseId(0), 0, testkit::mid(20, 0, 0));
@@ -11858,9 +11858,9 @@ fn r25_dominator_timer_shares_animation_slots_across_save_load() {
     let mut w = r25_dominator_world(1, 4_093);
     let initial_order = w.update.order.len();
     let step = |w: &mut World, scripts: &mut Scripts| {
-        scripts.before_tick(w, 425);
+        scripts.before_tick(w, 425, &ModOptions::default());
         tick::step(w);
-        scripts.after_tick(w, 425);
+        scripts.after_tick(w, 425, &ModOptions::default());
         assert_eq!(scripts.faults().next(), None);
     };
     let before = w.rng.taken();
@@ -12059,7 +12059,7 @@ fn r28_blocked_creation_spends_the_set_and_refused_transforms_preserve_ids() {
     .unwrap();
     let credits = w.houses[0].credits;
     let mut scripts = Scripts::new(&[p]).unwrap();
-    scripts.before_tick(&mut w, 429);
+    scripts.before_tick(&mut w, 429, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(w.houses[0].credits, credits + 1);
     assert_eq!(w.scripted_creations, 4_096);
@@ -12100,7 +12100,7 @@ fn r28_building_terrain_and_paradrop_share_creation_allowance() {
     )
     .unwrap();
     let mut scripts = Scripts::new(&[p]).unwrap();
-    scripts.before_tick(&mut w, 430);
+    scripts.before_tick(&mut w, 430, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(w.scripted_creations, 4_096);
     assert_eq!(w.next_id, id + 6);
@@ -12192,7 +12192,7 @@ fn r29_deferred_makers_share_creation_allowance_across_retries_and_reload() {
     )
     .unwrap();
     let mut scripts = Scripts::new(&[launch]).unwrap();
-    scripts.before_tick(&mut w, 431);
+    scripts.before_tick(&mut w, 431, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(w.mutation.makers.len(), 3);
     assert_eq!(w.scripted_creations, 0);
@@ -12283,7 +12283,7 @@ fn r29_deferred_makers_share_creation_allowance_across_retries_and_reload() {
         assert_eq!(world.scripted_creations, 4 * 991);
         let id = world.next_id;
         let mut post = Scripts::new(std::slice::from_ref(&timer)).unwrap();
-        post.after_tick(world, 431);
+        post.after_tick(world, 431, &ModOptions::default());
         assert_eq!(post.faults().next(), None);
         assert_eq!(world.next_id, id + 1);
         assert_eq!(world.scripted_creations, 4 * 991 + 1);
@@ -12356,7 +12356,7 @@ fn transfer_after_route_issue_respects_pending_order_timing() {
         )
         .unwrap();
         let mut scripts = Scripts::new(&[program]).unwrap();
-        scripts.after_tick(w, 435);
+        scripts.after_tick(w, 435, &ModOptions::default());
         assert_eq!(scripts.faults().next(), None);
         assert_eq!(w.obj(actor).unwrap().owner, Some(HouseId(1)));
         assert_eq!(w.houses[0].pending, pending);
@@ -12383,7 +12383,7 @@ fn transfer_after_route_issue_respects_pending_order_timing() {
         .unwrap();
         let mut scripts = Scripts::new(&[program]).unwrap();
         w.tick += 1;
-        scripts.after_tick(w, 435);
+        scripts.after_tick(w, 435, &ModOptions::default());
         assert_eq!(scripts.faults().next(), None);
         assert_eq!(w.obj(actor).unwrap().dest, Some(Target::Cell(fresh)));
     }
@@ -12414,7 +12414,7 @@ fn scripted_transfer_ends_committed_and_uncommitted_routes_before_reset() {
         )
         .unwrap();
         let mut scripts = Scripts::new(&[program]).unwrap();
-        scripts.before_tick(w, 432);
+        scripts.before_tick(w, 432, &ModOptions::default());
         assert_eq!(scripts.faults().next(), None);
         assert_eq!(w.obj(actor).unwrap().owner, Some(HouseId(1)));
         assert_eq!(routes::count(w, HouseId(0)), 0);
@@ -12460,7 +12460,7 @@ fn transform_static_vehicle_discounts_only_its_own_claim() {
             w.cells.claim_vehicle(cell, Layer::Ground, false);
         }
         let mut scripts = Scripts::new(std::slice::from_ref(&program)).unwrap();
-        scripts.before_tick(&mut w, 433);
+        scripts.before_tick(&mut w, 433, &ModOptions::default());
         assert_eq!(scripts.faults().next(), None);
         assert_eq!(w.obj(id).is_some(), blocked);
     }
@@ -12496,7 +12496,7 @@ fn v2_memory_weight_limit_applies_to_invocation_and_restore_without_shrinking_v1
     ] {
         let programs = [program];
         let mut scripts = Scripts::new(&programs).unwrap();
-        scripts.before_tick(&mut game.world, 434);
+        scripts.before_tick(&mut game.world, 434, &ModOptions::default());
         if accepted {
             assert_eq!(scripts.faults().next(), None);
             assert_eq!(scripts.states[0].memory.0.len(), 64);

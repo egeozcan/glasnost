@@ -202,6 +202,12 @@ impl Client {
 
     /// A setup-screen control pressed (a click or the keyboard).
     pub(super) fn setup_press(&mut self, hit: SetupHit) {
+        if self.options_open {
+            return self.option_press(hit);
+        }
+        if hit == SetupHit::ModOptions && !self.shell.picker.open {
+            return self.open_options();
+        }
         if let SetupHit::Generate(g) = hit {
             return self.generate_press(g);
         }
@@ -308,14 +314,24 @@ impl Client {
         }
     }
 
+    pub(super) fn pinned_setup_hit(hit: SetupHit, saved: bool) -> bool {
+        // Invite sits above the settings in a new room, but in the footer
+        // when reclaiming seats in a saved room.
+        matches!(
+            hit,
+            SetupHit::Back | SetupHit::Start_ | SetupHit::OptionsDone
+        ) || (saved && hit == SetupHit::Invite)
+    }
+
     pub(super) fn setup_scroll_to_focus(&mut self) {
         let target = self.setup_focus.target(&self.setup_targets);
-        // A scrolled-out generator row has a logical focus stop but no
-        // pointer target. The footer is pinned outside the viewport.
+        // Off-screen controls keep logical stops but no pointer targets.
+        // The footer is pinned, and the picker scrolls its list separately.
         let rect = match target {
+            Some(h) if Self::pinned_setup_hit(h, self.resumed_game().is_some()) => None,
             Some(SetupHit::Generate(GenHit::Preview | GenHit::Use | GenHit::Back)) => None,
-            Some(SetupHit::Generate(_)) => self.setup_focus.rect(&self.setup_targets),
-            Some(h) => self.setup_targets.rect_of(&h),
+            Some(h) if self.picker_scrolls() => self.setup_targets.rect_of(&h),
+            Some(_) => self.setup_focus.rect(&self.setup_targets),
             None => None,
         };
         self.scroll_focus_into_view(rect);

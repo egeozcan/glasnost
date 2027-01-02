@@ -33,7 +33,10 @@ use std::sync::Arc;
 
 #[path = "client_room_content.rs"]
 mod content;
+#[path = "client_options.rs"]
+mod options;
 pub(super) use content::{Rules, Shared};
+pub(super) use options::OptionNote;
 
 use glasnost_net::desync::{Bundle, Evidence, Perturb};
 use glasnost_net::lobby::wire::{self as lobby_wire};
@@ -177,6 +180,13 @@ pub(super) enum Intent {
     Rejoin(Rejoin),
 }
 
+/// A second click is meaningful only after drawing the warning for the first.
+struct LayoutConfirmation {
+    revision: u64,
+    delta: i32,
+    shown: bool,
+}
+
 /// One room connection, including the lobby and the game it starts.
 pub(super) struct Net {
     sharing: content::Sharing,
@@ -191,6 +201,10 @@ pub(super) struct Net {
     /// The room, once in one.
     pub(super) room: Option<RoomView>,
     moving_seat: Option<usize>,
+    pending_options: Option<(u64, glasnost_sim::mod_options::ModOptions)>,
+    /// Local feedback awaiting a room frame, independent of relay notices.
+    option_notice: Option<OptionNote>,
+    confirm_layout: Option<LayoutConfirmation>,
     /// Chat lines and notices with their host time of arrival.
     pub(super) chat: Vec<(i64, Line)>,
     /// The chat line being typed.
@@ -267,6 +281,9 @@ impl Net {
             intent,
             room: None,
             moving_seat: None,
+            pending_options: None,
+            option_notice: None,
+            confirm_layout: None,
             chat: Vec::new(),
             input: String::new(),
             typing: false,
@@ -300,6 +317,24 @@ impl Net {
             next_relay_ping: 0,
             conflicted: BTreeSet::new(),
         }
+    }
+
+    /// Start and rejoin must compare precisely the same layout source and inputs.
+    fn game_start(&self, build: &str, s: &crate::game::session::Session, b: &Begin) -> StartInfo {
+        let mut info = StartInfo::for_game(build, &s.play.game, &s.map_id, b.params, b.content);
+        if self.sharing.has_binding() {
+            info.bind_layout_selection(b.setup.option_layout_selected);
+        }
+        // prepare_room_game verified every idle slot against a saved human.
+        if self
+            .sharing
+            .active
+            .as_ref()
+            .is_some_and(|a| a.saved.is_some())
+        {
+            info.slots.clone_from(&b.slots);
+        }
+        info
     }
 
     fn send(&mut self, m: &ToRelay) {
@@ -556,6 +591,9 @@ impl Client {
     /// Browser test observations. No names, chat text, codes or tickets.
     #[cfg(target_arch = "wasm32")]
     pub(in crate::game) fn room_probe(&self) -> String {
+        if self.options_open {
+            return "mod-options".into();
+        }
         if let Some(stage) = self.sharing_stage() {
             use glasnost_ui::netmenu::share::Stage;
             return match stage {
@@ -583,12 +621,12 @@ impl Client {
         String::new()
     }
 
-    /// The local install's index of a map by its content hash and optional label.
-    fn map_index(&self, hash: &str, label: Option<&str>) -> Option<usize> {
+    /// The local install's index of a room map, including the selected layout source.
+    fn map_index(&self, map: &MapChoice, selected: bool) -> Option<usize> {
         self.net
             .as_ref()?
             .sharing
-            .index(self.install.as_ref()?, hash, label)
+            .index(self.install.as_ref()?, map, selected)
     }
 
     // On small screens an error appears above the form. Reveal it once,
@@ -600,6 +638,9 @@ impl Client {
 
     /// A click on a target of the multiplayer screen.
     pub(super) fn net_menu(&mut self, hit: NetHit) {
+        if hit == NetHit::ModOptions {
+            return self.open_options();
+        }
         if self.sharing_stage().is_some() {
             return self.sharing_action(hit);
         }
@@ -631,7 +672,7 @@ impl Client {
                 self.shell.screen = Screen::Menu;
                 self.dispatch_pending_startup();
             }
-            NetHit::Share { .. } | NetHit::Accept | NetHit::Private => {}
+            NetHit::ModOptions | NetHit::Share { .. } | NetHit::Accept | NetHit::Private => {}
             NetHit::Host => self.host_choice(Intent::Host),
             NetHit::HostBrowser => self.host_choice(Intent::Browser(BrowserRole::Host)),
             NetHit::JoinBrowser => self.net_open(Intent::Browser(BrowserRole::Guest)),
@@ -674,6 +715,7 @@ impl Client {
         // Never save their tickets or offer to reconnect via a different relay.
         let r = n.relay.as_ref().map(|relay| Rejoin {
             content: b.content,
+            options_digest: options::ticket_digest(&b.setup),
             // design: net (#516): the relay connected to, not the field's text now
             relay: relay.clone(),
             code,
@@ -712,10 +754,21 @@ impl Client {
                     setup.slots[1].kind = SlotKind::Human;
                 }
                 let resume = shared.as_ref().and_then(|s| s.offer.resume.as_deref());
+                let package = shared.as_ref().and_then(|s| s.package.as_deref());
                 if let Some(save) = resume {
                     setup = save.setup.clone();
+                } else if let Some(p) = package {
+                    setup.mod_options = self.settings.mod_options.resolve(p);
+                    setup.option_layout_selected = shared
+                        .as_ref()
+                        .is_some_and(|s| s.offer.layout_binding.is_some());
                 }
+                let constraints = package
+                    .filter(|_| !setup.mod_options.is_empty())
+                    .map(|p| p.option_constraints().clone())
+                    .unwrap_or_default();
                 Some(ToRelay::Create {
+                    constraints,
                     offer: shared.as_ref().map(|s| s.offer.clone()),
                     name: self.netform.name.trim().to_owned(),
                     build: self.build.clone(),
@@ -816,6 +869,7 @@ impl Client {
 
     /// Leaves the room or the game and closes the link.
     pub fn net_leave(&mut self) {
+        self.close_options();
         self.share_host = None;
         if self.preparing_content() {
             self.mod_ticket = None;
@@ -1178,7 +1232,14 @@ impl Client {
                     .active
                     .as_ref()
                     .and_then(|s| s.offer.resume.as_deref());
-                if saved.is_some_and(|s| s.map != v.map || s.setup != v.setup)
+                if !net.sharing.accepts_options(&v.map, &v.setup)
+                    || net.room.as_ref().is_some_and(|old| {
+                        old.seat_revision > v.seat_revision
+                            || old.seat_revision == v.seat_revision
+                                && (old.setup.mod_options != v.setup.mod_options
+                                    || old.setup.option_layout_selected
+                                        != v.setup.option_layout_selected)
+                    })
                     || v.idle.iter().enumerate().any(|(i, &idle)| {
                         idle && (saved.is_none()
                             || v.setup.slots[i].kind != SlotKind::Human
@@ -1201,20 +1262,27 @@ impl Client {
                         self.shell.screen = Screen::Room;
                     }
                 }
+                let changed = net.room.as_ref().map_or(saved.is_some(), |old| {
+                    old.seat_revision != v.seat_revision || old.host != v.host || old.you != v.you
+                });
                 net.note = None;
-                let changed_seats = saved.is_some()
-                    && net
-                        .room
-                        .as_ref()
-                        .is_none_or(|old| old.seat_revision != v.seat_revision);
+                let confirmed = net.confirm_options(&v);
                 net.room = Some(v);
-                if changed_seats {
-                    // Readiness alone keeps the host's destination picker.
-                    // A new roster can give the same button a different army.
+                if changed {
+                    // A held Ready/Start or stepper press cannot acknowledge an unseen revision.
                     net.moving_seat = None;
+                    net.confirm_layout = None;
+                    self.chat_field = None;
                     self.setup_targets = Default::default();
-                    self.setup_focus = Default::default();
+                    // A matching local edit keeps only its keyboard cursor.
+                    // Targets stay empty until the new values are drawn.
+                    if confirmed.is_none() || !self.options_open || !self.setup_focus.shown {
+                        self.setup_focus = Default::default();
+                    }
                     self.cancel_game_gesture();
+                }
+                if let Some(entry) = confirmed {
+                    self.remember_options(entry);
                 }
             }
             FromRelay::Info(info) => {
@@ -1235,6 +1303,17 @@ impl Client {
             }
             FromRelay::Refused(r) => {
                 let text = r.to_string();
+                // Only this refusal can reject a valid current-revision
+                // option edit. Role, revision and lifetime changes clear
+                // pending state separately. Chat and other requests may
+                // still have replies in flight.
+                if r == Refusal::Bad(lobby_wire::Value::ModOption)
+                    && net.pending_options.take().is_some()
+                    && self.options_open
+                {
+                    self.option_note = Some(OptionNote::Refused);
+                }
+                net.confirm_layout = None;
                 if net.room.is_none() && net.begin.is_none() {
                     // A rejoin that can never work forgets its game; one
                     // that may work in a moment keeps it.
@@ -1277,17 +1356,20 @@ impl Client {
                     .active
                     .as_ref()
                     .and_then(|s| s.offer.resume.as_deref());
-                if saved.is_some_and(|s| {
-                    s.map != b.map
-                        || s.setup != b.setup
-                        || s.seed != b.seed
-                        || s.names.len() != b.names.len()
-                        || s.setup.house_order().iter().copied().ne(b
-                            .rows
-                            .iter()
-                            .copied()
-                            .map(usize::from))
-                }) || saved.is_none() && b.slots.iter().any(|s| s.kind == StartKind::Idle)
+                if !net.sharing.accepts_options(&b.map, &b.setup)
+                    || matches!(&net.intent,Intent::Rejoin(r) if r.options_digest!=options::ticket_digest(&b.setup))
+                    || saved.is_some_and(|s| {
+                        s.map != b.map
+                            || s.setup != b.setup
+                            || s.seed != b.seed
+                            || s.names.len() != b.names.len()
+                            || s.setup.house_order().iter().copied().ne(b
+                                .rows
+                                .iter()
+                                .copied()
+                                .map(usize::from))
+                    })
+                    || saved.is_none() && b.slots.iter().any(|s| s.kind == StartKind::Idle)
                     || !net.sharing.matches(&net.intent, b.content, None)
                     || matches!(&net.intent, Intent::Rejoin(r) if r.content.is_some() && (r.slot != b.you || r.ticket != b.ticket))
                     || (b.content.is_some()
@@ -1313,6 +1395,7 @@ impl Client {
                 }
                 net.begin = Some(b);
                 net.typing = false;
+                self.close_options();
                 self.net_begin();
             }
             FromRelay::Snapshot(part) => self.net_part(&part),
@@ -1364,7 +1447,7 @@ impl Client {
             c.net_leave();
             c.shell.screen = Screen::Multiplayer;
         };
-        let Some(index) = self.map_index(&b.map.hash, Some(&b.map.label)) else {
+        let Some(index) = self.map_index(&b.map, b.setup.option_layout_selected) else {
             return fail(self, "The room's map is not in your install.".into());
         };
         let (Some(install), Some(net)) = (self.install.as_ref(), self.net.as_ref()) else {
@@ -1393,8 +1476,8 @@ impl Client {
             return fail(self, "The room gave this client no human slot.".into());
         };
         let rule_files = self.match_rules();
-        let decline_ambiguous_biome =
-            sharing.has_installed_and_packaged_collision(install, &b.map.hash, &b.map.label);
+        let decline_ambiguous_biome = !b.setup.option_layout_selected
+            && sharing.has_installed_and_packaged_collision(install, &b.map.hash, &b.map.label);
         let selected_label = crate::game::recording::map_label(b.map.label.clone());
         let selected_origin = sharing.map_origin(install, index);
         let selected_biome = sharing.generated_biome(install, index);
@@ -1492,17 +1575,7 @@ impl Client {
             s.orders_live = false;
             return self.net_resume();
         }
-        let mut info =
-            StartInfo::for_game(&self.build, &s.play.game, &s.map_id, b.params, b.content);
-        // prepare_room_game verified every idle slot against a saved human.
-        if net
-            .sharing
-            .active
-            .as_ref()
-            .is_some_and(|a| a.saved.is_some())
-        {
-            info.slots.clone_from(&b.slots);
-        }
+        let info = net.game_start(&self.build, s, b);
         let cfg = Config::new(net_period_ms(s.speed) as u32);
         let evidence = Evidence::new(&self.build, &info, b.you, &s.play.game);
         match Lockstep::new(cfg, info, b.you, now) {
@@ -1550,17 +1623,7 @@ impl Client {
         if net.early_lost {
             return self.net_lost("Too much of the game went on while it was being sent");
         }
-        let mut info =
-            StartInfo::for_game(&self.build, &s.play.game, &s.map_id, b.params, b.content);
-        // prepare_room_game verified every idle slot against a saved human.
-        if net
-            .sharing
-            .active
-            .as_ref()
-            .is_some_and(|a| a.saved.is_some())
-        {
-            info.slots.clone_from(&b.slots);
-        }
+        let info = net.game_start(&self.build, s, b);
         let me = b.you;
         let base = net
             .sharing
@@ -1916,6 +1979,13 @@ impl Client {
     /// A room control pressed (a click or the keyboard), turned into a
     /// request to the relay.
     pub(super) fn room_press(&mut self, hit: SetupHit) {
+        if self.options_open {
+            return self.option_press(hit);
+        }
+        if hit == SetupHit::ModOptions {
+            return self.open_options();
+        }
+        let confirm = self.net.as_mut().and_then(|n| n.confirm_layout.take());
         if let SetupHit::Assign(i) = hit {
             if self.resumed_game().is_some()
                 && let Some(n) = self.net.as_mut()
@@ -1946,6 +2016,26 @@ impl Client {
         if let Some(m) = self.room_request(hit)
             && let Some(n) = self.net.as_mut()
         {
+            if let (SetupHit::Map(delta), ToRelay::Edit(Edit::SelectBoundLayout { revision })) =
+                (hit, &m)
+                && !confirm.is_some_and(|c| c.shown && c.revision == *revision && c.delta == delta)
+                && let (Some(binding), Some(room)) = (
+                    n.sharing
+                        .active
+                        .as_ref()
+                        .and_then(|s| s.offer.layout_binding.as_ref()),
+                    n.room.as_ref(),
+                )
+                && binding.options != room.setup.mod_options
+            {
+                n.note = None;
+                n.confirm_layout = Some(LayoutConfirmation {
+                    revision: *revision,
+                    delta,
+                    shown: false,
+                });
+                return;
+            }
             n.send(&m);
         }
     }
@@ -1955,7 +2045,7 @@ impl Client {
         let install = self.install.as_ref()?;
         let net = self.net.as_ref()?;
         let v = net.room.as_ref()?;
-        let local = self.map_index(&v.map.hash, Some(&v.map.label));
+        let local = self.map_index(&v.map, v.setup.option_layout_selected);
         let map_hash = || {
             local
                 .map(|_| v.map.hash.clone())
@@ -2000,9 +2090,8 @@ impl Client {
             },
             SetupHit::Map(d) => {
                 let last_seat = v.members.iter().map(|m| m.row).max()?;
-                ToRelay::Edit(Edit::Map(
-                    net.sharing.next_map(install, local, d, last_seat)?,
-                ))
+                let (map, bound) = net.sharing.next_map(install, local, d, last_seat)?;
+                ToRelay::Edit(net.map_edit(map, bound, v.seat_revision))
             }
             SetupHit::Kind(i, d) => {
                 let order = [SlotKind::Human, SlotKind::Ai, SlotKind::Closed];
@@ -2047,7 +2136,10 @@ impl Client {
                     fixes: setup.fixes,
                 })
             }
-            SetupHit::Back
+            SetupHit::ModOptions
+            | SetupHit::OptionEdit(..)
+            | SetupHit::OptionsDone
+            | SetupHit::Back
             | SetupHit::Invite
             | SetupHit::Assign(_)
             | SetupHit::Seat(..)
@@ -2072,13 +2164,26 @@ impl Client {
     /// below it.
     pub(super) fn room_frame(&mut self, hover: Option<Point>) -> DrawList {
         let size = self.ui_size();
+        // Compact chat replaces the entire room footer. Neither a warning
+        // nor a confirmation prompt has been presented while it is hidden.
+        let chat_hides_footer =
+            glasnost_ui::geom::is_compact(size) && self.net.as_ref().is_some_and(|net| net.typing);
+        let footer_visible = !self.busy && !chat_hides_footer;
+        if footer_visible
+            && let Some(net) = &mut self.net
+            && net.confirm_layout.is_none()
+            && net.note.is_none()
+            && let Some(notice) = net.option_notice.take()
+        {
+            net.note = Some((notice.message().into(), true));
+        }
         let (Some(install), Some(net)) = (self.install.as_ref(), self.net.as_ref()) else {
             return DrawList::new();
         };
         let Some(v) = net.room.as_ref() else {
             return DrawList::new();
         };
-        let local = self.map_index(&v.map.hash, Some(&v.map.label));
+        let local = self.map_index(&v.map, v.setup.option_layout_selected);
         let host = v.you == v.host;
         let mut setup = v.setup.clone();
         setup.map = 0;
@@ -2091,6 +2196,9 @@ impl Client {
             },
             invite: net.intent == Intent::Browser(BrowserRole::Host),
             host,
+            // A refusal or layout confirmation can occupy the normal note
+            // until the next broadcast. Show pending local feedback alongside it.
+            option_warning: net.option_notice.map(OptionNote::message),
             ..RoomFrame::default()
         };
         let resumed = self.resumed_game();
@@ -2138,7 +2246,9 @@ impl Client {
             ("Ready".into(), local.is_some())
         };
         frame.note = net.note.clone().or_else(|| {
-            if local.is_none() {
+            if net.confirm_layout.is_some() {
+                Some(("Press again to restore map options.".into(), false))
+            } else if local.is_none() {
                 Some(("You do not have this room's map.".into(), true))
             } else if host
                 && resumed.is_some()
@@ -2227,6 +2337,9 @@ impl Client {
             } else {
                 None
             };
+        }
+        if let Some(confirm) = self.net.as_mut().and_then(|n| n.confirm_layout.as_mut()) {
+            confirm.shown = footer_visible;
         }
         self.update_scroll_metrics(metrics);
         if std::mem::take(&mut self.pending_typing_scroll) && self.reveal_active_typing_rect() {

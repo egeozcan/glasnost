@@ -1422,6 +1422,7 @@ fn match_files_disclose_lua_entry_points_and_cross_zip_modules() {
         setup.fixes = file.core.layers.play_fixes;
         setup.resolve_colours(file.core.journal.setup.seed);
         file.core.roster = Some(Roster {
+            option_source: None,
             setup,
             names: vec!["A".into(), "B".into()],
             shared_scripts: false,
@@ -2297,6 +2298,7 @@ fn opening_network_recording_with_named_mod_ai_and_no_shared_scripts_fails_close
             setup: roster_setup,
             names: vec!["A".into(), "B".into()],
             shared_scripts: false,
+            option_source: None,
         });
         let encoded: Bytes = file.encode(false, false).unwrap().into();
 
@@ -2314,6 +2316,87 @@ fn opening_network_recording_with_named_mod_ai_and_no_shared_scripts_fails_close
             c.files.note
         );
         assert!(c.session.is_none());
+    });
+}
+
+#[test]
+fn option_only_zip_is_required_for_raw_replay_and_try_available_uses_recorded_values() {
+    use crate::game::mod_package::{ModPackage, tests::zip};
+    on_stack(|| {
+        let options_zip = |option: serde_json::Value| -> Bytes {
+            let manifest = serde_json::json!({
+                "schema":1,"id":"rules","name":"Rules","options":[option]
+            });
+            zip(&[("mod.json", manifest.to_string().as_bytes())]).into()
+        };
+        let boolean = |value| {
+            options_zip(serde_json::json!({
+                "key":"fog","label":"Fog","type":"bool","default":value
+            }))
+        };
+        let original = boolean(true);
+        let mut source = player(false);
+        source.select_mod(ModChoice::Loaded(Arc::new(
+            ModPackage::parse(&original).unwrap(),
+        )));
+        settle(&mut source);
+        start(&mut source, 24);
+        let game = &source.session.as_ref().unwrap().play.game;
+        let values = game.replay().mod_options.clone();
+        assert_eq!(values.len(), 1);
+        let hash = game.state_hash();
+        let raw = game.replay().to_bytes();
+        panel(&mut source);
+        let save = export(&mut source, Hit::Save);
+        drop(source);
+
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, raw.into());
+        hit(&mut c, Hit::Watch);
+        assert!(
+            c.files.error && c.files.note.contains("mod options"),
+            "{}",
+            c.files.note
+        );
+        assert!(c.session.is_none());
+        locate(&mut c, Hit::Add, original);
+        hit(&mut c, Hit::Watch);
+        assert!(c.files.viewer.is_some(), "{}", c.files.note);
+        key(&mut c, Key::PageDown);
+        settle(&mut c);
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
+        panel(&mut c);
+        let copy = MatchFile::decode(export(&mut c, Hit::Export)).unwrap();
+        assert_eq!(copy.core.journal.mod_options, values);
+        drop(c);
+
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, save);
+        // Same owner and key with a different type cannot supply a missing ZIP.
+        let incompatible = options_zip(serde_json::json!({
+            "key":"fog","label":"Fog","type":"int","default":0,"min":0,"max":2,"step":1
+        }));
+        locate(&mut c, Hit::Locate, incompatible);
+        hit(&mut c, Hit::Load);
+        assert!(
+            c.files.error && c.files.note.contains("mod options"),
+            "{}",
+            c.files.note
+        );
+        assert!(c.session.is_none());
+        locate(&mut c, Hit::Locate, boolean(false));
+        hit(&mut c, Hit::Load);
+        let game = &c
+            .session
+            .as_ref()
+            .expect("compatible replacement")
+            .play
+            .game;
+        assert_eq!(game.replay().mod_options, values);
+        assert_eq!(game.state_hash(), hash);
+        assert!(c.active_mod().is_none());
     });
 }
 

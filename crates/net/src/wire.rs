@@ -73,8 +73,9 @@ pub const MAGIC: [u8; 2] = *b"GN";
 /// Version 16 binds each ZIP in an ordered offer to its length and digest.
 /// Version 17 adds saved rooms, seat changes and idle human slots.
 /// Version 18 adds the optional skirmish upgrade purchase order.
+/// Version 19 adds typed lobby options and binds the generated map source.
 // nocite: our own netcode
-pub const WIRE_VERSION: u8 = 18;
+pub const WIRE_VERSION: u8 = 19;
 
 /// The sender byte of the relay's own messages. No slot table has this many
 /// slots (a game has at most eight players), so no peer has this slot.

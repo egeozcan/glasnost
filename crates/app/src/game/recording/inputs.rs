@@ -484,11 +484,25 @@ impl Dependencies {
         for p in self.extra.iter().filter(|p| p.slot.is_none()) {
             add_shared(&mut library, &p.package)?;
         }
+        file.core.check_layout(file.layout.is_some())?;
         let layout = file
             .layout
             .as_ref()
             .map(|bytes| mod_package::shared_layout(bytes.to_vec()).map(Arc::new))
             .transpose()?;
+        if file
+            .core
+            .roster
+            .as_ref()
+            .is_some_and(|r| r.setup.option_layout_selected)
+            && layout.as_ref().is_none_or(|m| {
+                m.hash != file.core.map.hash || m.entry.starts != file.core.map.starts
+            })
+        {
+            return Err(InputError::Other(
+                "The recorded generated map does not match its layout.".into(),
+            ));
+        }
         let package = library
             .resolve_for(pack)?
             .map(|set| set.compose_shared())

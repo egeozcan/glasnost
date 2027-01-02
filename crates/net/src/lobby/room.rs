@@ -43,6 +43,7 @@
 
 use std::collections::BTreeMap;
 
+use glasnost_sim::mod_options::Constraints;
 use glasnost_ui::setup::{self, MAX_SLOTS, MapEntry, Problem, Setup, Slot as Row, SlotKind, TEAMS};
 
 use super::MemberId;
@@ -81,6 +82,7 @@ pub struct Room {
     build: String,
     rules_hash: String,
     offer: Option<Offer>,
+    constraints: Constraints,
     offered: Offered,
     map: MapChoice,
     setup: Setup,
@@ -148,13 +150,46 @@ fn text_ok(s: &str) -> bool {
     !s.is_empty() && s.len() <= TEXT_BYTES && !s.chars().any(char::is_control)
 }
 
-fn check_map(map: &MapChoice) -> Result<(), Refusal> {
+pub(super) fn check_map(map: &MapChoice) -> Result<(), Refusal> {
     if !text_ok(&map.hash) || !text_ok(&map.label) {
         return Err(Refusal::Bad(Value::Text));
     }
     // spec: S-0009 claim 23 (the lobby allows as many players as the map has start positions); at least one
     if map.starts == 0 {
         return Err(Refusal::Bad(Value::Starts));
+    }
+    Ok(())
+}
+
+// The relay never opens archives. Bound the number of distinct owners by
+// the ZIP count. Each client checks the actual domains against its files.
+fn check_options(
+    constraints: &Constraints,
+    setup: &Setup,
+    map: &MapChoice,
+    offer: Option<&Offer>,
+) -> Result<(), Refusal> {
+    constraints
+        .validate(&setup.mod_options)
+        .map_err(|_| Refusal::Bad(Value::ModOption))?;
+    let owners = constraints
+        .as_slice()
+        .chunk_by(|a, b| a.mod_id == b.mod_id)
+        .count();
+    if owners > offer.map_or(0, |o| o.mods.len()) {
+        return Err(Refusal::Mismatch(Field::Content));
+    }
+    // Resumes are checked against the entire immutable saved setup below.
+    if offer.is_some_and(|o| o.resume.is_some()) {
+        return Ok(());
+    }
+    let binding = offer.and_then(|o| o.layout_binding.as_ref());
+    let required = !constraints.is_empty() && offer.is_some_and(|o| o.layout.is_some());
+    if required != binding.is_some()
+        || setup.option_layout_selected != required
+        || binding.is_some_and(|b| b.map != *map || b.options != setup.mod_options)
+    {
+        return Err(Refusal::Mismatch(Field::Content));
     }
     Ok(())
 }
@@ -170,6 +205,7 @@ impl Room {
             offered,
             map,
             setup,
+            constraints,
         } = create
         else {
             return Err(Refusal::NotInRoom);
@@ -182,6 +218,7 @@ impl Room {
             return Err(Refusal::Mismatch(Field::Content));
         }
         check_map(map)?;
+        check_options(constraints, setup, map, offer.as_ref())?;
         let (lo, hi) = offered.credits;
         let (ulo, uhi) = offered.units;
         if lo > hi || ulo > uhi {
@@ -192,6 +229,7 @@ impl Room {
             build: build.clone(),
             rules_hash: rules_hash.clone(),
             offer: offer.clone(),
+            constraints: constraints.clone(),
             offered: *offered,
             map: map.clone(),
             setup: Setup {
@@ -328,7 +366,7 @@ impl Room {
             })
     }
 
-    fn check_seats(&self, revision: u64) -> Result<(), Refusal> {
+    fn check_revision(&self, revision: u64) -> Result<(), Refusal> {
         if self.seat_revision != revision {
             return Err(Refusal::SeatsChanged);
         }
@@ -407,6 +445,7 @@ impl Room {
         let rows = self.rows();
         RoomInfo {
             offer: self.offer.clone(),
+            option_layout_selected: self.setup.option_layout_selected,
             code: self.code.clone(),
             build: self.build.clone(),
             rules_hash: self.rules_hash.clone(),
@@ -458,6 +497,7 @@ impl Room {
             build,
             rules_hash,
             map_hash,
+            option_layout_selected,
             ..
         } = join
         else {
@@ -480,7 +520,9 @@ impl Room {
         if *rules_hash != self.rules_hash {
             return Err(Refusal::Mismatch(Field::RulesHash));
         }
-        if *map_hash != self.map.hash {
+        if *map_hash != self.map.hash
+            || *option_layout_selected != self.setup.option_layout_selected
+        {
             return Err(Refusal::Mismatch(Field::MapHash));
         }
         let name = clean_name(name).ok_or(Refusal::Bad(Value::Name))?;
@@ -529,6 +571,29 @@ impl Room {
         self.members.is_empty()
     }
 
+    fn set_map(&mut self, map: &MapChoice) -> Result<(), Refusal> {
+        check_map(map)?;
+        let new_rows = setup::rows(Some(&MapEntry {
+            label: map.label.clone(),
+            starts: map.starts,
+        }));
+        if let Some(r) = (new_rows..MAX_SLOTS).find(|&r| self.seats[r].is_some()) {
+            return Err(Refusal::Seated(r as u8));
+        }
+        self.map = map.clone();
+        for (i, r) in self.setup.slots.iter_mut().enumerate() {
+            // Start positions past the new map's count become random, as on the setup screen.
+            if r.start.is_some_and(|s| s >= map.starts) {
+                r.start = None;
+            }
+            // spec: S-0412 claim 15 (rows beyond the new map's row count are emptied and hidden)
+            if i >= new_rows {
+                *r = Row::closed();
+            }
+        }
+        Ok(())
+    }
+
     /// `id` changes the setup.
     pub fn edit(&mut self, id: MemberId, edit: &Edit) -> Result<(), Refusal> {
         let me = self.members.get(&id).ok_or(Refusal::NotInRoom)?.row;
@@ -547,7 +612,7 @@ impl Room {
             };
             match *edit {
                 Edit::Seat { from, to, revision } => {
-                    self.check_seats(revision)?;
+                    self.check_revision(revision)?;
                     let a = human(from)?;
                     let b = human(to)?;
                     if a == b || self.seats[a].is_none() {
@@ -572,7 +637,7 @@ impl Room {
                     idle,
                     revision,
                 } => {
-                    self.check_seats(revision)?;
+                    self.check_revision(revision)?;
                     if !host {
                         return Err(Refusal::NotHost);
                     }
@@ -589,29 +654,63 @@ impl Room {
         }
         match edit {
             Edit::Idle { .. } | Edit::Seat { .. } => return Err(Refusal::Bad(Value::Row)),
-            Edit::Map(map) => {
+            Edit::ModOption {
+                revision,
+                mod_id,
+                key,
+                value,
+            } => {
                 if !host {
                     return Err(Refusal::NotHost);
                 }
-                check_map(map)?;
-                let new_rows = setup::rows(Some(&MapEntry {
-                    label: map.label.clone(),
-                    starts: map.starts,
-                }));
-                if let Some(r) = (new_rows..MAX_SLOTS).find(|&r| self.seats[r].is_some()) {
-                    return Err(Refusal::Seated(r as u8));
+                self.check_revision(*revision)?;
+                if self.setup.option_layout_selected {
+                    return Err(Refusal::Mismatch(Field::Setup));
                 }
-                self.map = map.clone();
-                for (i, r) in self.setup.slots.iter_mut().enumerate() {
-                    // Start positions past the new map's count become random, as on the setup screen.
-                    if r.start.is_some_and(|s| s >= map.starts) {
-                        r.start = None;
-                    }
-                    // spec: S-0412 claim 15 (rows beyond the new map's row count are emptied and hidden)
-                    if i >= new_rows {
-                        *r = Row::closed();
-                    }
+                let mut options = self.setup.mod_options.clone();
+                options
+                    .set(mod_id, key, value.clone())
+                    .and_then(|()| self.constraints.validate(&options))
+                    .map_err(|_| Refusal::Bad(Value::ModOption))?;
+                // Every accepted edit has its own acknowledgement revision,
+                // even if the host submits the current value again.
+                self.setup.mod_options = options;
+                self.seat_revision += 1;
+            }
+            Edit::Map(map) | Edit::UnboundMap { map, .. } => {
+                if !host {
+                    return Err(Refusal::NotHost);
                 }
+                let bound = self
+                    .offer
+                    .as_ref()
+                    .is_some_and(|o| o.layout_binding.is_some());
+                if bound != matches!(edit, Edit::UnboundMap { .. }) {
+                    return Err(Refusal::Mismatch(Field::Content));
+                }
+                if let Edit::UnboundMap { revision, .. } = edit {
+                    self.check_revision(*revision)?;
+                }
+                self.set_map(map)?;
+                if bound {
+                    self.setup.option_layout_selected = false;
+                    self.seat_revision += 1;
+                }
+            }
+            Edit::SelectBoundLayout { revision } => {
+                if !host {
+                    return Err(Refusal::NotHost);
+                }
+                self.check_revision(*revision)?;
+                let binding = self
+                    .offer
+                    .as_ref()
+                    .and_then(|o| o.layout_binding.clone())
+                    .ok_or(Refusal::Mismatch(Field::Content))?;
+                self.set_map(&binding.map)?;
+                self.setup.mod_options = binding.options;
+                self.setup.option_layout_selected = true;
+                self.seat_revision += 1;
             }
             Edit::Row { row, kind } => {
                 if !host {
@@ -684,7 +783,7 @@ impl Room {
         Ok(())
     }
 
-    /// `id` confirms the map and the saved seats it saw, or retracts readiness.
+    /// `id` confirms the map, options and saved seats it saw, or retracts readiness.
     pub fn set_ready(
         &mut self,
         id: MemberId,
@@ -695,7 +794,7 @@ impl Room {
         if self.playing {
             return Err(Refusal::Playing);
         }
-        self.check_seats(seat_revision)?;
+        self.check_revision(seat_revision)?;
         if ready && map_hash != self.map.hash {
             return Err(Refusal::Mismatch(Field::MapHash));
         }
@@ -722,7 +821,7 @@ impl Room {
         if id != self.host {
             return Err(Refusal::NotHost);
         }
-        self.check_seats(seat_revision)?;
+        self.check_revision(seat_revision)?;
         if let Some(p) = self
             .setup
             .check(usize::from(self.offered.countries), Some(&self.entry()))

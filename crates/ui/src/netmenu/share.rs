@@ -48,6 +48,8 @@ pub struct SavedGame {
 /// Everything disclosed before a transfer. ZIP and generated layout sizes are
 /// separate because a host may choose to leave out the last generated layout.
 pub struct Dialog {
+    /// The enabled packages declare match options.
+    pub has_options: bool,
     /// A verified game from disk, including the public player names and orders.
     pub saved: Option<SavedGame>,
     /// Only the enabled packages.
@@ -71,6 +73,9 @@ impl Dialog {
                 ));
             }
             Stage::Host => {
+                if self.has_options {
+                    actions.push((NetHit::ModOptions, "Mod options"));
+                }
                 if !self.mods.is_empty() {
                     actions.push((
                         NetHit::Share { layout: false },
@@ -253,6 +258,12 @@ impl Dialog {
             if next > 1 && self.saved.as_ref().is_none_or(|s| s.scripts) {
                 details.push(("Gameplay Lua affects all sides.".to_owned(), colour::ACCENT));
             }
+            if self.stage == Stage::Host && self.has_options && self.saved.is_none() {
+                details.push((
+                    "Hosting without sharing turns off mod options and mod scripts.".into(),
+                    colour::ACCENT,
+                ));
+            }
         }
         let panel = Panel {
             heading,
@@ -270,12 +281,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_fresh_host_can_edit_before_sharing() {
+        let mut dialog = Dialog {
+            has_options: true,
+            saved: None,
+            mods: vec![ShareMod {
+                name: "Dunes".into(),
+                zip: 512,
+                gameplay: 0,
+                ai: false,
+                generators: false,
+            }],
+            layout: 100,
+            stage: Stage::Host,
+        };
+        let safe = SafeArea {
+            top: 16,
+            bottom: 20,
+            left: 8,
+            right: 8,
+        };
+        for size in [(1024, 720), (320, 280)] {
+            let (draw, targets, metrics) = dialog.view(size, safe, None, 0);
+            assert!(
+                draw.texts()
+                    .concat()
+                    .contains("turns off mod options and mod scripts")
+            );
+            let mut focus = crate::widget::Focus::new();
+            assert!(focus.set(&targets, &NetHit::ModOptions));
+            let scroll = focus.rect(&targets).unwrap().y - metrics.viewport.y;
+            let (_, visible, _) = dialog.view(size, safe, None, scroll);
+            let rect = visible.rect_of(&NetHit::ModOptions).unwrap();
+            assert_eq!(rect.h, 44);
+            assert_eq!(visible.hit(rect.centre()), Some(NetHit::ModOptions));
+        }
+        for stage in [Stage::Offer, Stage::Preparing, Stage::Receiving(10)] {
+            dialog.stage = stage;
+            assert!(
+                dialog
+                    .actions()
+                    .iter()
+                    .all(|(h, _)| *h != NetHit::ModOptions)
+            );
+        }
+        dialog.stage = Stage::Host;
+        dialog.has_options = false;
+        assert!(
+            dialog
+                .actions()
+                .iter()
+                .all(|(h, _)| *h != NetHit::ModOptions)
+        );
+        dialog.has_options = true;
+        dialog.saved = Some(SavedGame {
+            map: "Dunes".into(),
+            tick: 20,
+            bytes: 42,
+            local_rules: false,
+            scripts: false,
+        });
+        assert!(
+            dialog
+                .actions()
+                .iter()
+                .all(|(h, _)| *h != NetHit::ModOptions)
+        );
+    }
+
+    #[test]
     fn version_suffixes_survive_the_switch_to_double_size() {
         for name in [
             "Signal Reach Multiplayer Pack v2",
             "Signal Reach Multiplayer Pack v3",
         ] {
             let dialog = Dialog {
+                has_options: false,
                 saved: None,
                 mods: vec![ShareMod {
                     name: name.into(),
@@ -303,6 +384,7 @@ mod tests {
             left: 12,
         };
         let mut d = Dialog {
+            has_options: false,
             saved: None,
             mods: vec![ShareMod {
                 name: "W".repeat(32),

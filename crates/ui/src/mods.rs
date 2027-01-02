@@ -142,6 +142,8 @@ impl Action {
 /// The same content labels appear on the menu and in the load order.
 #[derive(Clone, Copy, Default)]
 pub struct Contents {
+    /// Configurable match options.
+    pub options: bool,
     /// One or more rule changes.
     pub rules: bool,
     /// Number of gameplay programs.
@@ -169,6 +171,7 @@ pub struct Contents {
 impl Contents {
     /// Update the menu badge with one more enabled row.
     pub fn include(&mut self, row: Self) {
+        self.options |= row.options;
         self.rules |= row.rules;
         self.gameplay += row.gameplay;
         self.ai |= row.ai;
@@ -189,6 +192,7 @@ impl Contents {
             .map(|n| script_range(n, self.gameplay));
         [
             ("Rules", self.rules),
+            ("Options", self.options),
             (
                 gameplay.as_deref().unwrap_or("Gameplay Lua"),
                 self.gameplay > 0,
@@ -1060,6 +1064,7 @@ mod tests {
                     target: None,
                     libraries: vec![],
                     contents: Contents {
+                        options: false,
                         rules: true,
                         gameplay: 1,
                         ai: true,
@@ -1099,6 +1104,7 @@ mod tests {
         let reason = format!("unknown ID {}  v2. Remove an unused mod.", "X".repeat(140));
         m.error = Some(&reason);
         let share = Dialog {
+            has_options: false,
             saved: None,
             mods: m
                 .items
@@ -1164,6 +1170,7 @@ mod tests {
             ];
             let manager = manager(&names);
             let consent = Dialog {
+                has_options: false,
                 saved: None,
                 mods: names
                     .iter()
