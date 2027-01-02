@@ -45,7 +45,7 @@ impl Net {
     }
 
     /// Keep a revision pending through unrelated chat and ready broadcasts.
-    /// A migrated host may edit this room but cannot update local preferences.
+    /// A matching confirmation keeps keyboard focus, even for migrated hosts.
     pub(super) fn confirm_options(&mut self, v: &RoomView) -> Option<Entry> {
         let (revision, _) = self.pending_options.as_ref()?;
         if *revision == v.seat_revision && v.you == v.host {
@@ -54,10 +54,10 @@ impl Net {
         let (revision, expected) = self.pending_options.take()?;
         if !(v.you == v.host
             && revision.checked_add(1) == Some(v.seat_revision)
-            && matches!(
-                self.intent,
-                Intent::Host | Intent::Browser(BrowserRole::Host)
-            )
+            && self
+                .room
+                .as_ref()
+                .is_some_and(|old| old.you == v.you && old.host == v.host)
             && self.option_lock(v).is_none()
             && expected == v.setup.mod_options)
         {
@@ -127,6 +127,9 @@ impl Client {
             return;
         }
         self.reset_option_controls();
+        // This modal consumes arrow releases. Do not carry menu navigation
+        // into a later game as camera movement (S-0213 claim 23).
+        self.held = [false; 4];
         self.options_open = true;
     }
 
@@ -222,16 +225,19 @@ impl Client {
         let Some(package) = self.package.as_deref() else {
             return;
         };
+        // A migrated host may edit the room, but only the original host
+        // can persist an edit for the same locally applied option owners.
         if self.shell.screen == Screen::Room
-            && !self
-                .net
-                .as_ref()
-                .and_then(|n| n.sharing.package())
-                .is_some_and(|p| {
+            && !self.net.as_ref().is_some_and(|net| {
+                matches!(
+                    net.intent,
+                    Intent::Host | Intent::Browser(BrowserRole::Host)
+                ) && net.sharing.package().is_some_and(|p| {
                     p.option_packages()
                         .map(std::ptr::from_ref)
                         .eq(package.option_packages().map(std::ptr::from_ref))
                 })
+            })
         {
             return;
         }
@@ -253,6 +259,13 @@ impl Client {
             && store.write(&self.settings.to_text()).is_err()
         {
             self.option_note = Some("Could not save options on this device.".into());
+        }
+        if !self.options_open
+            && let Some(message) = self.option_note.take()
+            && let Some(net) = &mut self.net
+        {
+            // A host can leave the panel before the edit is acknowledged.
+            net.note = Some((message, true));
         }
         if self.options_open && self.option_note != old_note {
             self.setup_targets = Default::default();

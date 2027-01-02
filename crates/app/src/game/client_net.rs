@@ -1265,7 +1265,11 @@ impl Client {
                     net.confirm_layout = None;
                     self.chat_field = None;
                     self.setup_targets = Default::default();
-                    self.setup_focus = Default::default();
+                    // A matching local edit keeps only its keyboard cursor.
+                    // Targets stay empty until the new values are drawn.
+                    if confirmed.is_none() || !self.options_open || !self.setup_focus.shown {
+                        self.setup_focus = Default::default();
+                    }
                     self.cancel_game_gesture();
                 }
                 if let Some(entry) = confirmed {

@@ -2307,10 +2307,13 @@ impl Client {
             return;
         };
         let vp = self.scroll_metrics.viewport;
-        if r.y < vp.y {
-            self.scroll_screen(r.y - vp.y - 8);
+        // A margin must not push the opposite edge out of view. If the
+        // control fills the viewport, anchor its top on every activation.
+        let margin = (vp.h - r.h).clamp(0, 8);
+        if r.y < vp.y || r.h >= vp.h {
+            self.scroll_screen(r.y - vp.y - margin);
         } else if r.bottom() > vp.bottom() {
-            self.scroll_screen(r.bottom() - vp.bottom() + 8);
+            self.scroll_screen(r.bottom() - vp.bottom() + margin);
         }
     }
 

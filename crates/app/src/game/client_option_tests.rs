@@ -43,18 +43,78 @@ fn choose(c: &mut Client, hit: SetupHit, touch: bool) {
     contact(c, touch, false, at);
 }
 
+struct Full;
+impl crate::settings::Store for Full {
+    fn read(&self) -> Option<String> {
+        None
+    }
+    fn write(&self, _: &str) -> Result<(), String> {
+        Err("full".into())
+    }
+}
+
+#[test]
+fn minimum_height_options_accept_keyboard_input_and_discard_held_arrows() {
+    on_stack(|| {
+        let mut c = local();
+        c.menu_press(MenuHit::Skirmish);
+        let _ = c.frame();
+        c.key(Key::Down, true);
+        assert!(c.held[3]);
+        c.setup_press(SetupHit::ModOptions);
+        c.key(Key::Down, false);
+        assert_eq!(c.held, [false; 4]);
+        c.resize((320, 96));
+        let _ = c.frame();
+        assert_eq!(c.scroll_metrics.viewport.h, 44);
+        let before = preferences(&c);
+        c.key(Key::Tab, true);
+        let _ = c.frame();
+        assert_eq!(c.setup_focus.at, Some(SetupHit::OptionEdit(0, 1)));
+        c.key(Key::Enter, true);
+        assert_ne!(preferences(&c), before);
+    });
+}
+
+#[test]
+fn host_can_repeat_keyboard_steps_and_see_a_late_storage_failure() {
+    on_stack(|| {
+        let mut host = local();
+        let (mut room, w) = create(&mut host, false);
+        choose(&mut host, SetupHit::ModOptions, false);
+        let _ = host.frame();
+        for _ in 0..3 {
+            host.key(Key::Tab, true);
+            host.key(Key::Tab, false);
+        }
+        for last in [false, true] {
+            assert_eq!(host.setup_focus.at, Some(SetupHit::OptionEdit(1, 1)));
+            host.key(Key::Right, true);
+            host.key(Key::Right, false);
+            let sent = take_sent(&w).0;
+            let [ToRelay::Edit(edit)] = sent.as_slice() else {
+                panic!("{sent:?}")
+            };
+            room.edit(member(0), edit).unwrap();
+            if last {
+                host.store = Some(Box::new(Full));
+                host.key(Key::Escape, true);
+            }
+            tell(&w, &FromRelay::Room(room.view(member(0))));
+            host.update(host.clock + 1);
+            let frame = host.frame().0;
+            if last {
+                assert!(!host.options_open);
+                assert!(frame.texts().concat().contains("Could not save options"));
+            }
+        }
+        assert_eq!(preferences(&host), room.view(member(0)).setup.mod_options);
+    });
+}
+
 #[test]
 fn skirmish_edits_invalidate_generated_layouts_and_bind_the_started_game() {
     on_stack(|| {
-        struct Full;
-        impl crate::settings::Store for Full {
-            fn read(&self) -> Option<String> {
-                None
-            }
-            fn write(&self, _: &str) -> Result<(), String> {
-                Err("full".into())
-            }
-        }
         let mut c = local();
         c.store = Some(Box::new(Full));
         c.menu_press(MenuHit::Skirmish);
