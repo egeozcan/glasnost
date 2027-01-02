@@ -155,6 +155,208 @@
     "schema"
   ],
   "$defs": {
+    "Action": {
+      "description": "A once-only purchase or repeatable ability.",
+      "type": "object",
+      "properties": {
+        "actors": {
+          "description": "Omit for a house button. Otherwise select one of these types.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Actor"
+          },
+          "maxItems": 16,
+          "minItems": 1
+        },
+        "charges": {
+          "description": "Lifetime uses per source. Omit for unlimited uses.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 1
+        },
+        "cooldown_ticks": {
+          "description": "Ticks between uses of the same ability by the same source.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "maximum": 1000000,
+          "minimum": 0
+        },
+        "cost": {
+          "description": "Omit for a free action.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Cost"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effect": {
+          "description": "A single atomic effect.",
+          "$ref": "#/$defs/Effect"
+        },
+        "exclusive_group": {
+          "description": "At most one doctrine in this group may be purchased.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+        },
+        "hotkey": {
+          "description": "Unique single lowercase letter used while the panel has focus.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[a-z]$"
+        },
+        "icon": {
+          "description": "Monochrome bitmap, top row first, one character per pixel.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string",
+            "pattern": "^[01]{12}$"
+          },
+          "maxItems": 10,
+          "minItems": 10
+        },
+        "id": {
+          "description": "Stable reference used by prerequisites and scripts.",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+        },
+        "kind": {
+          "description": "Purchase or ability.",
+          "$ref": "#/$defs/ActionKind"
+        },
+        "label": {
+          "description": "Printable button text.",
+          "type": "string",
+          "pattern": "^[ -~]{1,32}$"
+        },
+        "range": {
+          "description": "Whole cells, required for actors picking a unit or cell.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 512,
+          "minimum": 0
+        },
+        "relation": {
+          "description": "Required exactly for a unit target.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Relation"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "requires": {
+          "description": "All of these doctrines must be owned.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 8
+        },
+        "target": {
+          "description": "What the player picks.",
+          "$ref": "#/$defs/TargetKind"
+        },
+        "tooltip": {
+          "description": "Optional explanation in the panel.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[ -~]{0,128}$"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "kind",
+        "target",
+        "effect"
+      ]
+    },
+    "ActionKind": {
+      "description": "How a house acquires or uses a button.",
+      "oneOf": [
+        {
+          "description": "A once-per-house global purchase.",
+          "type": "string",
+          "const": "doctrine"
+        },
+        {
+          "description": "A repeatable global or actor action.",
+          "type": "string",
+          "const": "ability"
+        }
+      ]
+    },
+    "Actor": {
+      "description": "A registered type in one of the four production registries (S-0004).",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "description": "Registry to look up.",
+          "$ref": "#/$defs/ActorKind"
+        },
+        "type": {
+          "description": "Exact registry spelling.",
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "type"
+      ]
+    },
+    "ActorKind": {
+      "description": "A mobile or building registry.",
+      "oneOf": [
+        {
+          "description": "Infantry.",
+          "type": "string",
+          "const": "infantry"
+        },
+        {
+          "description": "Vehicle.",
+          "type": "string",
+          "const": "vehicle"
+        },
+        {
+          "description": "Aircraft.",
+          "type": "string",
+          "const": "aircraft"
+        },
+        {
+          "description": "Building.",
+          "type": "string",
+          "const": "building"
+        }
+      ]
+    },
     "AiRole": {
       "description": "Optional AI role hint for modded unit and building types.",
       "oneOf": [
@@ -2559,6 +2761,75 @@
       },
       "additionalProperties": false
     },
+    "Cost": {
+      "description": "A single currency and price.",
+      "oneOf": [
+        {
+          "description": "Standard production credits.",
+          "type": "object",
+          "properties": {
+            "credits": {
+              "type": "integer",
+              "format": "uint32",
+              "maximum": 1000000000,
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "credits"
+          ]
+        },
+        {
+          "description": "House XP shared with upgrades.",
+          "type": "object",
+          "properties": {
+            "xp": {
+              "type": "integer",
+              "format": "uint32",
+              "maximum": 1000000000,
+              "minimum": 1
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "xp"
+          ]
+        },
+        {
+          "description": "A named currency.",
+          "type": "object",
+          "properties": {
+            "resource": {
+              "type": "object",
+              "properties": {
+                "amount": {
+                  "description": "Balance required and spent.",
+                  "type": "integer",
+                  "format": "uint32",
+                  "maximum": 1000000000,
+                  "minimum": 1
+                },
+                "id": {
+                  "description": "Resource ID.",
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "amount"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "resource"
+          ]
+        }
+      ]
+    },
     "Country": {
       "description": "A country's simulation fields.",
       "type": "object",
@@ -4780,6 +5051,265 @@
       },
       "additionalProperties": false
     },
+    "Effect": {
+      "description": "Exactly one effect per action. Every committed action can also notify Lua.",
+      "oneOf": [
+        {
+          "description": "Increase vehicle travel.",
+          "type": "object",
+          "properties": {
+            "speed": {
+              "type": "object",
+              "properties": {
+                "percent": {
+                  "description": "Whole percentage improvement.",
+                  "type": "integer",
+                  "format": "uint8",
+                  "maximum": 50,
+                  "minimum": 1
+                },
+                "types": {
+                  "description": "Drive or hover vehicle types.",
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/Actor"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "types",
+                "percent"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "speed"
+          ]
+        },
+        {
+          "description": "Increase positive shot damage.",
+          "type": "object",
+          "properties": {
+            "firepower": {
+              "type": "object",
+              "properties": {
+                "percent": {
+                  "description": "Whole percentage improvement.",
+                  "type": "integer",
+                  "format": "uint8",
+                  "maximum": 50,
+                  "minimum": 1
+                },
+                "types": {
+                  "description": "Firing types.",
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/Actor"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "types",
+                "percent"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "firepower"
+          ]
+        },
+        {
+          "description": "Lower production prices for listed types or one entire kind.",
+          "type": "object",
+          "properties": {
+            "discount": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "description": "Entire production kind, excluding buildings with free units.",
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/ActorKind"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "percent": {
+                  "description": "Whole percentage reduction.",
+                  "type": "integer",
+                  "format": "uint8",
+                  "maximum": 50,
+                  "minimum": 1
+                },
+                "types": {
+                  "description": "Individual types. Omit when specifying a kind.",
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/Actor"
+                  },
+                  "maxItems": 64,
+                  "minItems": 1
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "percent"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "discount"
+          ]
+        },
+        {
+          "description": "Restore health to a damaged friendly object.",
+          "type": "object",
+          "properties": {
+            "heal": {
+              "type": "object",
+              "properties": {
+                "amount": {
+                  "description": "Hit points before clamping to maximum health.",
+                  "type": "integer",
+                  "format": "int32",
+                  "maximum": 2147483647,
+                  "minimum": 1
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "amount"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "heal"
+          ]
+        },
+        {
+          "description": "Reveal cells.",
+          "type": "object",
+          "properties": {
+            "reveal": {
+              "type": "object",
+              "properties": {
+                "radius": {
+                  "description": "Sight radius in cells (S-0409 claim 6).",
+                  "type": "integer",
+                  "format": "uint8",
+                  "maximum": 10,
+                  "minimum": 1
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "radius"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "reveal"
+          ]
+        },
+        {
+          "description": "Trigger a supported weapon.",
+          "type": "object",
+          "properties": {
+            "weapon": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "description": "Exact name in sim.weapons.",
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "name"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "weapon"
+          ]
+        },
+        {
+          "description": "Reinforce a ground cell.",
+          "type": "object",
+          "properties": {
+            "spawn": {
+              "type": "object",
+              "properties": {
+                "unit": {
+                  "description": "Walking infantry or unrestricted drive vehicle.",
+                  "$ref": "#/$defs/Actor"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "unit"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "spawn"
+          ]
+        },
+        {
+          "description": "Credit a custom currency.",
+          "type": "object",
+          "properties": {
+            "grant": {
+              "type": "object",
+              "properties": {
+                "amount": {
+                  "description": "Increase before applying the cap.",
+                  "type": "integer",
+                  "format": "uint32",
+                  "maximum": 1000000000,
+                  "minimum": 1
+                },
+                "id": {
+                  "description": "Resource ID.",
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "amount"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "grant"
+          ]
+        },
+        {
+          "description": "Broadcast the action to gameplay scripts with no native effect.",
+          "type": "string",
+          "const": "custom"
+        }
+      ]
+    },
     "Empty": {
       "description": "An empty object.",
       "type": "object",
@@ -6246,6 +6776,18 @@
           "format": "int32",
           "default": null
         },
+        "mod_actions": {
+          "description": "Optional doctrines and abilities for standard skirmishes (#632).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ModActions"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "multiplayer_tech_level": {
           "description": "`[MultiplayerDialogSettings] TechLevel` as the base rules alone give\nit: the game's tech level (S-0009 Terms).",
           "type": [
@@ -7590,6 +8132,44 @@
           "type": "string",
           "const": "rocket"
         }
+      ]
+    },
+    "ModActions": {
+      "description": "One optional catalogue. The index of each action is its compact order ID.",
+      "type": "object",
+      "properties": {
+        "actions": {
+          "description": "Complete ordered list of buttons.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Action"
+          },
+          "maxItems": 64,
+          "minItems": 1
+        },
+        "resources": {
+          "description": "Per-house currencies in balance order.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/Resource"
+          },
+          "maxItems": 8
+        },
+        "xp_per_kill": {
+          "description": "XP per credited enemy mobile kill. May inherit the legacy upgrade rate.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 999,
+          "minimum": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "actions"
       ]
     },
     "MovementZone": {
@@ -11535,6 +12115,71 @@
       },
       "additionalProperties": false
     },
+    "Relation": {
+      "description": "Target ownership from the issuing house's perspective.",
+      "oneOf": [
+        {
+          "description": "Issuing house.",
+          "type": "string",
+          "const": "own"
+        },
+        {
+          "description": "Another allied house.",
+          "type": "string",
+          "const": "ally"
+        },
+        {
+          "description": "Enemy house.",
+          "type": "string",
+          "const": "enemy"
+        }
+      ]
+    },
+    "Resource": {
+      "description": "One currency. Rewards saturate at the cap.",
+      "type": "object",
+      "properties": {
+        "cap": {
+          "description": "Largest possible balance.",
+          "type": "integer",
+          "format": "uint32",
+          "maximum": 1000000000,
+          "minimum": 1
+        },
+        "id": {
+          "description": "Stable currency ID.",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+        },
+        "initial": {
+          "description": "Opening balance, at most the cap.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "maximum": 1000000000,
+          "minimum": 0
+        },
+        "label": {
+          "description": "Printable name in the action panel.",
+          "type": "string",
+          "pattern": "^[ -~]{1,32}$"
+        },
+        "per_enemy_kill": {
+          "description": "Reward on the same kills as XP.",
+          "type": "integer",
+          "format": "uint32",
+          "default": 0,
+          "maximum": 1000000000,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "cap"
+      ]
+    },
     "SequenceEntry": {
       "description": "One sequence entry of an infantry type (S-0107 claim 1).",
       "type": "object",
@@ -12451,6 +13096,31 @@
         }
       },
       "additionalProperties": false
+    },
+    "TargetKind": {
+      "description": "The target variant carried by the order.",
+      "oneOf": [
+        {
+          "description": "No target.",
+          "type": "string",
+          "const": "none"
+        },
+        {
+          "description": "The source actor.",
+          "type": "string",
+          "const": "self"
+        },
+        {
+          "description": "A map cell.",
+          "type": "string",
+          "const": "cell"
+        },
+        {
+          "description": "A mobile or building.",
+          "type": "string",
+          "const": "unit"
+        }
+      ]
     },
     "TerrainObjectType": {
       "description": "A terrain-object type's simulation fields.",

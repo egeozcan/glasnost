@@ -73,8 +73,10 @@ pub const MAGIC: [u8; 2] = *b"GN";
 /// Version 16 binds each ZIP in an ordered offer to its length and digest.
 /// Version 17 adds saved rooms, seat changes and idle human slots.
 /// Version 18 adds the optional skirmish upgrade purchase order.
+/// Version 19 is reserved for mod-defined lobby options (#629).
+/// Version 20 adds mod-defined actions with optional sources and typed targets.
 // nocite: our own netcode
-pub const WIRE_VERSION: u8 = 18;
+pub const WIRE_VERSION: u8 = 20;
 
 /// The sender byte of the relay's own messages. No slot table has this many
 /// slots (a game has at most eight players), so no peer has this slot.
@@ -735,6 +737,7 @@ mod tests {
     use crate::start::{Params, Slot, SlotKind, StartInfo};
     use glasnost_map::CellXY;
     use glasnost_sim::econ::TypeRef;
+    use glasnost_sim::mod_actions::ModTarget;
     use glasnost_sim::orders::{Order, RoutedOrder};
     use glasnost_sim::rules::{Behaviour, Kind};
     use glasnost_sim::world::{HouseId, ObjectId, Target};
@@ -831,6 +834,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mod_action_frames_fit_and_require_the_new_protocol() {
+        let targets = [
+            ModTarget::None,
+            ModTarget::SelfActor,
+            ModTarget::Unit(ObjectId(u32::MAX)),
+            ModTarget::Cell(CellXY::new(i32::MIN, i32::MAX)),
+        ];
+        for target in targets {
+            let order = Order::ModAction {
+                action_id: u8::MAX,
+                source: Some(ObjectId(u32::MAX)),
+                target,
+            };
+            let frame = Frame {
+                orders: vec![order; MAX_FRAME_ORDERS],
+                ..Frame::default()
+            };
+            let envelope = Envelope {
+                from: 1,
+                body: Body::Frames(Frames {
+                    frames: vec![frame],
+                    ..Frames::default()
+                }),
+            };
+            let mut bytes = encode(&envelope);
+            assert!(bytes.len() < crate::session::FRAME_BYTES);
+            assert_eq!(decode(&bytes).unwrap(), envelope);
+            assert_inspect_matches_decode(&bytes);
+            bytes[2] = WIRE_VERSION - 1;
+            assert!(matches!(decode(&bytes), Err(WireError::Version { .. })));
+            assert!(matches!(
+                inspect_for_relay(&bytes),
+                Err(WireError::Version { .. })
+            ));
+        }
+    }
+
     fn sample_orders() -> Vec<Order> {
         vec![
             Order::Behaviour {
@@ -895,6 +936,11 @@ mod tests {
             }),
             Order::Overdrive(glasnost_sim::deathmatch::Boost::Vehicles),
             Order::BuyUpgrade(glasnost_sim::upgrades::Effect::TankSpeed),
+            Order::ModAction {
+                action_id: 2,
+                source: None,
+                target: ModTarget::Cell(CellXY::new(4, 5)),
+            },
         ]
     }
 

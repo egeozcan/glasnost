@@ -10,6 +10,7 @@ Start with a working ZIP, change one thing, then play it. You can make a new arm
 | --- | --- |
 | Change army size, add countries or replace the combat rules | [Frost and Ember ZIP](../../site/mods/Frost-and-Ember.zip?raw=1) · [sources](../../crates/app/examples/frost_and_ember/) |
 | Award XP for kills and sell upgrades in battle | [Field Command ZIP](../../site/mods/Field-Command.zip?raw=1) · [sources](../../crates/app/examples/field_command/) · [fields and limits](rules-files.md#skirmish-upgrades) |
+| Create a doctrine tree or a targeted unit or building ability | [Action fields, examples and limits](mod-actions.md) |
 | Add a conditional ability with a timed bonus | [Second Wind ZIP](../../site/mods/Second-Wind.zip?raw=1) · [sources](../../crates/app/examples/second_wind/) · [gameplay API](../dev/lua-gameplay.md) |
 | Mix a rules patch, new unit, map, generator, model and computer opponent | [Signal Reach ZIP](../../site/mods/Signal-Reach.zip?raw=1) · [sources](../../crates/app/examples/signal_reach/) |
 | Make a small mod from scratch | [Opening Funds](#two-files-from-scratch) |

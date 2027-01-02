@@ -362,7 +362,7 @@ pub(crate) struct UnitEntry {
 
 impl UnitEntry {
     /// The entry facts of an object of `kind` with the unit type `unit`.
-    fn of(r: &crate::rules::SimRules, kind: Kind, unit: Option<&UnitRules>) -> Self {
+    pub(crate) fn of(r: &crate::rules::SimRules, kind: Kind, unit: Option<&UnitRules>) -> Self {
         // The land types whose multiplier for `class` lets a unit in.
         let enterable = |class| {
             // nocite: 16-bit mask over land type indices 0..16
@@ -398,6 +398,50 @@ impl UnitEntry {
                 && unit.is_some_and(crate::naval::water_only),
         }
     }
+
+    fn allows_land(self, land: u8) -> bool {
+        (self.enterable_land_mask >> land) & 1 != 0
+    }
+}
+
+/// A sufficient condition for play-time placement before a reinforcement
+/// has an object ID. Callers must use the catalog's walking or driving types.
+pub(crate) fn clear_reinforcement(
+    w: &World,
+    owner: crate::world::HouseId,
+    ty: crate::econ::TypeRef,
+    c: CellXY,
+) -> bool {
+    let Some(i) = w.cells.idx(c) else {
+        return false;
+    };
+    let cell = &w.cells.grid.cells()[i];
+    // nocite: design #632 requires empty ground, including reservations on
+    // either layer. The land mask has one bit per supported land index.
+    if !w.cells.usable(c)
+        || cell.overlay != NO_OVERLAY
+        || w.cells.deck[i]
+        || w.cells.bridge_body[i]
+        || !w.cells.lists[i].iter().all(Vec::is_empty)
+        || !w.cells.occ[i].iter().all(crate::cells::Occupancy::empty)
+        || u32::from(cell.land) >= u16::BITS
+    {
+        return false;
+    }
+    // spec: S-0209 claim 4 WR2–3. An empty record can retain an enemy
+    // infantry house. All standing positions must also be available, so
+    // every possible row of S-0208 claim 3 succeeds without a trial draw.
+    if ty.kind == Kind::Infantry
+        && (no_position_by_flags(w, c, Layer::Ground)
+            || w.cells.occ[i][0]
+                .house
+                .is_some_and(|h| !w.allied(Some(owner), Some(h))))
+    {
+        return false;
+    }
+    // spec: S-0216 claim 5, S-0209 claims 4–5, S-0211 claim 10.
+    let entry = UnitEntry::of(w.rules(), ty.kind, w.rules().unit(ty.kind, ty.index));
+    entry.fast_ground_ok && entry.allows_land(cell.land)
 }
 
 /// What the entry outcomes read of a mover's primary weapon (S-0209
@@ -514,7 +558,7 @@ impl<'a> Mover<'a> {
     /// cell with `land < 16` when `self.entry.fast_ground_ok` is true.
     #[inline]
     pub(crate) fn fast_ground_outcome(&self, land: u8) -> Outcome {
-        if (self.entry.enterable_land_mask >> land) & 1 != 0 {
+        if self.entry.allows_land(land) {
             Outcome::Clear
         } else {
             Outcome::Blocked

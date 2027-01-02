@@ -116,6 +116,7 @@ pub fn step_with_continued_budget<P: Probe>(w: &mut World, p: &mut P) {
         // spec: S-0203 claim 1 and S-0201 claim 1 (after the last part the tick number grows by 1, except in the final tick)
         w.tick = w.tick.wrapping_add(1);
     }
+    crate::mod_actions::maintain(w);
     // Derived data, not state: the regions are brought up to date between
     // ticks, so that input rules can read them (crate::targeting).
     mark(p, Phase::Regions);

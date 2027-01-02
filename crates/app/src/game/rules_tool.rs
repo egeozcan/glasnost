@@ -108,13 +108,18 @@ async fn check_game(
     let make = |rules: &glasnost_sim::rules::SimRules| {
         game_setup(&lobby, rules, &install.setup.countries, 1, 1).map_err(|e| e.to_string())
     };
-    live::start_with(
+    let (world, ..) = live::start_with(
         &inputs.map,
         &resolved,
         tiles,
         GameMode::Skirmish,
         Some(&make),
     )?;
+    // Standalone rule files have no Gameplay Lua programs. Check the
+    // selected map's active definitions before reporting success or exporting.
+    glasnost_ai::game::check_action_listener(glasnost_sim::mod_actions::definitions(&world), false)
+        .map_err(|why| files.diagnostic_text(&why.to_string()))?;
+    drop(world);
     let summary = format!(
         "Rules OK for map #{} of {}. Simulation hash {}.",
         index + 1,

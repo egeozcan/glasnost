@@ -193,6 +193,16 @@ pub enum Order {
     Overdrive(crate::deathmatch::Boost),
     /// Spend the issuing house's XP on an offer in the match rules.
     BuyUpgrade(crate::upgrades::Effect),
+    /// An action from the resolved rules. The issuing house comes from the
+    /// command stream. The optional source binds the ability to one object.
+    ModAction {
+        /// Zero-based index in the match action list.
+        action_id: u8,
+        /// Unit or building using the ability, absent for global actions.
+        source: Option<ObjectId>,
+        /// The player's choice of target.
+        target: crate::mod_actions::ModTarget,
+    },
 }
 
 /// The behaviour order a route issued for its point (S-0213 claim 16c):
@@ -252,6 +262,7 @@ impl Order {
             | Order::FireSuperweapon { .. }
             | Order::Overdrive(_)
             | Order::BuyUpgrade(_)
+            | Order::ModAction { .. }
             | Order::GameSpeed { .. }
             | Order::RouteCommit
             | Order::RouteDelete { .. }
@@ -337,6 +348,15 @@ pub fn issue(w: &mut World, house: HouseId, order: Order) -> bool {
             return false;
         }
     }
+    if let Order::ModAction {
+        action_id,
+        source,
+        target,
+    } = order
+        && !crate::mod_actions::admit(w, house, action_id, source, target)
+    {
+        return false;
+    }
     if let Order::BuyUpgrade(effect) = order
         && !crate::upgrades::can_buy(w, house, effect)
     {
@@ -399,6 +419,14 @@ fn order_cells(o: &Order) -> [Option<CellXY>; 3] {
         Order::GuardSpot { spot, .. } => [cell(Some(spot)), None, None],
         Order::RouteJoin { place, .. } => [cell(Some(place)), None, None],
         Order::Place { cell: c, .. } => [c, None, None],
+        Order::ModAction { target, .. } => [
+            match target {
+                crate::mod_actions::ModTarget::Cell(c) => Some(c),
+                _ => None,
+            },
+            None,
+            None,
+        ],
         Order::SellWall { cell: c } | Order::FireSuperweapon { cell: c, .. } => {
             [Some(c), None, None]
         }
@@ -432,17 +460,22 @@ pub(crate) fn issue_routed(w: &mut World, house: HouseId, order: RoutedOrder) ->
     admit(w, house, Order::Routed(order))
 }
 
-/// The checks of S-0213 claims 1 to 3 and the pending list's limit.
-fn admit(w: &mut World, house: HouseId, order: Order) -> bool {
+/// The queue an admitted order belongs to, also used to verify a journal.
+pub(crate) fn pending_house(w: &World, house: HouseId, order: &Order) -> HouseId {
     // spec: S-0213 claim 11 and quirks.detonate_in_planter_name (the detonate order is issued in the name of the planter's house; off: in the issuing house's name)
-    let house = match order {
+    match *order {
         Order::Detonate { actor } if w.rules().quirks.detonate_in_planter_name => w
             .obj(actor)
             .and_then(|o| o.combat.bomb)
             .and_then(|b| b.house)
             .unwrap_or(house),
         _ => house,
-    };
+    }
+}
+
+/// The checks of S-0213 claims 1 to 3 and the pending list's limit.
+fn admit(w: &mut World, house: HouseId, order: Order) -> bool {
+    let house = pending_house(w, house, &order);
     // spec: S-0213 claim 1 (an order block refuses input); a speed change is not refused: in a skirmish it is no order of the original but takes effect from the next cycle (S-0201 claim 8), and the block of S-0201 claim 14 is stated for a single-player game
     if blocked(w) && !matches!(order, Order::GameSpeed { .. }) {
         return false;
@@ -519,6 +552,7 @@ pub fn apply_scripted(w: &mut World, house: HouseId, order: Order) -> bool {
 /// in house order; per house the orders that are not behaviour orders in
 /// issue order, then the behaviour orders in issue order.
 pub fn apply_pending(w: &mut World) {
+    w.failed_mod_actions.clear();
     // spec: S-0213 claim 16f (objects destroyed and removed from play since the last order boundary leave their routes)
     crate::routes::prune(w);
     for hi in 0..w.houses.len() {
@@ -540,6 +574,21 @@ pub fn apply_pending(w: &mut World) {
         for o in orders.iter().filter(|o| !is_behaviour(o)) {
             // spec: S-0213 claim 15 (Network games: checked immediately before the order is applied; a refused order has no effect at all and does not end the actor's route, claim 17)
             if refused_by_owner(w, house, o) {
+                continue;
+            }
+            // An ability source is not a movement order actor. Recheck even in
+            // local play and skip all order side effects on a stale action.
+            if let Order::ModAction {
+                action_id,
+                source,
+                target,
+            } = *o
+            {
+                if crate::mod_actions::apply(w, house, action_id, source, target) {
+                    crate::strike::sweep(w);
+                } else {
+                    w.failed_mod_actions.push(house);
+                }
                 continue;
             }
             // spec: S-0213 claim 17 (every order naming an actor ends its route when it is applied, route orders excepted)
@@ -844,6 +893,8 @@ fn apply_other(w: &mut World, house: HouseId, o: &Order) {
         }
         Order::Overdrive(boost) => crate::deathmatch::overdrive(w, house, boost),
         Order::BuyUpgrade(effect) => crate::upgrades::buy(w, house, effect),
+        // Only apply_pending can execute these, never apply_scripted.
+        Order::ModAction { .. } => {}
         Order::GameSpeed { speed } => {
             // spec: S-0201 claim 8 (the control's seven positions give indices 0 to 6; an index outside that range, which no menu sends, is ignored)
             if speed <= 6 {

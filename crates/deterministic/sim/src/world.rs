@@ -667,6 +667,13 @@ pub struct World {
     /// extension in `save` so standard matches keep their exact bytes.
     #[serde(skip)]
     pub upgrades: Option<Box<crate::upgrades::Progress>>,
+    /// Doctrine ownership and ability usage. Stored in the optional save extension.
+    #[serde(skip)]
+    pub mod_actions: Option<Box<crate::mod_actions::Progress>>,
+    /// Presentation only. Houses whose admitted action failed at the last
+    /// order boundary, in house order. At most one action per house (#632).
+    #[serde(skip)]
+    pub failed_mod_actions: Vec<HouseId>,
     /// Optional gameplay-mod simulation state (power offsets, victory override,
     /// per-entity lifetime tags). Saved and hashed via the versioned extension
     /// in `save` so standard matches keep their exact bytes.
@@ -828,11 +835,11 @@ impl World {
             .is_some_and(|g| g.defeated_locked.contains(&h))
     }
 
-    /// Whether object creation is currently subject to `MAX_WORLD_OBJECTS`
-    /// (during gameplay action application or for the remainder of a v2
-    /// gameplay-scripted match).
+    /// Object limits apply during gameplay action application, throughout
+    /// a match with mod actions, and after the first v2 script mutation.
     pub fn object_cap_active(&self) -> bool {
-        self.gameplay_object_cap.is_some()
+        self.mod_actions.is_some()
+            || self.gameplay_object_cap.is_some()
             || self.gameplay_ext.as_ref().is_some_and(|g| g.object_cap)
     }
 

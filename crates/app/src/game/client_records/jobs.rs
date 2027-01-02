@@ -307,6 +307,11 @@ impl Open {
                     .iter()
                     .any(|seat| seat.choice().script == glasnost_ai::lua::ID);
         }
+        session
+            .play
+            .game
+            .validate_action_scripts()
+            .map_err(|e| e.to_string())?;
         core.check_start(&session.play.game)?;
         // An explicitly picked ZIP can provide an identical copy of
         // previously loose inputs. Keep the actual source for re-export.

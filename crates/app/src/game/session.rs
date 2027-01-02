@@ -63,6 +63,8 @@ use glasnost_sim::tick::ticks_run;
 mod activity;
 mod camera;
 mod commands;
+mod mod_actions;
+pub(super) use mod_actions::ActionPress;
 mod observer;
 
 /// Image id of the battlefield in the client's draw lists.
@@ -467,6 +469,7 @@ pub struct Session {
     /// View-local only. Progress itself lives in the simulation.
     pub(super) upgrade_panel: UpgradePanel,
     upgrade_press: Option<UpgradeAction>,
+    actions: mod_actions::Actions,
     /// The keyboard focus on the options menu.
     pause_focus: Focus<PauseHit>,
     /// The keyboard's placement or aiming cell, while the keyboard aims.
@@ -1261,6 +1264,7 @@ impl Session {
             hud_focus: Focus::new(),
             upgrade_panel: UpgradePanel::default(),
             upgrade_press: None,
+            actions: Default::default(),
             pause_focus: Focus::new(),
             aim: None,
             compact: hud::CompactHud::default(),
@@ -1431,6 +1435,7 @@ impl Session {
     /// Puts `game` in place of the game (a rejoining peer's game as a live
     /// peer sent it, M9 N5) and brings the drawing and the radar up to it.
     pub fn replace_game(&mut self, game: Game) {
+        self.reset_actions();
         let old = self.play.game.replace(game);
         // The radar saw every tick of the game replaced.
         let whole = self.radar_seen == Some(glasnost_sim::tick::ticks_run(&old.world));
@@ -1498,6 +1503,7 @@ impl Session {
         view: &super::recording::View,
         speed: u8,
     ) {
+        self.reset_actions();
         self.play.game.replace(game);
         self.play.capture.index = index;
         self.play.capture.restart(&self.play.game, true);
@@ -1530,6 +1536,7 @@ impl Session {
     /// Enter read-only Watch even if this recording has human players.
     /// No local army and no outgoing lockstep queue belong to this client.
     pub(super) fn watch_replay(&mut self) {
+        self.reset_actions();
         self.play.local = None;
         self.play.replaying = true;
         self.play.outbox = None;
@@ -1621,6 +1628,11 @@ impl Session {
         if !ran {
             return false;
         }
+        // Local submission already passed admission. Lockstep waits for the
+        // matching frame, which can arrive several steps after submission.
+        if !self.network {
+            self.resolve_action(true);
+        }
         // spec: S-0214 r96 claim 35 (e) (the hover mark is cleared in every tick, and only a later lookup that finds the object gives it again)
         self.hover_mark = None;
         if !was_blocked && self.order_block_hides_controls() {
@@ -1631,6 +1643,7 @@ impl Session {
             self.speed = self.play.game.world.game_speed;
         }
         self.route_after_tick();
+        self.sync_actions();
         let played = lap();
         let effects = self.play.effects.clone();
         let put_off = self.put_off_frames;
@@ -2120,6 +2133,7 @@ impl Session {
         if resized || self.map_rect() != before {
             // A held control must not turn into a map click on reflow.
             self.abandon_press();
+            self.actions.changed();
             self.fit_watch_zoom();
             let c = self.centre;
             self.set_centre(c);
@@ -2434,6 +2448,9 @@ impl Session {
 
     /// Updates the safe-area insets applied to compact mobile HUD chrome.
     pub fn set_safe_area(&mut self, safe: glasnost_ui::geom::SafeArea) {
+        if self.compact.safe != safe {
+            self.actions.changed();
+        }
         self.compact.safe = safe;
     }
 
@@ -3251,6 +3268,7 @@ impl Session {
     /// [`Session::end_frame`] each point is picked once ([`Session::under`]).
     // design: render (#120)
     pub fn begin_frame(&mut self) {
+        self.sync_actions();
         // design: render (#138) (the frame shows the ticks whose frames were put off)
         self.draw_owed_frame();
         self.picks.clear();
@@ -3306,10 +3324,11 @@ impl Session {
     /// again unless [`Session::hover_held`] keeps the last one; `None` with
     /// the pointer off the battlefield view.
     fn frame_hover(&mut self) -> Option<Picked> {
-        let Some(p) = self
-            .pointer
-            .filter(|&p| self.map_rect().contains(p) && self.upgrade_at(p).is_none())
-        else {
+        let Some(p) = self.pointer.filter(|&p| {
+            self.map_rect().contains(p)
+                && self.upgrade_at(p).is_none()
+                && self.action_control(p).is_none()
+        }) else {
             // spec: S-0214 claim 35 (e) (the cursor's object is found while the pointer is over the battlefield view)
             self.hover = None;
             return None;
@@ -3533,7 +3552,7 @@ impl Session {
     /// What screen pixel `p` lies on for the tips: the battlefield view, a
     /// place of the sidebar (S-0411 claims 20 to 22) or neither.
     fn tip_place(&self, p: Point) -> TipPlace {
-        if self.upgrade_at(p).is_some() {
+        if self.upgrade_at(p).is_some() || self.action_control(p).is_some() {
             return TipPlace::Off;
         }
         if self.map_rect().contains(p) {
@@ -3626,6 +3645,7 @@ impl Session {
         // spec: S-0214 claim 34 (f) (with either host, the window losing the input focus while a press is held abandons it, as in (e); the next press starts afresh)
         self.press = None;
         self.upgrade_press = None;
+        self.actions.press = None;
         self.observer.pressed = None;
         self.observer.touched = None;
         self.drag = None;
@@ -3680,6 +3700,9 @@ impl Session {
             }
             return;
         }
+        if self.action_wheel(delta) {
+            return;
+        }
         let l = self.layout();
         self.play.wheel_icons_cols(delta, l.rows(), l.cols);
     }
@@ -3712,6 +3735,8 @@ impl Session {
         self.name_tip.button();
         self.press = Some((p, b));
         self.upgrade_press = self.upgrade_at(p);
+        self.actions.press = self.action_press_at(p);
+        self.actions.focused = self.action_control(p).is_some();
         let hit = self.hud_at(p);
         if self.play.watching() {
             self.observer.pressed = self.watch_press_target(p, self.mods);
@@ -3755,8 +3780,12 @@ impl Session {
             self.release_camera();
         }
         // spec: S-0214 claim 18 (a left-button press in the battlefield can start a selection drag when sell, repair, power, building-placement and superweapon targeting modes are off)
-        self.drag = (b == Button::Left && !self.paused && self.play.tool == Tool::Select && on_map)
-            .then(|| band::Drag::armed(p));
+        self.drag = (b == Button::Left
+            && !self.paused
+            && self.play.tool == Tool::Select
+            && on_map
+            && self.actions.panel.aiming.is_none())
+        .then(|| band::Drag::armed(p));
         // spec: S-0214 claim 27 (an accepted right-button press in the battlefield anchors a possible scroll drag at that pixel)
         self.right =
             (b == Button::Right && !self.paused && on_map).then(|| band::RightDrag::armed(p));
@@ -3919,6 +3948,10 @@ impl Session {
                 Some(hit) => self.pause_hit(hit),
                 None => SessionEvent::None,
             };
+        }
+        if self.release_action(start, p, b, outside, right.is_some_and(|r| r.scrolling)) {
+            self.route.pressed = None;
+            return SessionEvent::None;
         }
         let hit = self.hud_at(start);
         // A held pointer must not buy a newly affordable offer or click
@@ -4141,6 +4174,21 @@ impl Session {
         }
     }
 
+    fn buy_upgrade(&mut self, effect: glasnost_sim::upgrades::Effect) {
+        let Some(h) = self.play.local else { return };
+        if self.upgrade_panel.in_flight.is_some()
+            || !glasnost_sim::upgrades::can_buy(self.play.world(), h, effect)
+        {
+            return;
+        }
+        let given = self
+            .play
+            .issue(vec![glasnost_sim::orders::Order::BuyUpgrade(effect)]);
+        if given != 0 && self.play.outbox.is_some() {
+            self.upgrade_panel.in_flight = Some(effect);
+        }
+    }
+
     /// A sidebar control pressed with button `b` (a click, or the
     /// keyboard's press of the focused control).
     fn hud_hit(&mut self, hit: HudHit, b: Button, mods: Modifiers) {
@@ -4167,7 +4215,18 @@ impl Session {
             }
             return;
         }
+        if !matches!(hit, HudHit::ModAction(_))
+            && self.cancel_action()
+            && hit == HudHit::Touch(hud::TouchAction::Cancel)
+        {
+            return;
+        }
         match hit {
+            HudHit::ModAction(control) => {
+                if b == Button::Left {
+                    self.action_hit(control);
+                }
+            }
             HudHit::Command(cmd) => self.command(cmd, b, mods),
             HudHit::Upgrade(action) => {
                 let Some(h) = self.play.local else { return };
@@ -4183,17 +4242,8 @@ impl Session {
                 }
                 match action {
                     UpgradeAction::Toggle => self.upgrade_panel.open = !self.upgrade_panel.open,
-                    UpgradeAction::Buy(effect)
-                        if self.upgrade_panel.open
-                            && self.upgrade_panel.in_flight.is_none()
-                            && glasnost_sim::upgrades::can_buy(w, h, effect) =>
-                    {
-                        let given = self
-                            .play
-                            .issue(vec![glasnost_sim::orders::Order::BuyUpgrade(effect)]);
-                        if given != 0 && self.play.outbox.is_some() {
-                            self.upgrade_panel.in_flight = Some(effect);
-                        }
+                    UpgradeAction::Buy(effect) if self.upgrade_panel.open => {
+                        self.buy_upgrade(effect)
                     }
                     _ => {}
                 }
@@ -4380,6 +4430,7 @@ impl Session {
         if self.paused {
             return;
         }
+        self.actions.focused = false;
         if !self.aiming() {
             self.aim = None;
         }
@@ -4771,6 +4822,7 @@ impl Session {
         if down {
             // spec: S-0213 claim 16h, End of route mode (after the local player's house is defeated, route mode cannot be entered again)
             if !self.paused && !self.route.ended && !self.route.held {
+                self.cancel_action();
                 self.route.held = true;
                 self.play.route_held = true;
                 // spec: S-0519 claim 27 (no strike line in a frame drawn in route mode): the next frame is drawn without it, with no tick between (#481)
@@ -4964,6 +5016,8 @@ impl Session {
         // spec: S-0213 claim 16h, End of route mode (in our engine route mode ends, with the commit, when the options menu is opened while it is on)
         self.route_key(false);
         self.upgrade_panel.open = false;
+        self.actions.panel = Default::default();
+        self.actions.changed();
         self.paused = true;
         // spec: S-0111 claim 20 (Options menu: opening it hides a tip that shows and stops the wait)
         self.name_tip.off();
@@ -5102,6 +5156,9 @@ impl Session {
     /// [`Session::offer`] for `object` (none for no object) over `cell`,
     /// the cell under the cursor.
     fn offer_on(&mut self, cell: CellXY, object: Option<ObjectId>) -> Option<(Offer, bool)> {
+        if let Some(offer) = self.action_offer(cell, object) {
+            return Some((offer, false));
+        }
         let on = self.play.target(object, cell);
         let w = &self.play.game.world;
         let Some(local) = self.play.local else {
@@ -5971,6 +6028,9 @@ impl Session {
         overlay: DrawList,
         notices: impl FnOnce(&mut DrawList, Option<Rect>),
     ) -> DrawList {
+        if !self.picking_frame {
+            self.sync_actions();
+        }
         let size = self.screen;
         let m = self.map_rect();
         let mut d = DrawList::new();
@@ -6352,7 +6412,7 @@ impl Session {
             let hold_toast = self.hold_toast.clone();
             let compact = hud::CompactHud {
                 has_selection: !self.play.selection.is_empty(),
-                tool_active: self.play.tool != Tool::Select,
+                tool_active: self.play.tool != Tool::Select || self.actions.panel.aiming.is_some(),
                 box_select: self.compact.box_select && self.play.tool == Tool::Select,
                 networked: self.network,
                 populated_groups,
@@ -6435,18 +6495,42 @@ impl Session {
             && !self.paused
             && !self.resigned
             && !self.play.replaying
-            && world.upgrades.is_some()
+            && (world.mod_actions.is_some() || world.upgrades.is_some())
         {
-            ui.extend(glasnost_ui::upgrades::view(
-                world,
-                h,
-                lm,
-                countdowns,
-                self.upgrade_panel,
-                hover,
-                &mut targets,
-            ));
+            if world.mod_actions.is_some() {
+                let safe = self.compact.safe.clamp_to(self.ui.ui).inset_rect(Rect::new(
+                    0,
+                    0,
+                    self.ui.ui.0,
+                    self.ui.ui.1,
+                ));
+                ui.extend(glasnost_ui::mod_actions::view(
+                    world,
+                    h,
+                    lm.intersect(&safe),
+                    countdowns,
+                    self.actions.panel,
+                    glasnost_ui::mod_actions::View {
+                        selection: &self.play.selection,
+                        pending: self.actions.pending(),
+                        purchase: self.upgrade_panel.in_flight,
+                        hover,
+                    },
+                    &mut targets,
+                ));
+            } else {
+                ui.extend(glasnost_ui::upgrades::view(
+                    world,
+                    h,
+                    lm,
+                    countdowns,
+                    self.upgrade_panel,
+                    hover,
+                    &mut targets,
+                ));
+            }
         }
+        self.actions.drawn();
         self.targets = targets;
         if let Some(font) = &self.play.status_font {
             // The status lines keep the battlefield's pixels: S-0213 claim
@@ -6460,14 +6544,15 @@ impl Session {
             let mut messages = self.play.messages.as_slice();
             // The newest lines should stay visible while the upgrade
             // panel is open. Retain the full log and its expiry times.
-            if world.upgrades.is_some()
-                && !messages.is_empty()
-                && let Some(control) = self
-                    .targets
-                    .rect_of(&HudHit::Upgrade(UpgradeAction::Panel))
-                    .or_else(|| {
+            if !messages.is_empty()
+                && let Some(control) =
+                    glasnost_ui::mod_actions::bounds(&self.targets).or_else(|| {
                         self.targets
-                            .rect_of(&HudHit::Upgrade(UpgradeAction::Toggle))
+                            .rect_of(&HudHit::Upgrade(UpgradeAction::Panel))
+                            .or_else(|| {
+                                self.targets
+                                    .rect_of(&HudHit::Upgrade(UpgradeAction::Toggle))
+                            })
                     })
             {
                 let top = self.ui.rect(control).y;
@@ -6495,10 +6580,11 @@ impl Session {
         } else {
             self.hud_focus.mark(&mut ui, &self.targets);
         }
-        let space = world
-            .upgrades
-            .as_ref()
-            .and_then(|_| glasnost_ui::upgrades::notice_area(lm, countdowns, &self.targets));
+        let space = if world.upgrades.is_some() || world.mod_actions.is_some() {
+            glasnost_ui::upgrades::notice_area(lm, countdowns, &self.targets)
+        } else {
+            None
+        };
         notices(&mut ui, space);
         ui.extend(overlay);
         d.scaled(self.ui, ui);
@@ -7150,6 +7236,8 @@ fn placeholder(w: &glasnost_sim::world::World) -> glasnost_sim::world::World {
         trace: Default::default(),
         gameplay_events: None,
         upgrades: None,
+        mod_actions: None,
+        failed_mod_actions: Vec::new(),
         gameplay_ext: None,
         v2_id_reserve: false,
         gameplay_object_cap: None,

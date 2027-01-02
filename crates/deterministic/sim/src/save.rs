@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::load::{self, LoadError};
 use crate::orders::{self, Order};
 use crate::rules::{Kind, SimRules};
-use crate::world::{GameSetup, HouseId, World};
+use crate::world::{GameSetup, House, HouseId, World};
 
 /// Format version of saves and replays.
 // nocite: version number of our own save format
@@ -29,14 +29,21 @@ const UPGRADE_BIT: u32 = 1 << 31;
 // nocite: design: bit 30 announces a required gameplay extension section.
 // Composes with UPGRADE_BIT while keeping ordinary worlds byte-identical.
 const GAMEPLAY_EXT_BIT: u32 = 1 << 30;
+// nocite: design: bit 29 requires the bounded action section before gameplay_ext.
+const MOD_ACTION_BIT: u32 = 1 << 29;
+// nocite: design: maximum encoded progress for 256 houses and 4096 actor uses.
+const MAX_ACTION_BYTES: usize = 512 * 1024;
 // nocite: design: combined mask of recognized world save extension bits
-const EXT_MASK: u32 = UPGRADE_BIT | GAMEPLAY_EXT_BIT;
+const EXT_MASK: u32 = UPGRADE_BIT | GAMEPLAY_EXT_BIT | MOD_ACTION_BIT;
 
 /// The version on a snapshot of this world.
 pub fn format_version(w: &World) -> u32 {
     let mut v = FORMAT_VERSION;
     if w.upgrades.is_some() {
         v |= UPGRADE_BIT;
+    }
+    if w.mod_actions.is_some() {
+        v |= MOD_ACTION_BIT;
     }
     if w.gameplay_ext.as_ref().is_some_and(|g| !g.is_empty()) {
         v |= GAMEPLAY_EXT_BIT;
@@ -52,6 +59,8 @@ pub struct State<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     upgrades: Option<&'a crate::upgrades::Progress>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    mod_actions: Option<&'a crate::mod_actions::Progress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     gameplay_ext: Option<&'a crate::gameplay::GameplayExt>,
 }
 
@@ -60,6 +69,7 @@ pub fn state(w: &World) -> State<'_> {
     State {
         world: w,
         upgrades: w.upgrades.as_deref(),
+        mod_actions: w.mod_actions.as_deref(),
         gameplay_ext: w.gameplay_ext.as_deref().filter(|g| !g.is_empty()),
     }
 }
@@ -228,6 +238,21 @@ pub fn load(
     } else {
         tail
     };
+    rules.validate_mod_actions().map_err(SaveError::Format)?;
+    let tail = if s.version & MOD_ACTION_BIT != 0 {
+        // Only expose the maximum valid prefix to the decoder. A following
+        // gameplay extension has its own independent size limit.
+        let prefix = &tail[..tail.len().min(MAX_ACTION_BYTES)];
+        let (progress, rest) =
+            postcard::take_from_bytes(prefix).map_err(|e| SaveError::Format(e.to_string()))?;
+        w.mod_actions = progress;
+        if w.objects.len() > crate::gameplay::MAX_WORLD_OBJECTS {
+            return Err(SaveError::Format("action object limit exceeded".into()));
+        }
+        &tail[prefix.len() - rest.len()..]
+    } else {
+        tail
+    };
     let tail = if s.version & GAMEPLAY_EXT_BIT != 0 {
         if tail.len() > crate::gameplay::MAX_GAMEPLAY_EXT_SAVE_BYTES {
             return Err(SaveError::Format(
@@ -250,9 +275,10 @@ pub fn load(
     // nocite: our own input validation (#157): a save from another peer or a damaged file is refused, not a panic
     holds_together(&w, &rules).map_err(SaveError::Format)?;
     w.rules = Some(rules);
+    w.catalogue = Some(catalogue);
+    crate::mod_actions::validate(&w).map_err(SaveError::Format)?;
     crate::upgrades::validate(&w).map_err(SaveError::Format)?;
     crate::gameplay::validate_ext(&w).map_err(SaveError::Format)?;
-    w.catalogue = Some(catalogue);
     crate::regions::rebuild(&mut w);
     Ok(w)
 }
@@ -359,6 +385,15 @@ pub struct Replay {
     pub ticks: i32,
 }
 
+// spec: S-0213 claim 16c. A route can queue a point after the order
+// boundary. It is already part of the world and never a journal entry.
+fn pending_inputs(house: &House) -> impl Iterator<Item = &Order> {
+    house
+        .pending
+        .iter()
+        .filter(|o| !matches!(o, Order::Routed(_)))
+}
+
 impl Replay {
     /// A new, empty replay.
     pub fn new(rules: &SimRules, map: &str, setup: GameSetup) -> Self {
@@ -393,16 +428,41 @@ impl Replay {
         self.orders.insert(at, (tick, house, order));
     }
 
-    /// Issues the orders recorded for the world's current tick. A world
-    /// that already holds them as pending (a save taken after they were
-    /// issued) gets them a second time; [`Replay::run_on`] tells that case
-    /// apart.
-    pub fn issue_due(&self, w: &mut World) {
-        let from = self.orders.partition_point(|o| o.0 < w.tick);
-        for (t, h, o) in &self.orders[from..] {
-            if *t != w.tick {
-                break;
+    fn due(&self, tick: i32) -> &[(i32, HouseId, Order)] {
+        let from = self.orders.partition_point(|o| o.0 < tick);
+        let orders = &self.orders[from..];
+        &orders[..orders.partition_point(|o| o.0 == tick)]
+    }
+
+    /// An action game can be saved partway through the current tick's
+    /// inputs. Verify the journal in each queue's order, including ordinary
+    /// commands whose relative position may change the result of an ability.
+    pub fn pending_matches(&self, w: &World) -> bool {
+        // spec: S-0213 claims 1–3. Orders are pending until the next step.
+        if self.orders.last().is_some_and(|o| o.0 > self.ticks)
+            || !self.orders.is_sorted_by_key(|o| o.0)
+            || self.orders.iter().any(|o| matches!(o.2, Order::Routed(_)))
+        {
+            return false;
+        }
+        let mut queues: Vec<_> = w.houses.iter().map(pending_inputs).collect();
+        for (_, h, order) in self.due(self.ticks) {
+            let i = usize::from(orders::pending_house(w, *h, order).0);
+            if queues.get_mut(i).and_then(Iterator::next) != Some(order) {
+                return false;
             }
+        }
+        queues.iter_mut().all(|q| q.next().is_none())
+    }
+
+    /// Issue the orders recorded for the world's current tick. A loaded
+    /// save can already hold a prefix. See [`Replay::run_on`].
+    pub fn issue_due(&self, w: &mut World) {
+        self.issue_after(w, 0);
+    }
+
+    fn issue_after(&self, w: &mut World, held: usize) {
+        for (_, h, o) in self.due(w.tick).iter().skip(held) {
             orders::issue(w, *h, o.clone());
         }
     }
@@ -432,20 +492,29 @@ impl Replay {
     /// after every tick. No tick runs after the final one (S-0414 claim 8).
     /// `each` sees the effects of its tick only: the replay takes them
     /// afterwards, as a drawing driver would (they are presentation, neither
-    /// saved nor hashed; #398). Every step empties the pending order lists,
-    /// so a world that holds pending orders was saved after the orders of
-    /// its current tick were issued: those are not issued again (#333).
+    /// saved nor hashed; #398). An action save can already hold a prefix
+    /// of this tick's inputs alongside points issued by the simulation.
     pub fn run_on(&self, w: &mut World, until: i32, mut each: impl FnMut(&World)) {
-        // design: #333 (a pending list is emptied by every step, so pending orders at the start were issued in the world's current tick, from this replay)
-        let mut held = w.houses.iter().any(|h| !h.pending.is_empty());
+        let mut held = if w.mod_actions.is_some() {
+            w.houses.iter().map(|h| pending_inputs(h).count()).sum()
+        } else if w.houses.iter().any(|h| !h.pending.is_empty()) {
+            // design: #333. Legacy recordings assume a save holds the entire tick.
+            usize::MAX
+        } else {
+            0
+        };
         // spec: S-0201 claim 1 and S-0414 claim 8 (the final tick leaves the tick number at itself; no tick runs after it)
         while crate::tick::ticks_run(w) < until && !w.econ.end.finished {
-            if !std::mem::take(&mut held) {
-                self.issue_due(w);
-            }
+            self.issue_after(w, std::mem::take(&mut held));
             crate::tick::step(w);
             each(w);
             w.effects.clear();
+        }
+        // A recording may end after input but before the corresponding
+        // step. Restore that pending suffix only at the recording boundary.
+        if w.mod_actions.is_some() && until == self.ticks && w.tick == until && !w.econ.end.finished
+        {
+            self.issue_after(w, held);
         }
     }
 }
@@ -455,6 +524,48 @@ mod tests {
     use super::*;
     use crate::testkit;
     use crate::world::ObjectId;
+
+    // nocite: design #632. The upgrade, action and gameplay sections are
+    // independent and mandatory whenever their bits are present.
+    #[test]
+    fn mod_action_save_sections_are_framed_and_checked_together() {
+        let mut r = testkit::ruleset();
+        let defs = glasnost_rules::jsonc::parse(
+            r#"{
+            "actions":[{"id":"scan","label":"Scan","kind":"ability","target":"cell",
+                        "effect":{"reveal":{"radius":1}}}]
+        }"#,
+        )
+        .unwrap();
+        r.sim.general.mod_actions = Some(glasnost_rules::de::from_node(&defs).unwrap());
+        let mut w = testkit::game_with(&r, 32, 7);
+        w.econ.end.active = true;
+        crate::upgrades::start(&mut w);
+        crate::mod_actions::start(&mut w);
+        w.activate_object_cap();
+        let bytes = save(&w);
+        let read = |b: &[u8]| load(b, w.rules_arc(), testkit::catalogue());
+        let restored = read(&bytes).unwrap();
+        assert_eq!(save(&restored), bytes);
+        assert_eq!(state_hash(&restored), state_hash(&w));
+        let (version, tail) = postcard::take_from_bytes::<u32>(&bytes).unwrap();
+        assert_eq!(
+            version,
+            FORMAT_VERSION | UPGRADE_BIT | MOD_ACTION_BIT | GAMEPLAY_EXT_BIT
+        );
+        for bit in [UPGRADE_BIT, MOD_ACTION_BIT, GAMEPLAY_EXT_BIT] {
+            let mut bad = postcard::to_allocvec(&(version ^ bit)).unwrap();
+            bad.extend_from_slice(tail);
+            assert!(read(&bad).is_err());
+        }
+        assert!(read(&bytes[..bytes.len() - 1]).is_err());
+        let mut bad = bytes;
+        bad.push(0);
+        assert!(read(&bad).is_err());
+        let mut forged = restored;
+        forged.next_id = u32::MAX;
+        assert!(read(&save(&forged)).is_err());
+    }
 
     /// The save and the state hash are those of the owned bytes: a save is
     /// the postcard bytes of [`Save`] holding a copy of the world, and the

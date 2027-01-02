@@ -109,6 +109,11 @@ pub fn validate(r: &Ruleset) -> Vec<Problem> {
             );
         }
     }
+    if let Some(defs) = &r.sim.general.mod_actions
+        && let Err(e) = defs.validate(r)
+    {
+        problem(e.path, e.message);
+    }
     for (id, o) in &r.objects {
         if let Some(a) = &o.armor
             && !r.armor_classes.contains_key(a)

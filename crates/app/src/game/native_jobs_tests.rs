@@ -791,6 +791,23 @@ fn user_rules_check_and_export_are_local_and_never_overwrite() {
     let dir = dir.to_str().unwrap();
     let dest = std::path::Path::new(dir).join("snapshot.jsonc");
     let path = dest.to_str().unwrap();
+    // nocite: design #632. Neither headless entry point can supply a
+    // listener for a custom action in loose rules.
+    let mut custom = RuleFiles::default();
+    custom
+        .push(
+            "radio.jsonc",
+            r#"{"schema":1,"mode":"patch","sim":{"general":{"mod_actions":{"actions":[
+                {"id":"radio","label":"Radio","kind":"ability","target":"none","effect":"custom"}
+            ]}}}}"#
+                .into(),
+        )
+        .unwrap();
+    for export in [None, Some(path)] {
+        let why = rules_tool::check(dir, &custom, Some("north 0"), export).unwrap_err();
+        assert!(why.contains("subscribed to mod_action"), "{why}");
+        assert!(!dest.exists());
+    }
     // spec: S-0412. An unrelated edit keeps the imported default unit
     // count even when below the slider, and the effective credits step.
     let mut files = RuleFiles::default();

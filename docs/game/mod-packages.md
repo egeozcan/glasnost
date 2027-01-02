@@ -103,6 +103,10 @@ Hosting requirements:
 * **CORS headers for web clients:** Cross-origin hosts must send `Access-Control-Allow-Origin: *` (or the game’s origin) on both the catalog JSON and the `.zip` files.
 * **Size limits:** Catalog feeds are capped at **512 KiB**; each mod ZIP is capped at **64 MiB**.
 
+## Add doctrines and active abilities
+
+Use a [mod action rules layer](mod-actions.md) to add research branches, custom currencies and targeted abilities to a standard skirmish. Local games and shared rooms use the same orders. Gameplay Lua can subscribe to `mod_action` for custom effects.
+
 ## Play Field Command
 
 [Download Field Command](../../site/mods/Field-Command.zip?raw=1) for the Free Pack and start a standard skirmish. Each enemy unit you destroy earns your army 10 XP. Click or tap **Upgrades** at the lower left. After two kills choose +5% tank speed or 10% cheaper infantry, or save 40 XP for 8% cheaper tanks. Each purchase lasts for this match. The computer earns and spends its own XP. See [eligible units, controls and editable rules](../../crates/app/examples/field_command/).

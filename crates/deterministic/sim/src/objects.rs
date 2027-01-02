@@ -1345,6 +1345,7 @@ fn remove_iter(w: &mut World, mut stack: Vec<RemoveFrame>) {
                 // The census `held::holders_drop` took for this removal ends here (#402).
                 crate::census::forget(w);
                 crate::upgrades::forget_carry(w, id);
+                crate::mod_actions::removed(w, id);
                 let gone = w.objects.remove(&id);
                 if recalc && let Some(left) = gone {
                     // spec: S-0203 claim 13 (a) and (b) (a removed object is kept to the end of the tick, out of play and off the map, with its owner and health; our arena's Removal before the groups, S-0216 claim 8, runs before play and keeps none)
@@ -1507,7 +1508,12 @@ const PLAYER_AT: [&str; 8] = [
 /// objects, then vehicles, aircraft, infantry and buildings (each building's
 /// upgrades directly after it), each kind in entry order (claim 43).
 /// Smudges, placed last, hold no simulation state.
-pub fn place_map_objects(w: &mut World, map: &Map, sandbox: bool) {
+pub(crate) fn place_map_objects(
+    w: &mut World,
+    map: &Map,
+    sandbox: bool,
+    budget: &mut crate::load::OpeningBudget,
+) -> Result<(), crate::load::LoadError> {
     let stale = w.rules().quirks.stale_suspended_revert; // spec: S-0215 Edge cases (quirks.stale_suspended_revert)
     let r = w.rules_arc();
     for t in &map.objects.terrain {
@@ -1519,7 +1525,7 @@ pub fn place_map_objects(w: &mut World, map: &Map, sandbox: bool) {
         if w.cells.idx(t.cell).is_none() {
             continue;
         }
-        let id = create(w, Kind::Terrain, i, None);
+        let id = budget.create(w, Kind::Terrain, i, None)?;
         // spec: S-0009 claim 42 (a terrain object stands on its cell's centre with its type's full strength)
         let z = w.surface_at(256 * t.cell.x + 128, 256 * t.cell.y + 128); // spec: S-0009 claim 42 (world position 256·x + 128, 256·y + 128)
         place(w, id, Pos::centre(t.cell, z), 0);
@@ -1599,7 +1605,7 @@ pub fn place_map_objects(w: &mut World, map: &Map, sandbox: bool) {
                 w.note("S-0009 claim 36: an object entry that lacks a required field was dropped (a departure)");
                 continue;
             }
-            let id = create(w, kind, ti, Some(owner));
+            let id = budget.create(w, kind, ti, Some(owner))?;
             if w.cells.idx(p.cell).is_none() {
                 // spec: S-0009 claim 38 (a non-legal cell: the creation draw is taken, the object dropped) and S-0611 claim 14 (with its creation set: the newest creation, never placed)
                 discard_unplaced(w, id);
@@ -1722,7 +1728,7 @@ pub fn place_map_objects(w: &mut World, map: &Map, sandbox: bool) {
                     let Some(ui) = type_index(&r, Kind::Building, name) else {
                         continue;
                     };
-                    let uid = create(w, Kind::Building, ui, Some(owner));
+                    let uid = budget.create(w, Kind::Building, ui, Some(owner))?;
                     // spec: S-0009 claim 40 and S-0215 claim 1 (the upgrades start at full health, at the same cell and facing, set up as buildings)
                     crate::econ::body::set_up(w, uid);
                     place(w, uid, pos, facing);
@@ -1750,6 +1756,7 @@ pub fn place_map_objects(w: &mut World, map: &Map, sandbox: bool) {
     if bad_sub {
         w.note("S-0208 claim 5: an infantry sub-cell value outside 0 … 4 was placed at the centre");
     }
+    Ok(())
 }
 
 #[test]

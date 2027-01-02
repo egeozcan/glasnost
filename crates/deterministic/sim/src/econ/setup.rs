@@ -742,6 +742,7 @@ pub fn start_game(w: &mut World) {
     w.econ.end.active = true;
     crate::deathmatch::start(w);
     crate::upgrades::start(w);
+    crate::mod_actions::start(w);
 }
 
 /// The live houses of game start: those the cleanup did not remove (S-0412

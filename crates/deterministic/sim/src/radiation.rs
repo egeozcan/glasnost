@@ -205,12 +205,11 @@ fn footprint_cost(fp: Footprint, centre: CellXY, spread: i32) -> usize {
         .max(1)
 }
 
-/// Reserve from serialized fields only. An existing centre keeps its
-/// original spread on top-up (claim 4), so only new fields need admission.
-fn fits(w: &World, centre: CellXY, spread: i32) -> bool {
+/// Charge the same clipped squares at admission and on restore. An existing
+/// centre keeps its original spread on top-up (claim 4).
+pub(crate) fn fields_fit(w: &World, additional: usize) -> bool {
     let fp = *w.cells.footprint();
-    let Some(remaining) = MAX_SCRIPTED_RAD_CELLS.checked_sub(footprint_cost(fp, centre, spread))
-    else {
+    let Some(remaining) = MAX_SCRIPTED_RAD_CELLS.checked_sub(additional) else {
         return false;
     };
     w.radiation
@@ -405,7 +404,9 @@ pub fn detonation(w: &mut World, weapon: WeaponId, cell: CellXY) {
     // spec: S-0525 claim 2 (a detonation on the centre cell of a live field adds to it, whatever spread it has; otherwise a new field)
     if let Some(i) = w.radiation.fields.iter().position(|f| f.centre == cell) {
         top_up(w, i, level);
-    } else if !w.object_cap_active() || fits(w, cell, spread) {
+    } else if !w.object_cap_active()
+        || fields_fit(w, footprint_cost(*w.cells.footprint(), cell, spread))
+    {
         make(w, cell, spread, level);
     }
 }

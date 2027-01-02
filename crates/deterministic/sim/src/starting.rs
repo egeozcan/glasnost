@@ -214,7 +214,20 @@ fn put(w: &mut World, id: ObjectId, c: CellXY, p: u8) {
 /// holds each house's base cell. Draws in house order; after the last
 /// house one ranged draw over 0 … 65535 whose value has no effect, unless
 /// the step stops early.
-pub fn give(w: &mut World, bases: &[Option<CellXY>], setup: &GameSetup) {
+pub fn give(
+    w: &mut World,
+    bases: &[Option<CellXY>],
+    setup: &GameSetup,
+) -> Result<(), crate::load::LoadError> {
+    give_with_budget(w, bases, setup, &mut Default::default())
+}
+
+pub(crate) fn give_with_budget(
+    w: &mut World,
+    bases: &[Option<CellXY>],
+    setup: &GameSetup,
+    opening: &mut crate::load::OpeningBudget,
+) -> Result<(), crate::load::LoadError> {
     let r = w.rules_arc();
     let q = r.quirks;
     let passive = |w: &World, h: usize| {
@@ -277,9 +290,9 @@ pub fn give(w: &mut World, bases: &[Option<CellXY>], setup: &GameSetup) {
                 .find(|&&t| r.vehicles[t as usize].owners.contains(&country))
             else {
                 // spec: S-0009 claim 45 (early stop: no base-unit type qualifies)
-                return;
+                return Ok(());
             };
-            let id = objects::create(w, Kind::Vehicle, bt, Some(owner));
+            let id = opening.create(w, Kind::Vehicle, bt, Some(owner))?;
             // spec: S-0009 claim 46 (the base unit goes directly to its base cell's centre; a base cell that is not legal: the search with first radius 1, a departure)
             // design: C7-P7. Two starts can share a cell. In play use
             // the normal candidate checks even for the base unit. The
@@ -292,7 +305,7 @@ pub fn give(w: &mut World, bases: &[Option<CellXY>], setup: &GameSetup) {
             let Some(c) = at else {
                 // spec: S-0009 claim 45 (early stop: the base unit cannot be placed; it is removed again) and S-0611 claim 14 (with its creation set: the newest creation, the search creates nothing)
                 objects::discard_unplaced(w, id);
-                return;
+                return Ok(());
             };
             put(w, id, c, crate::cells::position::CENTRE);
         }
@@ -318,7 +331,7 @@ pub fn give(w: &mut World, bases: &[Option<CellXY>], setup: &GameSetup) {
         let infantry = pool(Kind::Infantry);
         if budget > 0 && vehicles.is_empty() && infantry.is_empty() {
             // spec: S-0009 claim 45 (early stop: B > 0 and both pools empty)
-            return;
+            return Ok(());
         }
         let mut left = budget;
         let mut failures = 0;
@@ -337,7 +350,7 @@ pub fn give(w: &mut World, bases: &[Option<CellXY>], setup: &GameSetup) {
                 .rng
                 .ranged(0, list.len() as i32 - 1, q.ranged_draw_half_span);
             let t = list[i as usize];
-            let id = objects::create(w, kind, t, Some(owner));
+            let id = opening.create(w, kind, t, Some(owner))?;
             // spec: S-0009 claim 46 (every other starting unit: the placement search with first radius 4)
             match search(w, b, UNIT_RADIUS, id) {
                 Some(c) => {
@@ -363,4 +376,5 @@ pub fn give(w: &mut World, bases: &[Option<CellXY>], setup: &GameSetup) {
     }
     // spec: S-0009 claim 20 and Constants (final draw after the starting units: one ranged draw over 0 … 65535 after the last house, its value unused)
     let _ = w.rng.ranged(0, 65535, q.ranged_draw_half_span);
+    Ok(())
 }

@@ -1026,6 +1026,9 @@ const LAND_TYPES: [LandType; 12] = [
 pub struct SimRules {
     /// Optional house upgrades with vehicle IDs resolved once.
     pub(crate) upgrades: Option<Box<crate::upgrades::Catalog>>,
+    /// Keep a failed compilation distinct from an absent catalogue until
+    /// setup has a caller to report it to.
+    mod_actions: Result<Option<Box<crate::mod_actions::catalog::Catalog>>, String>,
     /// Quirk switches.
     pub quirks: Quirks,
     /// Rounding of floating-point results (S-0205 claim 5).
@@ -1616,7 +1619,8 @@ impl SimRules {
                 .or_default()
                 .insert(n.as_bytes().to_ascii_lowercase(), i);
         }
-        Self {
+        let mut rules = Self {
+            mod_actions: Ok(None),
             anim_by_name,
             anim_by_name_len: animations.len(),
             names_folded,
@@ -1674,7 +1678,63 @@ impl SimRules {
             warheads: s.warheads.clone(),
             names,
             hash: hash.to_owned(),
+        };
+        if let Some(defs) = &g.mod_actions {
+            rules.mod_actions = crate::mod_actions::catalog::Catalog::compile(defs, r, &rules)
+                .map(|catalog| Some(Box::new(catalog)));
         }
+        rules
+    }
+
+    /// Reject a malformed or unsupported set of mod actions at setup.
+    pub fn validate_mod_actions(&self) -> Result<(), String> {
+        self.mod_actions.as_ref().map(|_| ()).map_err(Clone::clone)
+    }
+
+    pub(crate) fn action_catalog(&self) -> Option<&crate::mod_actions::catalog::Catalog> {
+        self.mod_actions.as_ref().ok()?.as_deref()
+    }
+
+    /// Ordered action declarations for setup tools after validation.
+    pub fn mod_action_definitions(&self) -> Option<&glasnost_rules::mod_actions::ModActions> {
+        Some(&self.action_catalog()?.defs)
+    }
+
+    /// Shared by scripted unit creation and reinforcement compilation.
+    pub(crate) fn is_spawnable_mobile(&self, kind: Kind, type_index: u32) -> bool {
+        let Some(u) = self.unit(kind, type_index) else {
+            return false;
+        };
+        // spec: S-0501 and S-0506 (independent aircraft versus spawned types)
+        u.strength > 0
+            && u.locomotor != Locomotor::Rocket
+            && (kind != Kind::Aircraft
+                || (u.locomotor == Locomotor::Fly
+                    && !self
+                        .missiles
+                        .spawners
+                        .values()
+                        .any(|s| s.spawned == type_index)))
+    }
+
+    /// Scripted triggers have no firer. Actions additionally check for a
+    /// resolved warhead and nonzero damage unless disarming a bomb.
+    pub(crate) fn trigger_weapon_supported(&self, weapon: u32, has_target: bool) -> bool {
+        let Some(h) = self.combat.warhead_of(weapon) else {
+            return true;
+        };
+        // spec: S-0514 claim 20 (special effects), S-0519 claim 7 (disarm)
+        !(h.mind_control
+            || h.ivan_bomb
+            || h.electric_assault
+            || h.parasite
+            || h.temporal
+            || h.is_locomotor
+            || h.airstrike
+            || h.direct_rocker
+            || h.makes_disguise
+            || h.nuke_maker)
+            && (!h.bomb_disarm || has_target)
     }
 
     /// A behaviour's properties.

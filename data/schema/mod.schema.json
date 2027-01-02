@@ -90,6 +90,7 @@
           },
           "events": {
             "type": "array",
+            "maxItems": 18,
             "uniqueItems": true,
             "items": {
               "enum": [
@@ -109,7 +110,8 @@
                 "weapon_fired",
                 "superweapon_launched",
                 "house_defeated",
-                "victory"
+                "victory",
+                "mod_action"
               ]
             }
           },

@@ -106,6 +106,10 @@ The optional `sim.general.upgrades` object enables a match-long XP balance and a
 
 The simulation credits kills and applies purchases through the normal order system. [Controls, rounding and production queues](../../crates/app/examples/field_command/#earn-and-spend-xp) work the same way for custom offers.
 
+For branching upgrades, additional currencies and targeted abilities, see [`sim.general.mod_actions`](mod-actions.md). You can combine the two panels. Both spend the same XP balance and use the same award rate.
+
+Standalone rules can use native effects. For a `"custom"` effect, [package the rules with a Gameplay Lua listener](mod-packages.md) subscribed to `mod_action`. Both `--check-rules` and `--export-rules` reject custom actions because loose files supply no scripts.
+
 ## Replace everything
 
 [duel.jsonc](../../data/synthetic/user-rules/duel.jsonc) is a complete example written from scratch. Two countries start with mobile units, no bases and their own weapon. Only the vehicle’s appearance comes from the pack. Try it on a connected land map.

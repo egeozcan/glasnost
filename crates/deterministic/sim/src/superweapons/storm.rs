@@ -193,10 +193,11 @@ pub(crate) fn stage_delay(w: &World, a: &crate::rules::AnimRules, drawn: Option<
     }
 }
 
+// nocite: design: bounded live lightning storm clouds in capped matches
+pub(crate) const MAX_SCRIPTED_CLOUDS: usize = 512;
+
 /// A cloud over `cell` (claim 17).
 fn make_cloud(w: &mut World, cell: CellXY) {
-    // nocite: design: bounded live lightning storm clouds in gameplay-scripted matches
-    const MAX_SCRIPTED_CLOUDS: usize = 512;
     if w.object_cap_active()
         && (w.sw.clouds.len() >= MAX_SCRIPTED_CLOUDS || !w.consume_scripted_secondary())
     {

@@ -535,6 +535,50 @@ fn gap_cell_limit(w: &World) -> usize {
     }
 }
 
+fn running_gaps(w: &World) -> impl Iterator<Item = &Gap> {
+    w.objects.values().filter_map(|o| o.econ.sight.gap.as_ref())
+}
+
+/// Read the retained fields directly so stopping, ownership changes and
+/// save/load need no separate bookkeeping.
+fn gaps_fit(w: &World, additional: usize) -> bool {
+    let Some(remaining) = gap_cell_limit(w).checked_sub(additional) else {
+        return false;
+    };
+    running_gaps(w)
+        .try_fold(remaining, |left, gap| left.checked_sub(gap.cells.len()))
+        .is_some()
+}
+
+/// The reservation assumes at most one snapshot per player, each a subset
+/// of the field. Check the saved lists before any gap can be taken back.
+pub(crate) fn valid_running_gaps(w: &World) -> bool {
+    let keeps = w.rules().quirks.gap_end_keeps_cover;
+    let last = shared(w); // spec: S-0409 claim 14 (shared off-map index)
+    gaps_fit(w, 0)
+        && running_gaps(w).all(|gap| {
+            if !gap.houses.is_sorted_by(|a, b| a < b)
+                || gap.houses.iter().any(|&h| hs(w, h).is_none())
+                || gap.cells.iter().any(|&i| i > last)
+            {
+                return false;
+            }
+            if keeps {
+                return gap.explored_at_start.is_empty();
+            }
+            gap.explored_at_start.len() == gap.houses.len()
+                && gap
+                    .explored_at_start
+                    .iter()
+                    .zip(&gap.houses)
+                    .all(|((h, cells), house)| {
+                        h == house
+                            && cells.len() <= gap.cells.len()
+                            && cells.iter().all(|&i| i <= last)
+                    })
+        })
+}
+
 /// Keep existing fields that fit, in object order, on the first v2 mutation.
 /// Stop the rest normally so the shroud counts stay balanced.
 pub(crate) fn limit_running_gaps(w: &mut World) {
@@ -572,14 +616,7 @@ fn gap_cells(w: &World, centre: CellXY, field: i32) -> Option<Vec<u32>> {
         // Every point in the bounding square contributes at most one entry,
         // even when many off-map points map to the same shared index.
         let side = r as usize * 2 + 1; // spec: S-0409 F4 (offsets −R through R)
-        let mut remaining = gap_cell_limit(w).checked_sub(side * side)?;
-        // Read the serialized fields directly so stopping, ownership changes
-        // and save/load need no separate bookkeeping.
-        for o in w.objects.values() {
-            if let Some(gap) = &o.econ.sight.gap {
-                remaining = remaining.checked_sub(gap.cells.len())?;
-            }
-        }
+        gaps_fit(w, side * side).then_some(())?;
     }
     let mut out = Vec::new();
     let lim = (i64::from(r) + 1) * (i64::from(r) + 1);

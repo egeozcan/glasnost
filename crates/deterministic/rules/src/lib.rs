@@ -23,6 +23,7 @@ pub mod hash;
 pub mod hostile;
 pub mod jsonc;
 pub mod layers;
+pub mod mod_actions;
 pub mod quirks;
 pub mod resolve;
 pub mod schema;

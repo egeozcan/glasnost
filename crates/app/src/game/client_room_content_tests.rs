@@ -806,3 +806,71 @@ fn prepare_room_game_fails_closed_for_unbound_named_mod_ai_without_shared_script
 
 #[path = "client_saved_room_tests.rs"]
 mod saved;
+
+// nocite: design #632. The guest has no local copy. Resolve the listener
+// across both archives and use the same stable ID submission path as cards.
+#[test]
+fn shared_mod_action_reaches_both_peers_and_settles_the_guest_button() {
+    use glasnost_sim::mod_actions::{ModTarget, order};
+
+    let (_rt, relay) = relay(632);
+    let clock = Clock::new();
+    let script = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Signals",
+          "scripts":[{"file":"listen.lua","events":["mod_action"]}]}"#,
+        ),
+        (
+            "listen.lua",
+            br#"local event = game.events[1]
+            if event.action_id == "radio" then house.add_credits(event.house, 75) end"#,
+        ),
+    ]);
+    let actions = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Radio","rules":["button.jsonc"]}"#,
+        ),
+        (
+            "button.jsonc",
+            br#"{"schema":1,"mode":"patch","sim":{"general":{
+           "mod_actions":{"actions":[{"id":"radio","label":"Radio","kind":"ability",
+           "target":"none","charges":1,"cost":{"credits":25},"effect":"custom"}]}
+        }}}"#,
+        ),
+    ]);
+    let mut a = player(&relay, "Ann", Some(&script));
+    let mut list = a.library.clone();
+    list.add(Arc::new(ModPackage::parse(&actions).unwrap()))
+        .unwrap();
+    a.open_mod_manager(list);
+    a.apply_mods();
+    finish(&mut a);
+    assert_eq!(a.active_mod().unwrap().packages.len(), 2, "{}", a.status);
+    let mut b = player(&relay, "Bea", None);
+    host(&mut a, &clock, false);
+    ask(&mut a, &mut b, &clock);
+    accept(&mut a, &mut b, &clock);
+    begin(&mut a, &mut b, &clock);
+    agree(&mut a, &mut b, &clock, 8);
+    let guest = b.session.as_mut().unwrap();
+    let seat = guest.play.me();
+    let initial = guest.play.game.world.houses[usize::from(seat.0)].credits;
+    guest.submit_or_arm_action("radio", None);
+    let action = order(0, None, ModTarget::None);
+    assert_eq!(guest.pending_action(), Some(&action));
+    let after = guest.play.game.world.tick + 30;
+    agree(&mut a, &mut b, &clock, after);
+    for c in [&a, &b] {
+        let session = c.session.as_ref().unwrap();
+        assert!(session.pending_action().is_none());
+        let game = &session.play.game;
+        assert_eq!(game.gameplay_activations(), [1]);
+        assert_eq!(game.world.houses[usize::from(seat.0)].credits, initial + 50);
+        assert!(
+            matches!(game.replay().orders.as_slice(), [(_, h, o)] if *h == seat && *o == action)
+        );
+    }
+    assert!(b.active_mod().is_none());
+}
