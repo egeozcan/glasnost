@@ -11,6 +11,7 @@ Start with a working ZIP, change one thing, then play it. You can make a new arm
 | Change army size, add countries or replace the combat rules | [Frost and Ember ZIP](../../site/mods/Frost-and-Ember.zip?raw=1) · [sources](../../crates/app/examples/frost_and_ember/) |
 | Award XP for kills and sell upgrades in battle | [Field Command ZIP](../../site/mods/Field-Command.zip?raw=1) · [sources](../../crates/app/examples/field_command/) · [fields and limits](rules-files.md#skirmish-upgrades) |
 | Create a doctrine tree or a targeted unit or building ability | [Action fields, examples and limits](mod-actions.md) |
+| Add HUD objectives, scores, timers, choice cards, ground rings, unit badges or minimap pings | [Declarative mod HUD widgets and world indicators](mod-hud.md) |
 | Add a conditional ability with a timed bonus | [Second Wind ZIP](../../site/mods/Second-Wind.zip?raw=1) · [sources](../../crates/app/examples/second_wind/) · [gameplay API](../dev/lua-gameplay.md) |
 | Mix a rules patch, new unit, map, generator, model and computer opponent | [Signal Reach ZIP](../../site/mods/Signal-Reach.zip?raw=1) · [sources](../../crates/app/examples/signal_reach/) |
 | Make a small mod from scratch | [Opening Funds](#two-files-from-scratch) |
@@ -311,7 +312,7 @@ end
 game.notify("Rally! The first unit on each side has extra armour.")
 ```
 
-Choose **Mods → Add ZIP → Apply → Skirmish**. Check **Gameplay Lua** on the menu and the Rally message in the match. The ability is active even with a non-Lua opponent. To check a change during battle, [try Field Repairs](../dev/lua-gameplay.md#try-it-with-two-files). For a timer, events and per-vehicle memory together, edit [Second Wind](../../crates/app/examples/second_wind/content/wind.lua). Increase `game.tick + 90` to `game.tick + 180` for a longer boost. Rebuild the ZIP and use **Watch game** to observe it. The [API reference](../dev/lua-gameplay.md) explains how to work within the event, command, roster and memory limits.
+Choose **Mods → Add ZIP → Apply → Skirmish**. Check **Gameplay Lua** on the menu and the Rally message in the match. The ability is active even with a non-Lua opponent. To check a change during battle, [try Field Repairs](../dev/lua-gameplay.md#try-it-with-two-files). For a timer, events and per-vehicle memory together, edit [Second Wind](../../crates/app/examples/second_wind/content/wind.lua). Increase `game.tick + 90` to `game.tick + 180` for a longer boost. Rebuild the ZIP and use **Watch game** to observe it. To display persistent objectives, scores, timers, choice cards, ground rings, unit badges/bars or minimap pings from a v2 script, add `"hud": true` to its `scripts` entry and see [declarative mod HUD widgets](mod-hud.md). The [API reference](../dev/lua-gameplay.md) explains how to work within the event, command, roster and memory limits.
 
 ## Mod options
 

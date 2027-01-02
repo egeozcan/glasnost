@@ -1,6 +1,6 @@
 # Give players doctrines and abilities
 
-Use `sim.general.mod_actions` in a [rules patch](rules-files.md) to add buttons to a standard skirmish. A **doctrine** is a purchase for the whole house, once per match. An **ability** is repeatable and can belong to the house or to individual units and buildings. Players issue these actions as synchronized orders. Spectators can watch the results.
+Use `sim.general.mod_actions` in a [rules patch](rules-files.md) to add buttons to a standard skirmish, or to back scripted [mod HUD choice cards](mod-hud.md#choices-and-choice_only-actions). A **doctrine** is a purchase for the whole house, once per match. An **ability** is repeatable and can belong to the house or to individual units and buildings. Players issue these actions as synchronized orders. Spectators can watch the results.
 
 ## Try a branching tree
 
@@ -84,6 +84,7 @@ Later layers replace the **entire** `actions` or `resources` array whenever they
 | `id`, `label` | Stable ID and 1–32 printable ASCII characters for the panel label. Resource labels follow the same rule. |
 | `kind`, `target`, `effect` | Required. Choose `doctrine` or `ability`, one target mode and one effect below. Doctrines always use `none`. |
 | `tooltip`, `icon`, `hotkey` | Optional. Up to 128 printable ASCII characters, ten strings of twelve binary digits each (1 draws in the theme colour), and a unique lowercase letter while the panel has focus. Omit the icon for a default glyph. |
+| `choice_only` | Optional boolean (default `false`; omitted when `false`). Requires a global action (no `actors`), `"target": "none"`, and no `hotkey`. Hides the action from the ordinary **Actions** panel, hotkeys, and ordinary admission so it can only be selected through a live [mod HUD choice card](mod-hud.md#choices-and-choice_only-actions). If every action in the catalogue is `choice_only` and no legacy upgrades exist, the ordinary **Actions** toggle is hidden. |
 | `actors` | Omit for a global button. For an ability, supply 1–16 distinct type references. Select exactly one owned matching actor to see its buttons. |
 | `requires` | Up to eight distinct doctrine IDs. The house needs all of them. Forward references work. Cycles, missing IDs and mutually exclusive ancestors fail validation. |
 | `exclusive_group` | Optional for doctrines only. Buying one locks out all other members of the group. |
