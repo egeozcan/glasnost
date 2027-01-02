@@ -374,9 +374,13 @@ impl Client {
             let at = i.maps.len() + self.generation.maps.len();
             self.previews.forget(at);
             self.map_list = local_maps(i, &self.generation);
+            // Choose the filtered replacement directly. Visiting a smaller
+            // map first would discard seats and starts the replacement fits.
+            self.refilter_maps();
             if let Some(s) = &mut self.shell.setup
                 && s.map == at
             {
+                // No rows match the filter. Keep a valid underlying index.
                 s.choose_map(0, self.map_list.entries());
             }
             if self
@@ -386,7 +390,6 @@ impl Client {
             {
                 self.rules_error = None;
             }
-            self.refilter_maps();
         }
         true
     }

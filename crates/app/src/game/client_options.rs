@@ -168,7 +168,11 @@ impl Client {
         } else if matches!(key, Key::PageUp | Key::PageDown) {
             let step = self.scroll_metrics.viewport.h.max(1);
             self.scroll_screen(if key == Key::PageUp { -step } else { step });
-        } else if let Some(nav) = self.nav_of(key) {
+        } else if !self.setup_targets.stops.is_empty()
+            && let Some(nav) = self.nav_of(key)
+        {
+            // During a revision change the cursor may survive but no
+            // controls are safe to navigate until the new frame is drawn.
             let hit = self.setup_focus.nav(&self.setup_targets, nav);
             if self.setup_focus.at != Some(SetupHit::OptionsDone) {
                 self.scroll_focus_into_view(self.setup_focus.rect(&self.setup_targets));
@@ -264,7 +268,8 @@ impl Client {
             && let Some(net) = &mut self.net
         {
             // A host can leave the panel before the edit is acknowledged.
-            net.note = Some((message, true));
+            // Another broadcast in this same pump may clear net.note.
+            net.option_notice = Some(message);
         }
         if self.options_open && self.option_note != old_note {
             self.setup_targets = Default::default();

@@ -194,6 +194,8 @@ pub(super) struct Net {
     pub(super) room: Option<RoomView>,
     moving_seat: Option<usize>,
     pending_options: Option<(u64, glasnost_sim::mod_options::ModOptions)>,
+    /// Local feedback awaiting a room frame, independent of relay notices.
+    option_notice: Option<String>,
     confirm_layout: Option<(u64, i32)>,
     /// Chat lines and notices with their host time of arrival.
     pub(super) chat: Vec<(i64, Line)>,
@@ -272,6 +274,7 @@ impl Net {
             room: None,
             moving_seat: None,
             pending_options: None,
+            option_notice: None,
             confirm_layout: None,
             chat: Vec::new(),
             input: String::new(),
@@ -2138,6 +2141,12 @@ impl Client {
     /// below it.
     pub(super) fn room_frame(&mut self, hover: Option<Point>) -> DrawList {
         let size = self.ui_size();
+        if let Some(net) = &mut self.net
+            && net.note.is_none()
+            && let Some(message) = net.option_notice.take()
+        {
+            net.note = Some((message, true));
+        }
         let (Some(install), Some(net)) = (self.install.as_ref(), self.net.as_ref()) else {
             return DrawList::new();
         };

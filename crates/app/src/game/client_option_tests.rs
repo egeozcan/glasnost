@@ -101,7 +101,30 @@ fn host_can_repeat_keyboard_steps_and_see_a_late_storage_failure() {
                 host.key(Key::Escape, true);
             }
             tell(&w, &FromRelay::Room(room.view(member(0))));
+            if last {
+                // A new guest's broadcast follows the acknowledgement in
+                // the same network pump, before either can be presented.
+                let info = room.info();
+                let join = ToRelay::Join {
+                    code: info.code,
+                    name: "Guest".into(),
+                    build: info.build,
+                    rules_hash: info.rules_hash,
+                    content: info.offer.map(|offer| offer.id),
+                    map_hash: info.map.hash,
+                    option_layout_selected: info.option_layout_selected,
+                };
+                room.join(member(1), &join).unwrap();
+                tell(&w, &FromRelay::Room(room.view(member(0))));
+            }
             host.update(host.clock + 1);
+            if !last {
+                // The old targets were invalidated, but the next key
+                // must not lose the cursor while waiting for the redraw.
+                host.key(Key::Enter, true);
+                host.key(Key::Enter, false);
+                assert!(take_sent(&w).0.is_empty());
+            }
             let frame = host.frame().0;
             if last {
                 assert!(!host.options_open);
@@ -109,6 +132,47 @@ fn host_can_repeat_keyboard_steps_and_see_a_late_storage_failure() {
             }
         }
         assert_eq!(preferences(&host), room.view(member(0)).setup.mod_options);
+    });
+}
+
+#[test]
+fn removing_a_generated_map_trims_seats_only_for_the_actual_replacement() {
+    use glasnost_ui::setup::SlotKind;
+    on_stack(|| {
+        for keep_four in [true, false] {
+            let mut c = local();
+            let install = c.install.as_mut().unwrap();
+            assert_eq!(install.maps[0].1.starts, 2);
+            if keep_four {
+                let mut next = install.maps[0].clone();
+                next.1.starts = 4;
+                next.1.label = "Four".into();
+                install.maps.push(next);
+            }
+            c.menu_press(MenuHit::Skirmish);
+            c.setup_press(SetupHit::OpenMaps);
+            press(&mut c, GenHit::Open);
+            press(&mut c, GenHit::Use);
+            c.shell.picker.query.players = 4;
+            c.refilter_maps();
+            let setup = c.shell.setup.as_mut().unwrap();
+            assert_eq!(c.map_list.entries()[setup.map].starts, 4);
+            setup.slots[2].kind = SlotKind::Ai;
+            setup.slots[3].kind = SlotKind::Ai;
+            setup.slots[1].start = Some(3);
+            c.setup_press(SetupHit::ModOptions);
+            choose(&mut c, SetupHit::OptionEdit(0, 1), false);
+            let setup = c.shell.setup.as_ref().unwrap();
+            assert_eq!(setup.map, usize::from(keep_four));
+            let expected = if keep_four {
+                SlotKind::Ai
+            } else {
+                SlotKind::Closed
+            };
+            assert_eq!(setup.slots[2].kind, expected);
+            assert_eq!(setup.slots[3].kind, expected);
+            assert_eq!(setup.slots[1].start, keep_four.then_some(3));
+        }
     });
 }
 
