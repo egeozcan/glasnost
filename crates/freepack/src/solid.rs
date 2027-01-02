@@ -418,6 +418,96 @@ impl Shape {
             Shape::Ball(c, _) => *c = *c + by,
         }
     }
+
+    fn scale_about(&mut self, origin: V, s: V) {
+        let (sx, sy, sz) = (s.0.max(1e-3), s.1.max(1e-3), s.2.max(1e-3));
+        let pt = |p: V| {
+            V(
+                origin.0 + (p.0 - origin.0) * sx,
+                origin.1 + (p.1 - origin.1) * sy,
+                origin.2 + (p.2 - origin.2) * sz,
+            )
+        };
+        match self {
+            Shape::Hull(planes) => {
+                for (n, k) in planes.iter_mut() {
+                    let m = V(n.0 / sx, n.1 / sy, n.2 / sz);
+                    let l = m.len();
+                    if l > 1e-7 {
+                        let k2 = (*k - n.dot(origin) + m.dot(origin)) / l;
+                        *n = m.times(1.0 / l);
+                        *k = k2;
+                    }
+                }
+            }
+            Shape::Cone(b, a, h, r0, r1) => {
+                let p0 = pt(*b);
+                let p1 = pt(*b + a.times(*h));
+                let d = p1 - p0;
+                let new_h = d.len();
+                let rs = ((sx * sx * (1.0 - a.0 * a.0)
+                    + sy * sy * (1.0 - a.1 * a.1)
+                    + sz * sz * (1.0 - a.2 * a.2))
+                    * 0.5)
+                    .max(1e-6)
+                    .sqrt();
+                *b = p0;
+                if new_h > 1e-6 {
+                    *a = d.times(1.0 / new_h);
+                    *h = new_h;
+                } else {
+                    *h = 1e-4;
+                }
+                *r0 *= rs;
+                *r1 *= rs;
+            }
+            Shape::Ball(c, axes) => {
+                *c = pt(*c);
+                for ax in axes.iter_mut() {
+                    *ax = V(ax.0 * sx, ax.1 * sy, ax.2 * sz);
+                }
+                // Preserve orthogonality if non-uniform scale skewed a rotated ellipsoid.
+                let e0 = axes[0].unit();
+                let l1 = axes[1].len();
+                let mut u1 = axes[1] - e0.times(axes[1].dot(e0));
+                if u1.len() > 1e-6 {
+                    u1 = u1.unit();
+                    axes[1] = u1.times(l1);
+                    let l2 = axes[2].len();
+                    let u2 = e0.cross(u1).unit();
+                    let sign = if u2.dot(axes[2]) < 0.0 { -1.0 } else { 1.0 };
+                    axes[2] = u2.times(l2 * sign);
+                }
+            }
+        }
+    }
+
+    fn rotate_about(&mut self, origin: V, axis: V, angle: f32) {
+        let k = axis.unit();
+        let (s, c) = angle.sin_cos();
+        let rot = |v: V| v.times(c) + k.cross(v).times(s) + k.times(k.dot(v) * (1.0 - c));
+        match self {
+            Shape::Hull(planes) => {
+                for (n, dist) in planes.iter_mut() {
+                    let p = n.times(*dist);
+                    let n2 = rot(*n).unit();
+                    let p2 = origin + rot(p - origin);
+                    *n = n2;
+                    *dist = n2.dot(p2);
+                }
+            }
+            Shape::Cone(b, a, ..) => {
+                *b = origin + rot(*b - origin);
+                *a = rot(*a).unit();
+            }
+            Shape::Ball(center, axes) => {
+                *center = origin + rot(*center - origin);
+                for ax in axes.iter_mut() {
+                    *ax = rot(*ax);
+                }
+            }
+        }
+    }
 }
 
 /// A model: primitives with their materials.
@@ -649,6 +739,95 @@ impl Model {
     pub fn bare(&mut self, o: &Model) -> &mut Self {
         self.firm.get_or_insert(self.parts.len());
         self.add(o)
+    }
+
+    /// Number of primitives currently in the model.
+    pub fn len(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Whether the model has no primitives.
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+
+    /// Discards primitives added after `len`.
+    pub fn truncate_parts(&mut self, len: usize) {
+        self.parts.truncate(len);
+    }
+
+    /// Bounding box of the primitives in `range`, if non-empty.
+    pub fn parts_bounds(&self, range: std::ops::Range<usize>) -> Option<(V, V)> {
+        self.parts
+            .get(range)?
+            .iter()
+            .map(|(s, _)| s.bounds())
+            .reduce(Self::join_bounds)
+    }
+
+    /// Translates the primitives in `range` by `by`.
+    pub fn shift_parts(&mut self, range: std::ops::Range<usize>, by: V) {
+        if let Some(slice) = self.parts.get_mut(range) {
+            for (s, _) in slice {
+                s.shift(by);
+            }
+        }
+    }
+
+    /// Scales the primitives in `range` about `origin` by `(s.0, s.1, s.2)`.
+    pub fn scale_parts_about(&mut self, range: std::ops::Range<usize>, origin: V, s: V) {
+        if let Some(slice) = self.parts.get_mut(range) {
+            for (shape, _) in slice {
+                shape.scale_about(origin, s);
+            }
+        }
+    }
+
+    /// Rotates the primitives in `range` about `(origin, axis)` by `angle` radians.
+    pub fn rotate_parts_about(
+        &mut self,
+        range: std::ops::Range<usize>,
+        origin: V,
+        axis: V,
+        angle: f32,
+    ) {
+        if let Some(slice) = self.parts.get_mut(range) {
+            for (shape, _) in slice {
+                shape.rotate_about(origin, axis, angle);
+            }
+        }
+    }
+
+    /// Controls emissive parts during construction power-up (`0.0` = all unlit,
+    /// `1.0` = full power). Acid vats fill upward as `power` increases.
+    pub fn power_glows(&mut self, power: f32, unlit: Mat, seed: i32) {
+        if power >= 1.0 {
+            return;
+        }
+        let p = power.clamp(0.0, 1.0);
+        for (i, (_, m)) in self.parts.iter_mut().enumerate() {
+            if !m.glow {
+                continue;
+            }
+            if let Pattern::Vat(z0, z1) = m.pattern {
+                if p <= 0.02 {
+                    *m = unlit;
+                } else {
+                    m.pattern = Pattern::Vat(z0, z0 + (z1 - z0) * p);
+                }
+                continue;
+            }
+            if p <= 0.0 {
+                *m = unlit;
+            } else {
+                // Cascade lamps on crisply without dimming their RGB, avoiding
+                // palette quantization hue shifts on emissive colours.
+                let threshold = 0.05 + 0.80 * noise(i as i32, 13, seed);
+                if p < threshold {
+                    *m = unlit;
+                }
+            }
+        }
     }
 
     /// This model with every primitive changed by `f`.

@@ -10,8 +10,8 @@ use glasnost_fmt::{hva::Hva, shp::Shp, vpl::Vpl, vxl::Vxl};
 use glasnost_freepack::buildings::{Civil, Style};
 use glasnost_freepack::solid::{Lens, Model, Picture};
 use glasnost_freepack::{
-    audio, cameo, fx, infantry, maps, pack, palette, panel, rules, speech, sprite, terrain, text,
-    units, voxels,
+    audio, buildup, cameo, fx, infantry, maps, pack, palette, panel, rules, speech, sprite,
+    terrain, text, units, voxels,
 };
 use glasnost_render::palette::{SLOT_POSITIONS, ramp};
 use glasnost_render::voxel::{self, VoxelQuirks};
@@ -201,6 +201,9 @@ fn main() {
     }
     if only.as_deref() == Some("garrisoned") {
         garrisoned_sheet(&dir);
+    }
+    if only.as_deref() == Some("buildup") {
+        buildup_sheets(&save);
     }
     if want("vehicles") {
         let v: Vec<_> = units::IDS
@@ -396,6 +399,32 @@ fn garrisoned_sheet(dir: &std::path::Path) {
         sprite::sheet_in(&pairs, 6, &blue),
     )
     .unwrap();
+}
+
+fn buildup_sheets(save: Save) {
+    // 8 sampled frames across the 20-frame buildup per role, one row per role.
+    const SAMPLES: [usize; 8] = [0, 2, 5, 8, 11, 14, 17, 19];
+    for (code, _, style, _) in rules::SIDES {
+        let frames: Vec<Picture> = std::thread::scope(|scope| {
+            let hands: Vec<_> = rules::ROLES
+                .iter()
+                .map(|&(role, _)| {
+                    scope.spawn(move || {
+                        let all = buildup::frames(style, role);
+                        SAMPLES
+                            .iter()
+                            .map(|&i| stand(&all[i], 220, 220))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            hands
+                .into_iter()
+                .flat_map(|h| h.join().expect("buildup row"))
+                .collect()
+        });
+        save(&format!("buildup-{code}"), &frames, SAMPLES.len());
+    }
 }
 
 fn effects(dir: &std::path::Path) {

@@ -10,7 +10,8 @@ use glasnost_fmt::idx::{IdxSound, IdxWriter};
 use glasnost_fmt::mix::{IndexOrder, MixWriter, WriteLayout, id_hash};
 use glasnost_fmt::wav::ima_wav;
 
-use crate::buildings::{Civil, limb};
+use crate::buildings::{Civil, Role, Style, limb};
+use crate::buildup;
 use crate::palette::Grade;
 use crate::rules::{CIVILS, SIDES};
 use crate::solid::{Lens, Model, Picture, V, glow, mat, noise};
@@ -631,13 +632,14 @@ pub fn wrecks(side: usize) -> Vec<Picture> {
     })
 }
 
-/// A building's sprites: itself, its moving parts, and its rising.
+/// A building's sprites: itself, its moving parts, and its multi-step
+/// construction animation.
 /// When `hd_scale > 1`, also renders matching `hd_scale`× sprites for
 /// [`HD_ARCHIVE`] from the exact same damage seed and models.
 fn building(
     name: &str,
     size: (i32, i32),
-    buildup: bool,
+    buildup_kind: Option<(Style, Role)>,
     hd_scale: i32,
     occupied: Option<Model>,
     model: impl Fn(f32) -> Model,
@@ -726,7 +728,7 @@ fn building(
         format!("{name}GL.SHP"),
         sprite::shp(&[at_rest.pool(mid)]),
     ));
-    let up_models: Vec<Model> = if buildup {
+    let up_models: Vec<Model> = if let Some((style, role)) = buildup_kind {
         let smoke = |veil| {
             (0..PHASES)
                 .map(|i| {
@@ -742,14 +744,7 @@ fn building(
         out.push(ar(format!("{name}AD.SHP"), sprite::shp_from(&blaze, foot)));
         let reek = |veil| fx::reek((lens.w, lens.h), &at, PHASES, seed, veil);
         layers(&reek, "D", &mut out);
-        const N: usize = 20;
-        let top = at_rest.bounds().map_or(1.0, |b| b.1.2);
-        let up: Vec<Model> = (0..N)
-            .map(|i| {
-                let t = (i + 1) as f32 / N as f32;
-                at_rest.at(V(0.0, 0.0, -top * (1.0 - t).powf(1.4)))
-            })
-            .collect();
+        let up = buildup::frames(style, role);
         out.push(ar(
             format!("{name}MK.SHP"),
             sprite::shp_shadowed(
@@ -797,7 +792,7 @@ fn building(
                 sprite::shp_from_scaled(&hparts, hfoot, hd_scale),
             ));
         }
-        if buildup && !up_models.is_empty() {
+        if buildup_kind.is_some() && !up_models.is_empty() {
             out.push(hd(
                 format!("{name}MK.SHP"),
                 sprite::shp_shadowed_scaled(
@@ -962,7 +957,7 @@ fn jobs(hd_scale: i32) -> Vec<Job> {
         add(Box::new(move || {
             let st = rules::style_of(side);
             // The guns turn as voxels of their own.
-            building(&name, role.size(), true, hd_scale, None, |t| {
+            building(&name, role.size(), Some((st, role)), hd_scale, None, |t| {
                 role.model(st, t)
             })
         }));
@@ -971,7 +966,7 @@ fn jobs(hd_scale: i32) -> Vec<Job> {
         add(Box::new(move || {
             let c: Civil = c;
             let occ = c.occupiable().then(|| c.garrisoned_model());
-            building(name, c.size(), false, hd_scale, occ, |t| c.model(t))
+            building(name, c.size(), None, hd_scale, occ, |t| c.model(t))
         }));
     }
     for s in SIDES {
@@ -2405,6 +2400,22 @@ mod tests {
             &infantry::sprite("MEWARD"),
             &infantry::sprite_scaled("MEWARD", HD_SCALE),
         );
+
+        let lens = building_lens(Role::Gun.size());
+        let hlens = lens.scaled(HD_SCALE);
+        let up = buildup::frames(Style::Kiln, Role::Gun);
+        let lo_mk = sprite::shp_shadowed(
+            up.iter().map(|m| lens.body(m)).collect(),
+            up.iter().map(|m| lens.shadow(m)).collect(),
+        );
+        let hi_mk = sprite::shp_shadowed_scaled(
+            up.iter().map(|m| hlens.body(m)).collect(),
+            up.iter().map(|m| hlens.shadow(m)).collect(),
+            HD_SCALE,
+        );
+        let parsed_mk = Shp::parse(&lo_mk).unwrap();
+        assert_eq!(parsed_mk.frames.len(), buildup::FRAMES * 2);
+        check_shp("buildup KIGUNNMK", &lo_mk, &hi_mk);
     }
 
     #[test]
@@ -2414,7 +2425,7 @@ mod tests {
             let items = building(
                 name,
                 c.size(),
-                false,
+                None,
                 HD_SCALE,
                 Some(c.garrisoned_model()),
                 |t| c.model(t),
