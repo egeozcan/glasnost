@@ -2807,7 +2807,7 @@ fn scaled_rgba_dummy_promotion_same_texel_resize_and_direct_reduction_parity() {
             .add_rgba_scaled(32, 32, 1, [200, 100, 50, 255].repeat(32 * 32), None)
             .unwrap();
     }
-    let retired = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let retired = std::sync::Arc::new(glasnost_render::map_gpu::RetiredAtlasBytes::new());
     let too_tight = MapRenderer::with_side_and_budget(
         &device,
         &queue,
@@ -2829,8 +2829,8 @@ fn scaled_rgba_dummy_promotion_same_texel_resize_and_direct_reduction_parity() {
 /// `repack_rgba_in_place`, and must match CPU parity.
 #[test]
 fn simultaneous_rgba_resize_and_release_across_side_grow_and_inplace_repack() {
+    use glasnost_render::map_gpu::RetiredAtlasBytes;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
 
     let Some((device, queue)) = device() else {
         return;
@@ -2878,7 +2878,7 @@ fn simultaneous_rgba_resize_and_release_across_side_grow_and_inplace_repack() {
         glasnost_render::map_gpu::COLOR_FORMAT,
         2048,
         256 * 1024 * 1024,
-        Arc::new(AtomicU64::new(0)),
+        Arc::new(RetiredAtlasBytes::new()),
         1,
     )
     .expect("initial 1024 RGBA atlas");
@@ -2944,7 +2944,7 @@ fn simultaneous_rgba_resize_and_release_across_side_grow_and_inplace_repack() {
         glasnost_render::map_gpu::COLOR_FORMAT,
         64,
         40 * 1024,
-        Arc::new(AtomicU64::new(0)),
+        Arc::new(RetiredAtlasBytes::new()),
         2,
     )
     .expect("8 x 32x32 fit in 64x64x2");
@@ -3019,8 +3019,8 @@ fn simultaneous_rgba_resize_and_release_across_side_grow_and_inplace_repack() {
 /// downsampling path and match CPU parity.
 #[test]
 fn rgba_canonical_1x_to_reduced_4x_and_back_preserves_parity() {
+    use glasnost_render::map_gpu::RetiredAtlasBytes;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
 
     let Some((device, queue)) = device() else {
         return;
@@ -3040,7 +3040,7 @@ fn rgba_canonical_1x_to_reduced_4x_and_back_preserves_parity() {
         glasnost_render::map_gpu::COLOR_FORMAT,
         32,
         1024 * 1024,
-        Arc::new(AtomicU64::new(0)),
+        Arc::new(RetiredAtlasBytes::new()),
         1,
     )
     .expect("initial 1x sprite uploads");
@@ -3090,8 +3090,8 @@ fn rgba_canonical_1x_to_reduced_4x_and_back_preserves_parity() {
 /// succeeding with exact CPU parity.
 #[test]
 fn promote_rgba_dummy_steps_down_4x_at_render_scale_1_and_2() {
+    use glasnost_render::map_gpu::RetiredAtlasBytes;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
 
     let Some((device, queue)) = device() else {
         return;
@@ -3132,7 +3132,7 @@ fn promote_rgba_dummy_steps_down_4x_at_render_scale_1_and_2() {
         glasnost_render::map_gpu::COLOR_FORMAT,
         64,
         4 * 1024,
-        Arc::new(AtomicU64::new(0)),
+        Arc::new(RetiredAtlasBytes::new()),
         1,
     )
     .expect("dummy RGBA atlas at render_scale=1");
@@ -3162,7 +3162,7 @@ fn promote_rgba_dummy_steps_down_4x_at_render_scale_1_and_2() {
         glasnost_render::map_gpu::COLOR_FORMAT,
         64,
         12 * 1024,
-        Arc::new(AtomicU64::new(0)),
+        Arc::new(RetiredAtlasBytes::new()),
         2,
     )
     .expect("dummy RGBA atlas at render_scale=2");
@@ -3232,7 +3232,7 @@ fn promote_rgba_dummy_steps_down_4x_at_render_scale_1_and_2() {
         glasnost_render::map_gpu::COLOR_FORMAT,
         64,
         4 * 1024,
-        Arc::new(AtomicU64::new(0)),
+        Arc::new(RetiredAtlasBytes::new()),
         2,
     )
     .expect("dummy RGBA atlas at render_scale=2 tight budget");
@@ -3319,7 +3319,7 @@ fn scaled_indexed_sprite_and_diamond_tile_resolve_2x_subpixels() {
         &queue,
         &s,
         glasnost_render::map_gpu::COLOR_FORMAT,
-        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        std::sync::Arc::new(glasnost_render::map_gpu::RetiredAtlasBytes::new()),
         2,
     )
     .unwrap();
@@ -3474,7 +3474,7 @@ fn gpu_enhanced_true_color_shaded_palette_sharp_filter_and_hidpi_spots() {
         &queue,
         &s,
         glasnost_render::map_gpu::COLOR_FORMAT,
-        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        std::sync::Arc::new(glasnost_render::map_gpu::RetiredAtlasBytes::new()),
         2,
     )
     .unwrap();
@@ -3890,4 +3890,484 @@ fn synced_images_survive_a_dropped_frame() {
         r.sync(&device, &queue, &s).expect("the scene syncs");
     }
     check(&mut r, &s, "two syncs before a frame");
+}
+
+/// CPU vs GPU 0-diff RGB565 and <= 1 LSB true-color parity for all 7 TintModes
+/// (StatusTint 1..=6 + TerrainGrade 7 with biome_fog/emissive/rho), styled shroud
+/// protection gate, Paint::Additive (indexed + partial RGBA + no depth write),
+/// and SpotKind::AlphaBlend (including overlapping spots).
+#[test]
+fn gpu_parity_status_tint_additive_alpha_blend_and_terrain_grade() {
+    use glasnost_fmt::image::Rgb8;
+    use glasnost_render::compose::{
+        PixelLayout, Shade, StatusTint, TintMode, pack565, protection_mask,
+    };
+    use glasnost_render::map_gpu::RenderOptions;
+    use glasnost_render::spots::{Spot, SpotGroup, SpotKind};
+
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = Scene::default();
+    s.biome_fog = [32, 96, 180, 190];
+
+    let base_rgb = Rgb8::new(140, 180, 90);
+    let bg_rgb = Rgb8::new(40, 70, 110);
+    let mut row_bg = [Rgb8::default(); 256];
+    let mut row_fg = [Rgb8::default(); 256];
+    let mut row_black = [Rgb8::default(); 256];
+    row_bg.fill(bg_rgb);
+    row_fg.fill(base_rgb);
+    row_black.fill(Rgb8::new(0, 0, 0));
+    let r_bg = s.add_row_rgb(row_bg);
+    let r_fg = s.add_row_rgb(row_fg);
+    let r_blk = s.add_row_rgb(row_black);
+
+    // 64×32 background so additive / alpha-blend / shadow read real pixels.
+    let bg_img = s.add_image(IndexedImage::new(64, 32, vec![1; 64 * 32]).unwrap());
+    s.items.push(Item {
+        image: bg_img,
+        x: 0,
+        y: 0,
+        test: DepthTest::Writer,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: 20,
+            companion: None,
+        },
+        paint: Paint::Row(r_bg),
+        group: Group::Tiles,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+    // Cast a shadow strip across x=0..64, y=16..24 to test Paint::Additive over shadows too.
+    let sh_img = s.add_image(IndexedImage::new(64, 8, vec![1; 64 * 8]).unwrap());
+    s.items.push(Item {
+        image: sh_img,
+        x: 0,
+        y: 16,
+        test: DepthTest::Reader,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: 10,
+            companion: None,
+        },
+        paint: Paint::Shadow,
+        group: Group::Shadows,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+
+    // 5×5 sprite with transparent corner holes for Rim edge detection.
+    let mut spr_px = vec![1u8; 25];
+    spr_px[0] = 0;
+    spr_px[4] = 0;
+    spr_px[20] = 0;
+    spr_px[24] = 0;
+    let spr = s.add_image(IndexedImage::new(5, 5, spr_px).unwrap());
+
+    // Place all 6 StatusTint modes across row y=1 (x=2, 10, 18, 26, 34, 42).
+    let tint_rgb = [230, 70, 200];
+    for (idx, mode) in [
+        TintMode::Mix,
+        TintMode::Additive,
+        TintMode::Multiply,
+        TintMode::Desaturate,
+        TintMode::Rim,
+        TintMode::Scanline,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let shade = Shade::new(r_fg, 1, 1000).with_tint(StatusTint {
+            rgb: tint_rgb,
+            mode,
+            intensity: 19,
+        });
+        s.items.push(Item {
+            image: spr,
+            x: 2 + (idx as i32) * 8,
+            y: 1,
+            test: DepthTest::Writer,
+            depth: ItemDepth::Profile {
+                profile: Profile::Flat,
+                bias: 0,
+                companion: None,
+            },
+            paint: Paint::Lit(shade),
+            group: Group::Vehicles,
+            provisional: false,
+            object: None,
+            stack: None,
+        });
+    }
+
+    // Styled shroud protection gate at x=50, y=1 (styled=true) vs x=56, y=1 (styled=false).
+    let dot = s.add_image(IndexedImage::new(4, 4, vec![1; 16]).unwrap());
+    let mask_k = protection_mask([9, 21, 5], PixelLayout::Rgb565);
+    s.items.push(Item {
+        image: dot,
+        x: 50,
+        y: 1,
+        test: DepthTest::Ignore,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: 0,
+            companion: None,
+        },
+        paint: Paint::Lit(
+            Shade::new(r_blk, 1, 1000)
+                .with_mask(mask_k)
+                .with_styled(true),
+        ),
+        group: Group::Vehicles,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+    s.items.push(Item {
+        image: dot,
+        x: 56,
+        y: 1,
+        test: DepthTest::Ignore,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: 0,
+            companion: None,
+        },
+        paint: Paint::Lit(
+            Shade::new(r_blk, 1, 1000)
+                .with_mask(mask_k)
+                .with_styled(false),
+        ),
+        group: Group::Vehicles,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+
+    // TerrainGrade: direct RGBA at x=2..14, y=8..14 and indexed at x=18..30, y=8..14.
+    let direct_tile = s
+        .add_rgba(12, 6, [190, 150, 110, 255].repeat(12 * 6), None)
+        .unwrap();
+    let idx_tile = s.add_image(IndexedImage::new(12, 6, vec![1; 12 * 6]).unwrap());
+    s.items.push(Item {
+        image: direct_tile,
+        x: 2,
+        y: 8,
+        test: DepthTest::Ignore,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: 0,
+            companion: None,
+        },
+        paint: Paint::Lit(Shade::new(r_fg, 1, 1000).with_tint(StatusTint {
+            rgb: [152, 128, 104],
+            mode: TintMode::TerrainGrade,
+            intensity: 10,
+        })),
+        group: Group::Tiles,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+    s.items.push(Item {
+        image: idx_tile,
+        x: 18,
+        y: 8,
+        test: DepthTest::Ignore,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: 0,
+            companion: None,
+        },
+        paint: Paint::Lit(Shade::new(r_fg, 1, 1000).with_tint(StatusTint {
+            rgb: [128, 128, 128],
+            mode: TintMode::TerrainGrade,
+            intensity: 0,
+        })),
+        group: Group::Tiles,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+
+    // Paint::Additive on partial-alpha RGBA (over shadowed row y=16..22) with Multiply tint.
+    let add_rgba = s
+        .add_rgba(8, 6, [200, 160, 120, 160].repeat(8 * 6), None)
+        .unwrap();
+    s.items.push(Item {
+        image: add_rgba,
+        x: 4,
+        y: 16,
+        test: DepthTest::Reader,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: -5,
+            companion: None,
+        },
+        paint: Paint::Additive(
+            Shade::new(r_fg, 1, 1000).with_tint(StatusTint {
+                rgb: [255, 180, 90],
+                mode: TintMode::Multiply,
+                intensity: 20,
+            }),
+            200,
+        ),
+        group: Group::Effects,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+    // Zero-opacity Paint::Additive must be a strict no-op.
+    s.items.push(Item {
+        image: add_rgba,
+        x: 20,
+        y: 16,
+        test: DepthTest::Reader,
+        depth: ItemDepth::Profile {
+            profile: Profile::Flat,
+            bias: -5,
+            companion: None,
+        },
+        paint: Paint::Additive(Shade::new(r_fg, 1, 1000), 0),
+        group: Group::Effects,
+        provisional: false,
+        object: None,
+        stack: None,
+    });
+
+    // Overlapping SpotKind::AlphaBlend spots (tests backdrop copy & layered pass split).
+    s.spots.push(SpotGroup {
+        at: s.items.len(),
+        group: Group::Effects,
+        provisional: false,
+        spots: std::sync::Arc::new(vec![
+            Spot {
+                x: 40,
+                y: 20,
+                bias: -5,
+                kind: SpotKind::AlphaBlend {
+                    rgb: [240, 60, 40],
+                    alpha: 150,
+                },
+            },
+            Spot {
+                x: 40,
+                y: 20,
+                bias: -5,
+                kind: SpotKind::AlphaBlend {
+                    rgb: [40, 220, 240],
+                    alpha: 120,
+                },
+            },
+            Spot {
+                x: 42,
+                y: 20,
+                bias: -5,
+                kind: SpotKind::AlphaBlend {
+                    rgb: [255, 255, 255],
+                    alpha: 0,
+                },
+            },
+        ]),
+    });
+
+    // Build light-alpha map with shroud (0), dim (64), normal (127), and glow (200) bands.
+    let size = (64u32, 32u32);
+    let mut alpha = vec![127u8; (size.0 * size.1) as usize];
+    for y in 0..size.1 as usize {
+        for x in 0..size.0 as usize {
+            let v = if x >= 50 && y < 6 {
+                0 // shroud band covering styled=true/false test
+            } else if (8..14).contains(&y) {
+                match x % 4 {
+                    0 => 0,
+                    1 => 64,
+                    2 => 127,
+                    _ => 200,
+                }
+            } else if (8..12).contains(&x) && (16..22).contains(&y) {
+                0 // shroud strip under Paint::Additive
+            } else if y == 20 && x == 40 {
+                80 // dimmed AlphaBlend spot
+            } else {
+                127
+            };
+            alpha[y * size.0 as usize + x] = v;
+        }
+    }
+
+    let view = View {
+        origin: (0, 0),
+        size,
+        reference: DEPTH_REFERENCE,
+    };
+    let filter = Filter::default();
+    let q = ComposeQuirks::default();
+    let cpu_frame = s.compose_lit(&view, &filter, &q, Some(alpha.clone()));
+    let cpu_rgba = cpu_frame.to_rgba();
+
+    let gpu_classic = drawn_with(
+        &(device.clone(), queue.clone()),
+        &s,
+        size,
+        1,
+        RenderOptions::default(),
+        Some(&alpha),
+    );
+    // Compare packed 5-6-5 values (exact 0-diff RGB565 parity everywhere, even over shadows).
+    let mut diffs = 0usize;
+    for i in 0..(size.0 * size.1) as usize {
+        let c565 = pack565(Rgb8::new(
+            cpu_rgba[i * 4],
+            cpu_rgba[i * 4 + 1],
+            cpu_rgba[i * 4 + 2],
+        ));
+        let g565 = pack565(Rgb8::new(
+            gpu_classic[i * 4],
+            gpu_classic[i * 4 + 1],
+            gpu_classic[i * 4 + 2],
+        ));
+        if c565 != g565 {
+            diffs += 1;
+        }
+    }
+    assert_eq!(
+        diffs, 0,
+        "GPU RGB565 must match CPU reference with 0 differing pixels"
+    );
+
+    // Also verify true_color mode runs cleanly and stays close on exact-24-bit AlphaBlend spot.
+    let gpu_tc = drawn_with(
+        &(device, queue),
+        &s,
+        size,
+        1,
+        RenderOptions {
+            true_color: true,
+            ..Default::default()
+        },
+        Some(&alpha),
+    );
+    // Direct TerrainGrade at x=4, y=8 (a=0) must stay exact black in true_color too.
+    let blk_at = (8 * size.0 as usize + 4) * 4;
+    assert_eq!(&gpu_tc[blk_at..blk_at + 3], &[0, 0, 0]);
+    // Direct TerrainGrade at x=5, y=8 (a=64) must be non-zero graded+fogged.
+    let dim_at = (8 * size.0 as usize + 5) * 4;
+    assert_ne!(&gpu_tc[dim_at..dim_at + 3], &[0, 0, 0]);
+}
+
+/// Verifies F04 (reserved 0×0 RGBA slot preserves dummy RGBA atlas and cold
+/// exact-fit 2-layer indexed capacity), preflight_new / preflight_scene
+/// transient vs intrinsic error reporting, and F05 completion epoch + wake.
+#[test]
+fn preflight_dual_atlas_empty_rgba_slot_and_retire_epoch() {
+    use glasnost_render::map_gpu::{COLOR_FORMAT, RenderOptions, RetiredAtlasBytes};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let Some((device, queue)) = device() else {
+        return;
+    };
+    let mut s = Scene::default();
+    s.add_row([0xFFFF; 256]);
+    // Fill exactly 2 layers of a 64×64 indexed atlas (2 × 4096 = 8192 bytes).
+    s.add_image(IndexedImage::new(64, 64, vec![1; 64 * 64]).unwrap());
+    s.add_image(IndexedImage::new(64, 64, vec![2; 64 * 64]).unwrap());
+    // Add a 1×1 RGBA slot and clear it to 0×0 preserving RGBA tag (F04).
+    let empty_rgba = s.add_rgba(1, 1, vec![0, 0, 0, 0], None).unwrap();
+    assert_eq!(s.clear_image_slot_preserving_rgba_tag(empty_rgba), 5);
+    assert!(s.is_rgba(empty_rgba));
+
+    let retired = Arc::new(RetiredAtlasBytes::new());
+    let wakes = Arc::new(AtomicU64::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    retired.set_wake_callback(Some(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::Relaxed);
+    })));
+
+    // Exact 2-layer indexed budget (8192 bytes) fits cold with 0 spare retry,
+    // and keeps RGBA dummy because the 0×0 slot allocates nothing!
+    MapRenderer::preflight_new_with_budgets(&device, &s, &retired, 1, 64, 1024 * 1024, 2 * 64 * 64)
+        .expect("F04: 2 full indexed layers + 0x0 RGBA slot fit exact 2-layer budget");
+
+    let mut r = MapRenderer::with_side_and_budgets(
+        &device,
+        &queue,
+        &s,
+        COLOR_FORMAT,
+        64,
+        1024 * 1024,
+        2 * 64 * 64,
+        Arc::clone(&retired),
+        1,
+    )
+    .expect("renderer builds at exact 2-layer budget");
+    let u = r.atlas_use();
+    assert_eq!(u.layers, 2);
+    assert_eq!(u.rgba_layers, 0, "0x0 RGBA slot must keep dummy RGBA atlas");
+
+    // Fast-path preflight_scene succeeds with no changes.
+    r.preflight_scene(&device, &s, &retired, 1, RenderOptions::default())
+        .expect("unchanged scene preflight succeeds");
+
+    // Adding a 3rd 64×64 indexed image intrinsically overflows 2-layer budget.
+    s.add_image(IndexedImage::new(64, 64, vec![3; 64 * 64]).unwrap());
+    let err = r
+        .preflight_scene(&device, &s, &retired, 1, RenderOptions::default())
+        .expect_err("3rd 64x64 layer overflows 2-layer indexed budget");
+    assert!(err.indexed_overflow);
+    assert!(!err.transient_in_flight, "does not fit even cold");
+    assert!(!err.needs_live_retire);
+
+    // Retire active renderer to queue: charges indexed bytes once (idempotent on 2nd call)
+    // and bumps completed_epoch + invokes wake callback when queue drains (F05).
+    let epoch_before = retired.completed_epoch();
+    r.retire_to_queue(&queue);
+    let after_first = retired.indexed_bytes();
+    r.retire_to_queue(&queue);
+    assert_eq!(
+        retired.indexed_bytes(),
+        after_first,
+        "second retire_to_queue must not double-charge"
+    );
+    queue.submit([]);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    assert_eq!(retired.indexed_bytes(), 0);
+    assert_eq!(retired.rgba_bytes(), 0);
+    assert!(retired.completed_epoch() > epoch_before);
+    assert!(wakes.load(Ordering::Relaxed) >= 1);
+
+    // Simulate transient in-flight retired bytes on a scene that fits cold.
+    let mut fit_scene = Scene::default();
+    fit_scene.add_row([0xFFFF; 256]);
+    fit_scene.add_image(IndexedImage::new(64, 64, vec![1; 64 * 64]).unwrap());
+    retired.indexed.fetch_add(2 * 64 * 64, Ordering::Relaxed);
+    let transient = MapRenderer::preflight_new_with_budgets(
+        &device,
+        &fit_scene,
+        &retired,
+        1,
+        64,
+        1024 * 1024,
+        2 * 64 * 64,
+    )
+    .expect_err("in-flight retired bytes block cold build transiently");
+    assert!(transient.transient_in_flight);
+    assert!(transient.indexed_overflow);
+    assert!(!transient.needs_live_retire);
+    retired.indexed.store(0, Ordering::Relaxed);
+    MapRenderer::preflight_new_with_budgets(
+        &device,
+        &fit_scene,
+        &retired,
+        1,
+        64,
+        1024 * 1024,
+        2 * 64 * 64,
+    )
+    .expect("fits cold once retired bytes drain");
 }

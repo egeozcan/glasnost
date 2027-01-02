@@ -653,7 +653,6 @@ fn scaled_render_preserves_legacy_invariance_and_resolves_hd_subpixels() {
 #[test]
 fn wide_rgba_sprite_over_1024_px_and_inplace_repack_under_tight_budget() {
     use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
 
     let Some(gpu::SharedDevice { device, queue, .. }) = device() else {
         return;
@@ -699,7 +698,7 @@ fn wide_rgba_sprite_over_1024_px_and_inplace_repack_under_tight_budget() {
     // Test tight RGBA budget: 64×64×2 = 32 KiB atlas, budget = 40 KiB (cannot grow to 4 layers = 64 KiB!).
     // Adding several 2× (32×32) HD sprites forces in-place repack by stepping them down to 1× (16×16).
     let mut s2 = with_rows();
-    let retired = Arc::new(AtomicU64::new(0));
+    let retired = Arc::new(glasnost_render::map_gpu::RetiredAtlasBytes::new());
     let mut r2 = MapRenderer::with_side_and_budget(
         &device,
         &queue,
@@ -742,8 +741,8 @@ fn wide_rgba_sprite_over_1024_px_and_inplace_repack_under_tight_budget() {
 /// center texel `(1,1)`), NOT chained `3 -> 2 -> 1`, matching CPU exactly.
 #[test]
 fn reduced_3x_sprite_retargets_directly_from_canonical_on_scale_drop() {
+    use glasnost_render::map_gpu::RetiredAtlasBytes;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
 
     let Some(gpu::SharedDevice { device, queue, .. }) = device() else {
         return;
@@ -820,7 +819,7 @@ fn reduced_3x_sprite_retargets_directly_from_canonical_on_scale_drop() {
         COLOR_FORMAT,
         64,
         40 * 1024,
-        Arc::new(AtomicU64::new(0)),
+        Arc::new(RetiredAtlasBytes::new()),
         2,
     )
     .expect("3x sprites fit reduced at 2x");
@@ -878,7 +877,7 @@ fn reduced_3x_sprite_retargets_directly_from_canonical_on_scale_drop() {
         COLOR_FORMAT,
         32,
         1024 * 1024,
-        Arc::new(AtomicU64::new(0)),
+        Arc::new(RetiredAtlasBytes::new()),
         2,
     )
     .expect("small side forces 3x->2x");
@@ -910,13 +909,14 @@ fn reduced_3x_sprite_retargets_directly_from_canonical_on_scale_drop() {
 /// drains `retired_bytes` back to `0` once the queue finishes submitted work.
 #[test]
 fn dropped_encoder_inplace_repack_parity_and_retire_drains_bytes() {
+    use glasnost_render::map_gpu::RetiredAtlasBytes;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::Ordering;
 
     let Some(gpu::SharedDevice { device, queue, .. }) = device() else {
         return;
     };
-    let retired = Arc::new(AtomicU64::new(0));
+    let retired = Arc::new(RetiredAtlasBytes::new());
     let mut s = with_rows();
     for k in 0..4u32 {
         let mut rgba = vec![0u8; 32 * 32 * 4];
@@ -1019,30 +1019,52 @@ fn dropped_encoder_inplace_repack_parity_and_retire_drains_bytes() {
     let cpu = cpu_picture(&s, &q);
     assert_agree(&cpu, &gpu, "dropped encoder + in-place repack");
 
-    // Retire active RGBA atlas bytes to queue and verify drain to 0 after
-    // queue submission + device poll.
-    let expected_retired = 64u64 * 64 * 2 * 4;
+    // Retire active RGBA + indexed atlas bytes to queue and verify drain to 0
+    // after queue submission + device poll.
+    let expected_retired_rgba = 64u64 * 64 * 2 * 4;
+    let expected_retired_indexed = u64::from(r.atlas_use().side)
+        * u64::from(r.atlas_use().side)
+        * u64::from(r.atlas_use().layers);
     assert_eq!(r.atlas_use().rgba_side, 64);
     assert_eq!(r.atlas_use().rgba_layers, 2);
+    let epoch_before = retired.completed_epoch();
     r.retire_to_queue(&queue);
     assert_eq!(r.atlas_use().rgba_side, 0, "retire marks rgba_dummy");
     assert_eq!(r.atlas_use().rgba_layers, 0, "retire clears rgba_layers");
-    let before_poll = retired.load(Ordering::Relaxed);
+    assert_eq!(r.atlas_use().layers, 0, "retire clears indexed layers");
+    let before_poll_rgba = retired.rgba_bytes();
     assert!(
-        before_poll == expected_retired || before_poll == 0,
-        "retired bytes must equal {expected_retired} (or 0 if already polled), got {before_poll}"
+        before_poll_rgba == expected_retired_rgba || before_poll_rgba == 0,
+        "retired RGBA bytes must equal {expected_retired_rgba} (or 0 if already polled), got {before_poll_rgba}"
+    );
+    let before_poll_indexed = retired.indexed_bytes();
+    assert!(
+        before_poll_indexed == expected_retired_indexed || before_poll_indexed == 0,
+        "retired indexed bytes must equal {expected_retired_indexed} (or 0 if already polled), got {before_poll_indexed}"
     );
     queue.submit([]);
     device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     assert_eq!(
-        retired.load(Ordering::Relaxed),
+        retired.rgba_bytes(),
         0,
-        "retired_bytes must drain back to 0 after queue completion"
+        "retired RGBA bytes must drain back to 0 after queue completion"
+    );
+    assert_eq!(
+        retired.indexed_bytes(),
+        0,
+        "retired indexed bytes must drain back to 0 after queue completion"
+    );
+    assert!(
+        retired.completed_epoch() > epoch_before,
+        "completed_epoch must advance after queue completion"
     );
 
     // A fresh renderer constructed with non-zero in-flight retired bytes must
     // include them in `initial_bytes` / `peak_bytes`.
-    let inflight = Arc::new(AtomicU64::new(expected_retired));
+    let inflight = Arc::new(RetiredAtlasBytes::new());
+    inflight
+        .rgba
+        .store(expected_retired_rgba, Ordering::Relaxed);
     let fresh = MapRenderer::with_side_and_budget(
         &device,
         &queue,
@@ -1055,7 +1077,7 @@ fn dropped_encoder_inplace_repack_parity_and_retire_drains_bytes() {
     )
     .unwrap();
     assert!(
-        fresh.atlas_use().peak_bytes >= fresh.atlas_use().allocated_bytes + expected_retired,
+        fresh.atlas_use().peak_bytes >= fresh.atlas_use().allocated_bytes + expected_retired_rgba,
         "initial peak_bytes must include in-flight retired bytes"
     );
 }

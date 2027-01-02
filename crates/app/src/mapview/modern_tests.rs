@@ -123,6 +123,8 @@ fn unit(kind: Kind) -> Mobile {
         turret_index: None,
         walk: Default::default(),
         deck: false,
+        allow_custom_model: true,
+        anim_pose: None,
     }
 }
 
@@ -217,6 +219,259 @@ fn sheets_follow_the_animation_and_use_only_their_own_range() {
                     draw(frame, &mut scene);
                 }
                 assert_eq!(scene.images.len(), n);
+            },
+        );
+    }
+}
+
+/// spec: S-0107 claim 19, S-0102 F6. Cache pressure must leave a body
+/// at the admitted frame's own position, with the original shadow.
+#[test]
+fn required_sprite_steps_down_then_uses_stock_placement_and_culling() {
+    let (import, catalogue, mut assets) = context();
+    let mut png = Cursor::new(Vec::new());
+    RgbaImage::from_pixel(16, 16, image::Rgba([70, 50, 20, 255]))
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    let warnings = install(
+        &import,
+        &mut assets,
+        json!({"version":2,"entries":[{"sprite":"MANX.shp","file":"grid.png",
+            "columns":2,"rows":2,"scale":4,"offset":[8,0]}]}),
+        &[("grid.png", png.get_ref())],
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let inputs = Inputs {
+        map: &glasnost_sim::testkit::empty_map(12),
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &PaletteState::at_program_start(None, None, PaletteQuirks::default()),
+        assets: &assets,
+        options: &Options::default(),
+        rules: None,
+        cells: None,
+    };
+    let (mut built, mut painter) = build_parts(&inputs, true);
+    // Exactly enough for three 2-by-2 cells at 4x, 2x and 1x.
+    let cap = 5 * 4 * (16 + 4 + 1);
+    painter.frames_for_test().set_cpu_cap(cap);
+    let mut m = unit(Kind::Infantry);
+    let (x, y) = project_lifted(m.pos.0, m.pos.1, 0);
+    let mut draw = |frame, view, scene: &mut Scene| {
+        m.infantry = Some(InfantryFrame {
+            start: frame,
+            count: 1,
+            multiplier: 0,
+            stage: 0,
+        });
+        painter
+            .mobiles_in_view(&inputs, scene, std::iter::once((&m, view)))
+            .0
+            .remove(0)
+            .items
+    };
+    let scene = &mut built.scene;
+    let view = |at: i32| Some([at.into(), y.into(), (at + 1).into(), (y + 1).into()]);
+    // A cold, affordable offscreen cell must leave the entire budget for 0..3.
+    let culled = draw(3, view(x), scene);
+    assert_eq!(culled.len(), 1);
+    assert_eq!(culled[0].paint, Paint::Shadow);
+    for _ in 0..2 {
+        for (frame, density) in [4, 2, 1, 0].into_iter().enumerate() {
+            let items = draw(frame as i32, None, scene);
+            let body = items.iter().find(|i| i.group == Group::Infantry).unwrap();
+            let shadow = items.iter().find(|i| i.paint == Paint::Shadow).unwrap();
+            assert!(!scene.is_rgba(shadow.image));
+            assert_eq!(
+                scene.images[shadow.image as usize].pixels()[0],
+                frame as u8 + 21
+            );
+            let alpha = scene.images[body.image as usize].pixels()[0];
+            if density == 0 {
+                assert!(!scene.is_rgba(body.image));
+                assert_eq!((body.x, body.y, alpha), (x - 1, y - 1, 4));
+            } else {
+                assert!(scene.is_rgba(body.image));
+                assert_eq!(scene.image_scale(body.image), density);
+                assert_eq!((body.x, body.y, alpha), (x + 7, y - 1, 255));
+            }
+        }
+    }
+    // Even the cheapest resident replacement still hides the original.
+    for frame in 0..3 {
+        let items = draw(frame, view(x), scene);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].paint, Paint::Shadow);
+    }
+    // The full cache forces frame 3 back to the independently visible SHP.
+    let items = draw(3, view(x), scene);
+    let body = items.iter().find(|i| i.group == Group::Infantry).unwrap();
+    assert!(!scene.is_rgba(body.image));
+    assert_eq!((body.x, body.y), (x - 1, y - 1));
+    assert_eq!(scene.images[body.image as usize].pixels()[0], 4);
+    assert!(items.iter().any(|i| i.paint == Paint::Shadow));
+    // Here the sheet would be visible, but the stock rectangle is outside.
+    assert!(draw(3, view(x + 8), scene).is_empty());
+    assert_eq!(painter.frames_for_test().cpu_bytes(), cap);
+    assert_eq!(painter.frames_for_test().len(), 3);
+}
+
+/// spec: S-0517 claim 4, S-0109 claims 26, 28 and 29. Resume an unlinked
+/// playback with a fresh painter so each case controls the sheet cache and SHP.
+fn with_shadowless_deploy(
+    configure: impl FnOnce(&mut Assets),
+    warm_cell: Option<u32>,
+    check: impl FnOnce(&mut super::live::Live, &Inputs<'_>, &mut Scene, u32, (i32, i32)),
+) {
+    use glasnost_sim::econ::inplace::Form;
+    super::live_tests::with_deployers(
+        1,
+        false,
+        |_, _| {},
+        |seed, inputs, _, ids| {
+            let mut assets = inputs.assets.clone();
+            configure(&mut assets);
+            let inputs = Inputs {
+                assets: &assets,
+                ..*inputs
+            };
+            let (mut built, mut painter) = build_parts(&inputs, true);
+            if let Some(cell) = warm_cell {
+                let frames = painter.frames_for_test();
+                let sheet = &assets.modern.sprites[b"FOLDX.SHP".as_slice()];
+                frames.set_cpu_cap(2 * 2 * 5);
+                frames
+                    .try_get_sprite(&mut built.scene, sheet, cell, 1)
+                    .unwrap();
+                assert_eq!(frames.cpu_bytes(), 2 * 2 * 5);
+            }
+            let mut live = super::live::Live::new(
+                &inputs,
+                &mut built,
+                painter,
+                (
+                    seed.world.clone(),
+                    seed.rules.clone(),
+                    seed.setup.clone(),
+                    Vec::new(),
+                ),
+            );
+            let id = ids[0];
+            let pos = live.world.obj(id).unwrap().pos;
+            live.world.obj_mut(id).unwrap().econ.deploy.form = Form::Deploying { since: 0 };
+            glasnost_sim::combat::effects::anim(&mut live.world, "FOLDX", pos);
+            live.resume();
+            let hash = glasnost_sim::save::state_hash(&live.world);
+            check(
+                &mut live,
+                &inputs,
+                &mut built.scene,
+                super::live::sim_code(id),
+                project_lifted(pos.x, pos.y, pos.z),
+            );
+            assert_eq!(glasnost_sim::save::state_hash(&live.world), hash);
+        },
+    );
+}
+
+fn custom_vehicle_drawn(scene: &Scene, code: u32) -> bool {
+    scene
+        .items
+        .iter()
+        .any(|i| i.object == Some(code) && i.group == Group::Vehicles && scene.is_rgba(i.image))
+}
+
+/// spec: S-0102 F6, S-0109 claims 10 and 26. Only the stock colour pixel
+/// is in view. A resident replacement displaces it even when the cache is full.
+#[test]
+fn resumed_deploy_uses_the_drawable_sprite_at_its_own_offset() {
+    for warm_cell in [0, 1] {
+        with_shadowless_deploy(
+            |assets| {
+                let pixels = RgbaImage::from_pixel(8, 2, image::Rgba([1, 2, 3, 255]));
+                let sheet = crate::art::EffectGrid::new("fold.png".into(), 4, 1, [80, 0], 1)
+                    .with_decoded(Arc::new(pixels), 1)
+                    .unwrap();
+                assets.modern.sprites.insert(b"FOLDX.SHP".to_vec(), sheet);
+            },
+            Some(warm_cell),
+            |live, inputs, scene, code, (x, y)| {
+                // FOLDX has YDrawOffset=100. Keep the vehicle in view too.
+                live.battlefield = Some(((x - 32, y - 32), (64, 144)));
+                live.keep_all_objects = true;
+                live.redraw(inputs, scene);
+                assert_eq!(live.deploy_work.emission_checks, 1);
+                assert_eq!(live.counts.anims_drawn, 1);
+                let effect = scene
+                    .items
+                    .iter()
+                    .find(|i| i.group == Group::Effects)
+                    .unwrap();
+                let resident = warm_cell == 0;
+                assert_eq!(scene.is_rgba(effect.image), resident);
+                assert_eq!(
+                    (effect.x, effect.y),
+                    (x - 1 + if resident { 80 } else { 0 }, y + 99)
+                );
+                assert_ne!(scene.images[effect.image as usize].pixels()[0], 0);
+                assert_eq!(custom_vehicle_drawn(scene, code), resident);
+            },
+        );
+    }
+}
+
+/// spec: S-0109 claims 10 and 26. A 320×240 clip exceeds one redraw's
+/// scan budget. Each one-pixel pan starts a new query at indexed 1×.
+#[test]
+fn resumed_deploy_keeps_the_pose_while_indexed_coverage_is_pending() {
+    use glasnost_fmt::{
+        image::IndexedImage,
+        shp::{ShpWriter, WriteFrame},
+    };
+    for last_opaque in [false, true] {
+        with_shadowless_deploy(
+            |assets| {
+                let mut pixels = vec![0; 512 * 512];
+                // The last sample after panning three pixels, including the
+                // animation's 100-pixel vertical draw shift.
+                pixels[(256 + 120 - 100 - 1) * 512 + (256 + 160 + 3 - 1)] = u8::from(last_opaque);
+                let shp = ShpWriter {
+                    width: 512,
+                    height: 512,
+                    frames: (0..4)
+                        .map(|_| WriteFrame {
+                            x: 0,
+                            y: 0,
+                            image: IndexedImage::new(512, 512, pixels.clone()).unwrap(),
+                            compression: 1,
+                        })
+                        .collect(),
+                };
+                assets.insert(b"foldx.shp", shp.write());
+            },
+            None,
+            |live, inputs, scene, code, (x, y)| {
+                assert!(!inputs.options.xbrz_upscale);
+                for dx in 0..=3 {
+                    live.battlefield = Some(((x - 160 + dx, y - 120), (320, 240)));
+                    live.redraw(inputs, scene);
+                    assert_eq!(live.deploy_work.emission_checks, 1);
+                    let effect = scene
+                        .items
+                        .iter()
+                        .find(|i| i.group == Group::Effects)
+                        .unwrap();
+                    assert!(!scene.is_rgba(effect.image));
+                    assert_eq!(scene.image_scale(effect.image), 1);
+                    assert!(live.has_pending_redraw());
+                    assert!(custom_vehicle_drawn(scene, code));
+                }
+                // A stable clip finishes on the next pass and reuses the result.
+                for _ in 0..2 {
+                    live.redraw(inputs, scene);
+                    assert!(!live.has_pending_redraw());
+                    assert_eq!(custom_vehicle_drawn(scene, code), !last_opaque);
+                }
             },
         );
     }

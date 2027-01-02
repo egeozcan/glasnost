@@ -32,4 +32,5 @@ pub mod timer;
 pub mod upscale;
 pub mod voxel;
 
+pub use compose::{Paint, Shade, StatusTint, TintMode};
 pub use wgpu;

@@ -12,6 +12,7 @@ pub use glasnost_lua::SOURCE_LIMIT;
 use glasnost_map::Theater;
 pub use lua::check_script;
 pub use palette::Palette;
+pub use writer::{PreviewRole, PreviewRoles};
 
 /// Minimum supported public Lua contract, independent of AI scripts and saved games.
 pub const VERSION: i32 = 1;
@@ -129,6 +130,61 @@ impl Recipe {
     }
 }
 
+/// Validated lowercase slug identifying a custom biome (1-48 ASCII lowercase
+/// letters, digits, dots, underscores or hyphens starting with a letter or digit).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BiomeSlug(String);
+
+impl BiomeSlug {
+    /// Parse and validate a biome slug.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let bytes = raw.as_bytes();
+        if !(1..=48).contains(&bytes.len())
+            || !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+            || !bytes[1..].iter().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+            })
+        {
+            return Err(
+                "biome slug must use 1-48 lowercase letters, digits, dots, underscores or hyphens starting with a letter or digit"
+                    .into(),
+            );
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Borrow the validated slug string.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<str> for BiomeSlug {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for BiomeSlug {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Complete result of running a map generator, keeping presentation-only biome
+/// metadata strictly separate from the deterministic `.map` bytes.
+#[derive(Clone, Debug)]
+pub struct GeneratedMap {
+    /// Encoded `.map` file bytes (100% independent of `biome` and `logs`).
+    pub bytes: Vec<u8>,
+    /// Local picker metadata only. Never encoded into the map or shared layout.
+    pub preview_roles: PreviewRoles,
+    /// Bounded developer log lines emitted via `map.log(...)`.
+    pub logs: Vec<String>,
+    /// Optional presentation-only biome slug declared via `map.biome(slug)`.
+    pub biome: Option<BiomeSlug>,
+}
+
 /// Generate a complete map file. A failure never produces a partial map.
 pub fn generate(recipe: Recipe, source: &str, palette: &Palette) -> Result<Vec<u8>, String> {
     generate_with_logs(recipe, source, palette).map(|(bytes, _)| bytes)
@@ -141,12 +197,34 @@ pub fn generate_with_logs(
     source: &str,
     palette: &Palette,
 ) -> Result<(Vec<u8>, Vec<String>), String> {
+    let generated = generate_with_metadata(recipe, source, palette, true)?;
+    Ok((generated.bytes, generated.logs))
+}
+
+/// Generate a complete map file along with developer logs and optional
+/// presentation-only biome metadata.
+///
+/// Set `allow_biome_call` to `false` when running packaged mod generators
+/// (which must bind biomes through `tilesets.json`'s `generator_bindings` in a
+/// client-only cosmetic package rather than mutating the shared generator).
+pub fn generate_with_metadata(
+    recipe: Recipe,
+    source: &str,
+    palette: &Palette,
+    allow_biome_call: bool,
+) -> Result<GeneratedMap, String> {
     recipe.validate()?;
     if palette.theater != recipe.theater {
         return Err("The map needs a different theater".into());
     }
-    let (field, logs) = lua::draw_with_logs(recipe, source, palette)?;
-    Ok((writer::encode(&field, palette), logs))
+    let (field, logs, biome) = lua::draw_with_metadata(recipe, source, palette, allow_biome_call)?;
+    let (bytes, preview_roles) = writer::encode(&field, palette);
+    Ok(GeneratedMap {
+        bytes,
+        preview_roles,
+        logs,
+        biome,
+    })
 }
 
 #[cfg(test)]

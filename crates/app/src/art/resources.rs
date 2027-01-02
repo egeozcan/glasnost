@@ -54,7 +54,10 @@ pub(crate) fn resource_name(name: &str) -> bool {
 
 /// A mod's entire art directory. Even an external model buffer or texture
 /// must be a member of this snapshot.
-pub struct Bundle(BTreeMap<String, Arc<Vec<u8>>>);
+pub struct Bundle {
+    files: BTreeMap<String, Arc<Vec<u8>>>,
+    animated: bool,
+}
 
 /// Ordered mod art bundles to layer from lowest to highest priority.
 #[derive(Clone, Default)]
@@ -107,8 +110,16 @@ impl ArtLayers {
 }
 
 impl Bundle {
+    #[cfg(test)]
     pub(crate) fn new(
         files: impl Iterator<Item = (String, Vec<u8>)>,
+    ) -> std::result::Result<Self, String> {
+        Self::new_zip(files, true)
+    }
+
+    pub(crate) fn new_zip(
+        files: impl Iterator<Item = (String, Vec<u8>)>,
+        allow_animations: bool,
     ) -> std::result::Result<Self, String> {
         let mut remaining = INPUT_BYTES;
         let mut all = BTreeMap::new();
@@ -128,13 +139,21 @@ impl Bundle {
                 .ok_or("Art exceeds 32 MiB")?;
             all.insert(name, Arc::new(data));
         }
-        let bundle = Self(all);
-        bundle.check()?;
+        let mut bundle = Self {
+            files: all,
+            animated: false,
+        };
+        bundle.animated = bundle.check_zip(allow_animations)?;
         Ok(bundle)
     }
 
+    /// Declared model animations, recorded during ZIP validation for the UI.
+    pub(crate) fn has_animations(&self) -> bool {
+        self.animated
+    }
+
     pub(super) fn get(&self, name: &str) -> Option<&Arc<Vec<u8>>> {
-        self.0.get(&name.to_ascii_lowercase())
+        self.files.get(&name.to_ascii_lowercase())
     }
 }
 
@@ -156,6 +175,57 @@ pub(super) enum ImageKey {
 #[cfg(not(target_arch = "wasm32"))]
 type StagingRead<'a> = dyn FnMut(&str, u64) -> Result<Vec<u8>> + 'a;
 
+/// Work already started is never refunded when an entry drops its geometry.
+/// Each layer receives the remainder from all previous layers.
+#[derive(Clone, Copy)]
+pub(super) struct ModelWork {
+    pub source_bytes: u64,
+    pub static_triangles: usize,
+    pub rig_triangles: usize,
+    pub key_values: usize,
+    pub rest_samples: usize,
+    /// Load-time rest and sweep evaluations, independent of geometry storage.
+    pub rig_evaluations: usize,
+}
+
+impl Default for ModelWork {
+    fn default() -> Self {
+        Self {
+            // A primary file may need both the static and animated decoders.
+            source_bytes: 2 * INPUT_BYTES,
+            static_triangles: PACK_TRIANGLES,
+            rig_triangles: super::MAX_RIG_EXPANDED_TRIS,
+            key_values: super::MAX_EXPANDED_KEY_VALUES_PACK,
+            rest_samples: 64_000_000,
+            rig_evaluations: 8_000_000,
+        }
+    }
+}
+
+impl ModelWork {
+    pub(super) fn charge_source(&mut self, bytes: usize) -> Result<()> {
+        self.source_bytes = self
+            .source_bytes
+            .checked_sub(bytes as u64)
+            .ok_or("model decode byte budget exceeded")?;
+        Ok(())
+    }
+
+    pub(super) fn charge_rig(&mut self, triangles: usize, key_values: usize) -> Result<()> {
+        let remaining_triangles = self
+            .rig_triangles
+            .checked_sub(triangles)
+            .ok_or("rig triangle work budget exceeded")?;
+        let remaining_keys = self
+            .key_values
+            .checked_sub(key_values)
+            .ok_or("rig keyframe work budget exceeded")?;
+        self.rig_triangles = remaining_triangles;
+        self.key_values = remaining_keys;
+        Ok(())
+    }
+}
+
 pub(super) struct Resources<'a> {
     folder: Option<(&'a Vfs, BTreeMap<String, Option<Resolved>>)>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -167,6 +237,7 @@ pub(super) struct Resources<'a> {
     pixels: u64,
     max_image_pixels: u64,
     pub(super) triangles: usize,
+    pub(super) model_work: ModelWork,
 }
 
 impl<'a> Resources<'a> {
@@ -239,7 +310,7 @@ impl<'a> Resources<'a> {
         // All of these files have already been charged against the input
         // budget. There is deliberately no folder to fall back to.
         resources.bytes = bundle
-            .0
+            .files
             .iter()
             .map(|(k, v)| (k.clone(), Ok(v.clone())))
             .collect();
@@ -296,6 +367,7 @@ impl<'a> Resources<'a> {
             pixels: PACK_PIXELS,
             max_image_pixels: IMAGE_PIXELS,
             triangles: PACK_TRIANGLES,
+            model_work: ModelWork::default(),
         }
     }
 
@@ -366,35 +438,65 @@ impl<'a> Resources<'a> {
     }
 
     pub(super) fn decode(&mut self, bytes: &[u8], format: ImageFormat) -> Result<Arc<RgbaImage>> {
-        if image::guess_format(bytes).ok() != Some(format) {
-            return Err("image header does not match its format");
-        }
-        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(4096);
-        limits.max_image_height = Some(4096);
-        limits.max_alloc = Some(if self.max_image_pixels > IMAGE_PIXELS {
-            128 * 1024 * 1024
-        } else {
-            64 * 1024 * 1024
-        });
-        reader.limits(limits);
-        let decoder = reader
-            .into_decoder()
-            .map_err(|_| "invalid or oversized image header")?;
-        let (w, h) = decoder.dimensions();
-        let pixels = u64::from(w) * u64::from(h);
-        if !(1..=self.max_image_pixels).contains(&pixels) || w > 4096 || h > 4096 {
-            return Err("image exceeds the pixel limit");
-        }
-        // Count attempted expansions as well, including corrupt streams.
-        self.pixels = self
-            .pixels
+        decode_image_with_budget(
+            bytes,
+            format,
+            self.max_image_pixels,
+            4096,
+            Some(&mut self.pixels),
+        )
+    }
+}
+
+/// Validates image header format and dimensions BEFORE full decode, optionally
+/// charging a shared pixel budget against attempted expansions.
+fn decode_image_with_budget(
+    bytes: &[u8],
+    format: ImageFormat,
+    max_pixels: u64,
+    max_side: u32,
+    budget: Option<&mut u64>,
+) -> Result<Arc<RgbaImage>> {
+    if image::guess_format(bytes).ok() != Some(format) {
+        return Err("image header does not match its format");
+    }
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_side);
+    limits.max_image_height = Some(max_side);
+    limits.max_alloc = Some(if max_pixels > IMAGE_PIXELS {
+        128 * 1024 * 1024
+    } else {
+        64 * 1024 * 1024
+    });
+    reader.limits(limits);
+    let decoder = reader
+        .into_decoder()
+        .map_err(|_| "invalid or oversized image header")?;
+    let (w, h) = decoder.dimensions();
+    let pixels = u64::from(w) * u64::from(h);
+    if !(1..=max_pixels).contains(&pixels) || w > max_side || h > max_side {
+        return Err("image exceeds the pixel limit");
+    }
+    // Count attempted expansions as well, including corrupt streams.
+    if let Some(remaining) = budget {
+        *remaining = remaining
             .checked_sub(pixels)
             .ok_or("pack pixel limit exceeded")?;
-        let img = DynamicImage::from_decoder(decoder).map_err(|_| "invalid image data")?;
-        Ok(Arc::new(img.into_rgba8()))
     }
+    let img = DynamicImage::from_decoder(decoder).map_err(|_| "invalid image data")?;
+    Ok(Arc::new(img.into_rgba8()))
+}
+
+/// Shared crate-visible mod image decoder checking format and header dimensions
+/// BEFORE full pixel expansion.
+pub(crate) fn decode_mod_image(
+    bytes: &[u8],
+    format: ImageFormat,
+    max_pixels: u64,
+    max_side: u32,
+) -> Result<Arc<RgbaImage>> {
+    decode_image_with_budget(bytes, format, max_pixels, max_side, None)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

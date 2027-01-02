@@ -15,6 +15,52 @@ use crate::{
 
 const DEEP: [u8; 3] = [22, 61, 93];
 
+/// Classifiable ground visible in a locally generated picker preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreviewRole {
+    /// Open ground, including materials that fell back to the clear tile.
+    Clear,
+    /// Rough ground.
+    Rough,
+    /// Sand.
+    Sand,
+    /// Grass.
+    Green,
+    /// Paving.
+    Road,
+    /// Water, including shallows.
+    Water,
+    /// A slope with a resolved ramp tile.
+    Ramp,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+    role: Option<PreviewRole>,
+    rgb: [u8; 3],
+}
+
+/// Local sidecar for the generated RGB preview. Each projected pixel has
+/// one quarter from a diamond edge and three quarters from its neighbour.
+/// Missing contributions at the map boundary retain the background colour.
+#[derive(Clone, Debug)]
+pub struct PreviewRoles(Vec<[Sample; 2]>);
+
+impl PreviewRoles {
+    /// Remap a freshly decoded preview, retaining the exact original RGB for
+    /// unclassified contributions and roles without overrides.
+    pub fn remap(&self, rgb: &mut [u8], color: impl Fn(PreviewRole) -> Option<[u8; 3]>) {
+        let (pixels, tail) = rgb.as_chunks_mut::<3>();
+        if !tail.is_empty() || pixels.len() != self.0.len() {
+            return;
+        }
+        for (pixel, samples) in pixels.iter_mut().zip(&self.0) {
+            let [edge, center] = samples.map(|s| s.role.and_then(&color).unwrap_or(s.rgb));
+            *pixel = [0, 1, 2].map(|i| ((u16::from(edge[i]) + 3 * u16::from(center[i])) / 4) as u8);
+        }
+    }
+}
+
 fn colour(field: &Field, p: CellXY, material: Material) -> [u8; 3] {
     use Material::*;
     let snow = field.recipe.theater == Theater::Snow;
@@ -61,7 +107,7 @@ fn colour(field: &Field, p: CellXY, material: Material) -> [u8; 3] {
 
 // spec: S-0009 claims 7, 12, 13, 24 and 25. Only validated numeric values
 // and enum names enter the file. The script never contributes INI text.
-pub(super) fn encode(field: &Field, palette: &Palette) -> Vec<u8> {
+pub(super) fn encode(field: &Field, palette: &Palette) -> (Vec<u8>, PreviewRoles) {
     let n = field.recipe.size;
     // spec: S-0009 claim 4. LocalSize spans an even number of screen
     // half-rows and an odd number of half-columns. Centre the entire
@@ -73,6 +119,13 @@ pub(super) fn encode(field: &Field, palette: &Palette) -> Vec<u8> {
     let fp = Footprint::new(n, n, local);
     let (pw, ph) = (4 * n, 2 * n);
     let mut preview = DEEP.map(|c| i16::from(c) * 4).repeat((pw * ph) as usize);
+    let mut roles = PreviewRoles(vec![
+        [Sample {
+            role: None,
+            rgb: DEEP
+        }; 2];
+        (pw * ph) as usize
+    ]);
     let mut records = Vec::with_capacity(fp.legal_count() as usize + 1);
     let (mut types, mut stages) = (Vec::new(), Vec::new());
     for cell in fp.visiting_order(false) {
@@ -80,13 +133,8 @@ pub(super) fn encode(field: &Field, palette: &Palette) -> Vec<u8> {
         let material = field.get(p);
         let level = field.level(p);
         let shape = field.ramp_shape(p);
-        let tile = if shape != 0 {
-            palette
-                .ramp(shape)
-                .unwrap_or_else(|| palette.tile(material))
-        } else {
-            palette.tile(material)
-        };
+        let ramp = palette.ramp(shape);
+        let tile = ramp.unwrap_or_else(|| palette.tile(material));
         records.push(Record {
             x: cell.x as u16,
             y: cell.y as u16,
@@ -115,10 +163,22 @@ pub(super) fn encode(field: &Field, palette: &Palette) -> Vec<u8> {
         // actual pixel coverage to avoid sawtooth canals at picker scale.
         let (px, py) = (2 * (n + p.x - p.y), n + p.x + p.y);
         let mut rgb = colour(field, p, shown);
+        let mut role = match shown {
+            Material::Ore(_) | Material::Gems(_) => None,
+            _ if ramp.is_some() => Some(PreviewRole::Ramp),
+            Material::Water => Some(PreviewRole::Water),
+            Material::Pave => Some(PreviewRole::Road),
+            Material::Rough => Some(PreviewRole::Rough),
+            Material::Green => Some(PreviewRole::Green),
+            Material::Sand => Some(PreviewRole::Sand),
+            Material::Clear => Some(PreviewRole::Clear),
+        };
         if field.is_structure_cell(p) {
             rgb = [214, 198, 128];
+            role = None;
         } else if !palette.trees.is_empty() && field.trees.contains_key(&p) {
             rgb = rgb.map(|c| ((u16::from(c) * 3) / 5) as u8);
+            role = None;
         } else if level > 0 && shown != Material::Water {
             let boost = level.saturating_mul(7);
             rgb = rgb.map(|c| c.saturating_add(boost));
@@ -126,6 +186,7 @@ pub(super) fn encode(field: &Field, palette: &Palette) -> Vec<u8> {
         for y in py - 1..(py + 1).min(ph) {
             for (dx, weight) in [(-2, 1), (-1, 3), (0, 3), (1, 1)] {
                 let i = (3 * (y * pw + px + dx)) as usize;
+                roles.0[i / 3][usize::from(weight == 3)] = Sample { role, rgb };
                 for k in 0..3 {
                     preview[i + k] += weight * (i16::from(rgb[k]) - i16::from(DEEP[k]));
                 }
@@ -186,7 +247,7 @@ pub(super) fn encode(field: &Field, palette: &Palette) -> Vec<u8> {
         }
     }
     let _ = writeln!(ini, "[Preview]\nSize=0,0,{pw},{ph}");
-    MapText {
+    let bytes = MapText {
         ini,
         terrain: Some(record_bytes(&records)),
         overlay: Some(overlay_stream(NO_OVERLAY, &types)),
@@ -194,5 +255,6 @@ pub(super) fn encode(field: &Field, palette: &Palette) -> Vec<u8> {
         preview: Some(preview.into_iter().map(|v| (v / 4) as u8).collect()),
     }
     .text()
-    .into_bytes()
+    .into_bytes();
+    (bytes, roles)
 }

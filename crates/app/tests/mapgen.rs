@@ -333,6 +333,7 @@ fn landscapes_after_terrain_and_region_passes() {
                     .unwrap();
                 let job = Job::Start {
                     package_art: glasnost_app::game::mod_package::ArtLayers::default(),
+                    presentation: Default::default(),
                     vfs: mount.clone(),
                     rule_files: Default::default(),
                     file: MapSource::Generated(bytes),

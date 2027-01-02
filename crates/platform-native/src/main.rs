@@ -164,20 +164,23 @@ fn main() -> std::process::ExitCode {
             );
             return ExitCode::from(2);
         }
-        if check
-            || export.is_some()
-            || !rules.is_empty()
-            || lua_ai.is_some()
-            || lua_map.is_some()
-            || open_map.is_some()
+        if check || export.is_some() || !rules.is_empty() || lua_ai.is_some() || open_map.is_some()
         {
             eprintln!(
-                "glasnost: use --mod/--mod-dir on its own without --rules, --lua-ai, --lua-map, --check-rules, --export-rules or --map"
+                "glasnost: use --mod/--mod-dir on its own without --rules, --lua-ai, --check-rules, --export-rules or --map"
             );
             return ExitCode::from(2);
         }
         match glasnost_app::game::mod_package::ModLibrary::read_inputs(&mod_inputs) {
-            Ok(m) => Some(m),
+            Ok(m) => {
+                if lua_map.is_some() && !m.all_local_cosmetic_only() {
+                    eprintln!(
+                        "glasnost: --lua-map only allows client-only cosmetic --mod/--mod-dir packages (no gameplay rules, AI, maps or scripts)"
+                    );
+                    return ExitCode::from(2);
+                }
+                Some(m)
+            }
             Err(e) => {
                 eprintln!("glasnost: --mod/--mod-dir: {e}");
                 return ExitCode::from(2);

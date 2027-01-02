@@ -16,7 +16,7 @@
 //! selection, the ground layer's order and the drawing are presentation
 //! state the simulation never reads.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, OnceLock};
 
@@ -36,8 +36,9 @@ use glasnost_sim::world::{GameSetup, HouseId, Layer, Object, ObjectId, World};
 use super::anims::{self, AnimQuirks, Playback, Player};
 use super::beams;
 use super::build::{
-    AnimDraw, Attitude, Buildup, Built, GameMode, GroundEntry, InfantryFrame, Inputs, LiveBuilding,
-    LiveDrawn, Mobile, Options, Painter, ShadowAnchor, enhanced_pose_budget, find_type, rule_int,
+    AnimDraw, Attitude, BodyItems, Buildup, Built, GameMode, GroundEntry, InfantryFrame, Inputs,
+    LiveBuilding, LiveDrawn, Mobile, Options, Painter, ShadowAnchor, enhanced_pose_budget,
+    find_type, rule_int,
 };
 use super::combat::{self, Cache, Counts, Marker, Ratios, Transient, TransientKind};
 use super::pip_scale;
@@ -513,12 +514,14 @@ pub struct Live {
     types: super::FastHashMap<(SimKind, u32), Option<usize>>,
     /// Cached static `(fire_angle, tilt_crash_jumpjet)` per import mobile type
     /// `(Kind, idx)` so [`Live::mobile`] avoids per-unit INI lookups.
-    mobile_meta: super::FastHashMap<(Kind, usize), (i32, bool)>,
+    mobile_meta: MobileArtSettings,
     /// Identity of the current body drawing for picking (#555).
     body_stamp: u64,
     /// Static object index (buildings of the built scene) → simulation
     /// object.
     pub building_ids: BuildingIds,
+    /// Map codes bound once, independently of whether a tier supplies art.
+    terrain_ids: BTreeMap<u32, ObjectId>,
     /// Pre-allocated house name byte slices indexed by `HouseId`.
     house_names: Vec<Arc<[u8]>>,
     /// Shared empty owner byte slice.
@@ -531,6 +534,17 @@ pub struct Live {
     /// The cell pass as built, before any building left it.
     cell_pass: Vec<Item>,
     cell_pass_len: usize,
+    /// A policy change, seek or cache eviction invalidated the published prefix.
+    cell_pass_invalid: bool,
+    /// End of terrain tiles in `cell_pass` (right after `tiles()`).
+    terrain_items_end: usize,
+    /// End of terrain + smudges in `cell_pass` (right after `smudges()`), where
+    /// Pillar 2 custom decals are spliced into the filtered cell pass.
+    ground_pass_len: usize,
+    terrain_layout: super::build::TerrainLayout,
+    /// Filtered cell-pass index where custom decals were last spliced, and count.
+    decal_splice_at: usize,
+    decal_splice_len: usize,
     /// The game's global lighting the cell pass was last lit with: the
     /// current ambient and the chosen set (S-0104 claims 4 and 5).
     lit: (i32, glasnost_sim::lighting::Choice),
@@ -638,6 +652,30 @@ pub struct Live {
     transients: Vec<Transient>,
     /// Optional vehicle destruction artwork from the active mod list.
     vehicle_effects: Option<VehicleEffects>,
+    /// Pillar 1/2/3/4 presentation runtime state.
+    models: BTreeMap<(Kind, usize), crate::art::Model>,
+    view_mode: super::model_anim::ViewMode,
+    policy_reset_pending: bool,
+    model_anim: super::model_anim::ModelAnimState,
+    mod_vfx: super::mod_vfx_play::ModVfxPlayer,
+    requested_vfx_quality: crate::settings::VfxQuality,
+    installed_vfx_quality: crate::settings::VfxQuality,
+    install_queued_settings: bool,
+    gpu_degrade_tier: crate::art::GpuDegradeTier,
+    /// Viewer-independent vehicle deploy tracking & per-viewer suppression state.
+    prev_vehicle_state: super::FastHashMap<ObjectId, super::model_anim::PrevVehicleState>,
+    active_deploy_links: super::FastHashMap<ObjectId, super::model_anim::ActiveDeployLink>,
+    completed_suppressed_playbacks: super::FastHashMap<super::model_anim::PlaybackHandle, Vec<u8>>,
+    qualified_custom_suppression: super::FastHashMap<ObjectId, bool>,
+    #[cfg(test)]
+    pub(super) deploy_work: DeployWork,
+    /// Independent building authorization tracking (N08).
+    prev_authorized_buildings: super::FastHashSet<ObjectId>,
+    /// Objects whose bodies were actually drawn in the latest redraw (gates status overlays).
+    drawn_body_ids: super::FastHashSet<ObjectId>,
+    /// Animated pose frame working-set generation & signature.
+    anim_view_gen: u64,
+    last_anim_sig: Vec<crate::art::AnimatedKey>,
     /// The beams, beam flashes and magnetic waves shown (S-0518 claims 17
     /// to 23, S-0514 claims 23 to 26, S-0607 claims 25 and 26).
     lines: beams::Lines,
@@ -723,9 +761,8 @@ pub struct Live {
     /// was put off: they join the changed overlays at the next redraw, as
     /// that tick's redraw would have joined them (design: render (#138)).
     joined_overlays: BTreeSet<CellXY>,
-    /// The battlefield view's origin and size at the latest redraw, for the
-    /// electric bolts' view test (S-0316 claim 5); `None` (no view known):
-    /// every bolt counts as in view.
+    /// The displayed battlefield origin and size for deploy competition and
+    /// the electric bolts' view test (S-0316 claim 5). `None` is unbounded.
     pub battlefield: Option<((i32, i32), (u32, u32))>,
     /// Network frames can be resized while the next body redraw is
     /// suppressed (S-0201 claims 15 and 16). Keep all object drawings
@@ -741,6 +778,8 @@ pub struct Live {
     /// Padded world-pixel bounds `[x0, y0, x1, y1]` covered by the last
     /// [`Live::redraw`] when `battlefield` was `Some`; `None` when unbounded.
     drawn_view: Option<[i64; 4]>,
+    /// A deploy decision used the exact viewport, including a negative coverage result.
+    deploy_view_dependent: bool,
     /// Whether our own debug markers are drawn for what has no art (the
     /// viewer); the game client draws only art.
     debug_markers: bool,
@@ -957,6 +996,192 @@ struct LiveAnim {
     cause: &'static str,
 }
 
+impl LiveAnim {
+    fn playback_handle(&self) -> super::model_anim::PlaybackHandle {
+        use super::model_anim::PlaybackHandle;
+        if let Some(id) = self.sim {
+            PlaybackHandle::Sim(id)
+        } else if let Some(id) = self.maker {
+            PlaybackHandle::Maker(id)
+        } else {
+            PlaybackHandle::Serial(self.serial)
+        }
+    }
+
+    fn eligible_deploy_playback(&self, world: &World) -> bool {
+        if self.owner.is_some()
+            || self.ring.is_some()
+            || self.drainer.is_some()
+            || self.shooter.is_some()
+            || self.walker.is_some()
+            || self.dominating.is_some()
+        {
+            return false;
+        }
+        if let Some(mid) = self.maker {
+            return world
+                .mutation
+                .makers
+                .get(&mid)
+                .is_some_and(|m| !m.conversion && m.owner.is_none());
+        }
+        self.sim.is_none_or(|id| {
+            world.anims.anims.get(&id).is_some_and(|s| {
+                s.warning.is_none()
+                    && s.owner.is_none()
+                    && s.role == glasnost_sim::anims::Role::Ordinary
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct DeployWork {
+    pub links: usize,
+    pub playbacks: usize,
+    pub distance_checks: usize,
+    pub emission_checks: usize,
+}
+
+/// One viewer and redraw only. Both competition and the final sprite pass
+/// use the same suppression decisions for the unchanged list of animations.
+#[derive(Default)]
+struct DeployPass {
+    suppressed: super::FastHashSet<usize>,
+    groups: super::FastHashMap<super::model_anim::DeployKey, VecDeque<DeployCandidate>>,
+    view_dependent: bool,
+    #[cfg(test)]
+    work: DeployWork,
+}
+
+struct DeployCandidate {
+    idx: usize,
+    frame: i32,
+    pos: glasnost_sim::world::Pos,
+    visible: Option<bool>,
+}
+
+impl DeployPass {
+    fn new(live: &Live) -> Self {
+        use super::model_anim::{DeployKey, DeployProvenance, canonical_anim_bytes, point_visible};
+
+        let mut pass = Self::default();
+        let mut suppressed = super::FastHashSet::default();
+        for (&handle, orig) in &live.completed_suppressed_playbacks {
+            suppressed.insert((handle, orig.to_ascii_uppercase()));
+        }
+        for (&vid, link) in &live.active_deploy_links {
+            #[cfg(test)]
+            {
+                pass.work.links += 1;
+            }
+            if let DeployProvenance::Linked(handle) = link.provenance {
+                if live.qualified_custom_suppression.get(&vid) == Some(&true) {
+                    suppressed.insert((handle, link.orig_anim_bytes.to_ascii_uppercase()));
+                }
+            } else if !live.models.is_empty() {
+                pass.groups.entry(link.competition_key()).or_default();
+            }
+        }
+        if suppressed.is_empty() && pass.groups.is_empty() {
+            return pass;
+        }
+
+        let mut sensors = None;
+        let viewer = live.view_mode.house();
+        // Keep playback order within each group for the shared coverage budget.
+        for (i, a) in live.anims.iter().enumerate() {
+            #[cfg(test)]
+            {
+                pass.work.playbacks += 1;
+            }
+            let Some(e) = a.entry.as_ref().filter(|e| e.sprite) else {
+                continue;
+            };
+            // Q10: decode only simulation/maker names, then fold ASCII bytes.
+            let mut name =
+                canonical_anim_bytes(&a.player.name, a.sim.is_some() || a.maker.is_some())
+                    .into_owned();
+            name.make_ascii_uppercase();
+            let playback = (a.playback_handle(), name);
+            if suppressed.contains(&playback) {
+                pass.suppressed.insert(i);
+                continue;
+            }
+            let key = DeployKey::competition(playback.1, a.maker.is_some(), a.player.play.reverse);
+            let Some(group) = pass.groups.get_mut(&key) else {
+                continue;
+            };
+            if !a.eligible_deploy_playback(&live.world)
+                || !point_visible(&live.world, viewer, live.watch_sight.as_ref(), a.pos)
+                || !live.anim_shown(a, &mut sensors)
+            {
+                continue;
+            }
+            group.push_back(DeployCandidate {
+                idx: e.idx,
+                frame: a.frame.unwrap_or_else(|| a.player.frame()),
+                pos: a.pos,
+                visible: None,
+            });
+        }
+        pass
+    }
+
+    fn competes(
+        &mut self,
+        link: &super::model_anim::ActiveDeployLink,
+        o: &Object,
+        rules: &SimRules,
+        shown_tick: i32,
+        mut emits: impl FnMut(&DeployCandidate) -> bool,
+    ) -> bool {
+        let Some(group) = self.groups.get_mut(&link.competition_key()) else {
+            return false;
+        };
+        // Discard a known-invisible prefix once, so a fully offscreen group
+        // does not cost another walk per vehicle. Keep untested distant entries.
+        while group.front().is_some_and(|c| c.visible == Some(false)) {
+            group.pop_front();
+        }
+        let elapsed_ticks = (i64::from(shown_tick) - i64::from(link.transition_tick)).max(0);
+        // Design #635. Allow one cell on each axis plus at most six cells of drift.
+        let reach = super::model_anim::max_deploy_travel_speed(rules, o)
+            .saturating_mul(elapsed_ticks)
+            .min(1536)
+            + 256;
+        for candidate in group {
+            if candidate.visible == Some(false) {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.work.distance_checks += 1;
+            }
+            let dx = i64::from(candidate.pos.x) - i64::from(o.pos.x);
+            let dy = i64::from(candidate.pos.y) - i64::from(o.pos.y);
+            if dx.abs().max(dy.abs()) > reach {
+                continue;
+            }
+            // Range is vehicle-specific. Colour and independent shadow coverage
+            // depend only on this playback and the current redraw.
+            if candidate.visible.is_none() {
+                #[cfg(test)]
+                {
+                    self.work.emission_checks += 1;
+                }
+                self.view_dependent = true;
+                candidate.visible = Some(emits(candidate));
+            }
+            if candidate.visible == Some(true) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// A control ring shown (S-0601 claim 18).
 #[derive(Clone, Copy, Debug)]
 struct ShownRing {
@@ -1070,6 +1295,23 @@ pub fn shadow_anchor(w: &World, o: &Object) -> ShadowAnchor {
         && neighbour.is_some_and(|n| w.cells.is_bridge(n))
         && a >= if marked { 0 } else { 416 };
     ShadowAnchor { ground, deck }
+}
+
+pub(super) type MobileArtSettings = super::FastHashMap<(Kind, usize), (i32, bool)>;
+
+/// spec: S-0105 claim 6, S-0206 F1. Both live drawing and death snapshots
+/// sample the current tick, including the barrel turn since placement.
+pub(super) fn mobile_angles(w: &World, o: &Object, fire_angle: i32) -> (u16, u16, u16) {
+    let elapsed = placement_age(w.tick, o);
+    (
+        o.body.value(w.tick),
+        o.turret.value(w.tick),
+        voxel::barrel_elevation_after(fire_angle, elapsed),
+    )
+}
+
+fn placement_age(tick: i32, o: &Object) -> u32 {
+    tick.saturating_sub(o.placed_tick).max(0) as u32
 }
 
 /// How an aircraft body is tilted, read-only from the game state (S-0105
@@ -1418,6 +1660,21 @@ impl Live {
         painter: Painter,
         started: (World, Arc<SimRules>, GameSetup, Vec<String>),
     ) -> Self {
+        Self::new_with_presentation(inputs, built, painter, started, None, None)
+    }
+
+    /// Presentation-aware constructor used by `load_with_content`, wiring
+    /// `PresentationContent` (Pillar 1/2/3/4) and `initial_viewer` before the
+    /// first redraw.
+    pub(crate) fn new_with_presentation(
+        inputs: &Inputs,
+        built: &mut Built,
+        mut painter: Painter,
+        started: (World, Arc<SimRules>, GameSetup, Vec<String>),
+        presentation: Option<&crate::game::mod_package::PresentationContent>,
+        initial_viewer: Option<HouseId>,
+    ) -> Self {
+        painter.pin_all_rest_poses(&mut built.scene, inputs.assets);
         let (world, rules, setup, substituted) = started;
         let charged_anim_times = rules
             .buildings
@@ -1481,6 +1738,50 @@ impl Live {
                 }
                 found
             });
+        }
+        // Network ticks can skip both draw paths (spec: S-0201 claim 16).
+        // Bind animated types before their first object can appear so clocks
+        // and snapshots have the same art identity before and after a redraw.
+        if !inputs.assets.modern.models.is_empty() {
+            for (&(kind, idx), model) in &inputs.assets.modern.models {
+                if !model.is_animated() {
+                    continue;
+                }
+                let sim = match kind {
+                    Kind::Vehicles => SimKind::Vehicle,
+                    Kind::Aircraft => SimKind::Aircraft,
+                    Kind::Infantry => SimKind::Infantry,
+                    Kind::Buildings => SimKind::Building,
+                    _ => continue,
+                };
+                let Some(entry) = inputs
+                    .import
+                    .outcome
+                    .registries
+                    .get(&kind)
+                    .and_then(|r| r.get(idx))
+                else {
+                    continue;
+                };
+                let name = glasnost_convert::names::encode(&entry.name);
+                if let Some(index) = glasnost_sim::objects::type_index(&rules, sim, name.as_bytes())
+                {
+                    types.entry((sim, index)).or_insert(Some(idx));
+                }
+            }
+            // spec: S-0517 claim 12. Even a stock alternate with no object of
+            // its own can become the displayed form during a skipped frame.
+            for name in rules
+                .vehicles
+                .iter()
+                .filter_map(|v| v.unloading_class.as_deref())
+            {
+                if let Some(index) = rules.index_of(SimKind::Vehicle, name)
+                    && let Some(art) = find_type(inputs.import, Kind::Vehicles, &name_bytes(name))
+                {
+                    types.insert((SimKind::Vehicle, index), Some(art));
+                }
+            }
         }
         // Static buildings and their simulation objects: same type name and
         // top-left cell.
@@ -1683,6 +1984,27 @@ impl Live {
                 });
             }
         }
+        let initial_vfx_quality = presentation
+            .map(|p| p.vfx_quality)
+            .unwrap_or(crate::settings::VfxQuality::High);
+        let mod_vfx = super::mod_vfx_play::ModVfxPlayer::new(
+            presentation.and_then(|p| p.vfx.clone()),
+            initial_vfx_quality,
+            Some(&rules),
+        );
+        let vehicle_effects = presentation.and_then(|p| {
+            let fx = &p.legacy_effects;
+            let has_any = fx.vehicle_destroyed.is_some()
+                || !fx.destroyed_by_type.is_empty()
+                || !fx.anims.is_empty();
+            has_any.then(|| VehicleEffects::from_mod_effects(fx.clone(), setup.skirmish.network))
+        });
+        let initial_view_mode = match initial_viewer {
+            Some(h) => super::model_anim::ViewMode::LocalPlayer(h),
+            None => super::model_anim::ViewMode::Overview,
+        };
+        let models = inputs.assets.modern.models.clone();
+        let prev_vehicle_state = super::model_anim::snapshot_vehicle_states(&world);
         let mut live = Self {
             world,
             rules,
@@ -1692,6 +2014,7 @@ impl Live {
             mobile_meta,
             body_stamp: 0, // the initial redraw gives it its first stamp
             building_ids,
+            terrain_ids,
             house_names,
             empty_owner,
             painter,
@@ -1699,6 +2022,12 @@ impl Live {
             static_layered,
             cell_pass: built.scene.items[..built.scene.cell_pass_len].to_vec(),
             cell_pass_len: built.scene.cell_pass_len,
+            cell_pass_invalid: false,
+            terrain_items_end: built.terrain_items_end,
+            ground_pass_len: built.ground_pass_len,
+            terrain_layout: std::mem::take(&mut built.terrain_layout),
+            decal_splice_at: 0,
+            decal_splice_len: 0,
             // spec: S-0104 claim 1 (the scene was lit with the map's normal set)
             lit: (
                 inputs.map.lighting.normal.ambient,
@@ -1738,7 +2067,26 @@ impl Live {
             view_quirks: super::quirks::ViewQuirks::default(),
             cache: Cache::default(),
             transients: Vec::new(),
-            vehicle_effects: None,
+            vehicle_effects,
+            models,
+            view_mode: initial_view_mode,
+            policy_reset_pending: false,
+            model_anim: super::model_anim::ModelAnimState::default(),
+            mod_vfx,
+            requested_vfx_quality: initial_vfx_quality,
+            installed_vfx_quality: initial_vfx_quality,
+            install_queued_settings: true,
+            gpu_degrade_tier: crate::art::GpuDegradeTier::Normal,
+            prev_vehicle_state,
+            active_deploy_links: super::FastHashMap::default(),
+            completed_suppressed_playbacks: super::FastHashMap::default(),
+            qualified_custom_suppression: super::FastHashMap::default(),
+            #[cfg(test)]
+            deploy_work: DeployWork::default(),
+            prev_authorized_buildings: super::FastHashSet::default(),
+            drawn_body_ids: super::FastHashSet::default(),
+            anim_view_gen: 0,
+            last_anim_sig: Vec::new(),
             lines,
             double_thick,
             counts: Counts::default(),
@@ -1775,9 +2123,10 @@ impl Live {
             route_mode: false,
             status_view: None,
             drawn_view: None,
+            deploy_view_dependent: false,
             debug_markers: true,
             move_flash,
-            viewer: None,
+            viewer: initial_viewer,
             watch_sight: None,
             source_marker: None,
             rings: BTreeMap::new(),
@@ -1848,7 +2197,11 @@ impl Live {
         for (i, g) in live.static_ground.iter().enumerate() {
             let rank = g
                 .object
-                .and_then(|o| live.building_ids.get(&o).or_else(|| terrain_ids.get(&o)))
+                .and_then(|o| {
+                    live.building_ids
+                        .get(&o)
+                        .or_else(|| live.terrain_ids.get(&o))
+                })
                 .map_or(u32::MAX, |id| id.0);
             entrants.push((rank, Entrant::Static(i), g.key));
         }
@@ -1881,8 +2234,147 @@ impl Live {
             }
         }
         live.note_cursor_palette(inputs.assets);
+        live.model_anim.reseed_from_world(
+            &live.world,
+            live.view_mode,
+            live.watch_sight.as_ref(),
+            &live.types,
+            &live.models,
+            &live.mobile_meta,
+            live.shown_tick(),
+        );
+        live.seed_active_deploy_links_resumed();
+        live.refresh_qualified_custom_suppression();
         live.redraw(inputs, &mut built.scene);
         live
+    }
+
+    fn seed_active_deploy_links_resumed(&mut self) {
+        use super::model_anim::{ActiveDeployLink, DeployDir, DeployProvenance};
+        self.active_deploy_links.clear();
+        for o in self.world.objects.non_terrain_values() {
+            if !o.on_map || o.kind != SimKind::Vehicle {
+                continue;
+            }
+            let Some((dir, since)) = DeployDir::of_form(o.econ.deploy.form) else {
+                continue;
+            };
+            if let Some(link) =
+                ActiveDeployLink::new(&self.world, o, dir, since, DeployProvenance::Resumed)
+            {
+                self.active_deploy_links.insert(o.id, link);
+            }
+        }
+    }
+
+    // Build at most one handle index per phase, and only if a proven link needs
+    // checking. Following effects can remove or rename players between phases.
+    fn deploy_handle_matcher(
+        anims: &[LiveAnim],
+    ) -> impl FnMut(super::model_anim::PlaybackHandle, &[u8]) -> bool + '_ {
+        let mut index = None;
+        move |handle, orig: &[u8]| {
+            let players = index.get_or_insert_with(|| {
+                anims
+                    .iter()
+                    .map(|a| (a.playback_handle(), a))
+                    .collect::<super::FastHashMap<_, _>>()
+            });
+            players.get(&handle).is_some_and(|a| {
+                super::model_anim::anim_bytes_eq(
+                    &a.player.name,
+                    a.sim.is_some() || a.maker.is_some(),
+                    orig,
+                )
+            })
+        }
+    }
+
+    fn qualifies_for_deploy_suppression(&self, o: &Object) -> bool {
+        super::model_anim::real_type_authorized(
+            &self.world,
+            self.view_mode,
+            self.watch_sight.as_ref(),
+            o,
+        ) && self
+            .types
+            .get(&(o.kind, o.type_index))
+            .copied()
+            .flatten()
+            .and_then(|idx| self.models.get(&(Kind::Vehicles, idx)))
+            .is_some_and(|m| m.animations.deploy.is_some())
+    }
+
+    fn finalize_ended_deploy_links(&mut self) {
+        use super::model_anim::{DeployDir, DeployProvenance};
+        let mut ended = Vec::new();
+        for (&vid, link) in &self.active_deploy_links {
+            let original = self.world.obj(vid).filter(|o| {
+                o.on_map && o.kind == link.orig_kind && o.type_index == link.orig_type_index
+            });
+            if original.is_some_and(|o| {
+                DeployDir::of_form(o.econ.deploy.form) == Some((link.dir, link.transition_tick))
+            }) {
+                continue;
+            }
+            // spec: S-0517 claims 6–7. The playback can outlive completion or
+            // reversal. Only removal/retyping uses the last active qualification.
+            let qualified = matches!(link.provenance, DeployProvenance::Linked(_))
+                && original.map_or_else(
+                    || self.qualified_custom_suppression.get(&vid) == Some(&true),
+                    |o| self.qualifies_for_deploy_suppression(o),
+                );
+            ended.push((vid, qualified));
+        }
+        let mut handle_still_matches = Self::deploy_handle_matcher(&self.anims);
+        for (vid, qualified) in ended {
+            self.qualified_custom_suppression.remove(&vid);
+            if let Some(link) = self.active_deploy_links.remove(&vid)
+                && qualified
+                && let DeployProvenance::Linked(handle) = link.provenance
+                && handle_still_matches(handle, &link.orig_anim_bytes)
+            {
+                self.completed_suppressed_playbacks
+                    .insert(handle, link.orig_anim_bytes);
+            }
+        }
+    }
+
+    fn prune_switched_or_ended_deploy_handles(&mut self) {
+        use super::model_anim::DeployProvenance;
+        let mut handle_still_matches = Self::deploy_handle_matcher(&self.anims);
+        for link in self.active_deploy_links.values_mut() {
+            if let DeployProvenance::Linked(handle) = link.provenance
+                && !handle_still_matches(handle, &link.orig_anim_bytes)
+            {
+                link.provenance = DeployProvenance::FreshUnmatched;
+            }
+        }
+        self.completed_suppressed_playbacks
+            .retain(|&handle, orig| handle_still_matches(handle, orig));
+    }
+
+    fn refresh_qualified_custom_suppression(&mut self) {
+        use super::model_anim::DeployProvenance;
+        self.qualified_custom_suppression.clear();
+        for (&vid, link) in &self.active_deploy_links {
+            let qualified = matches!(link.provenance, DeployProvenance::Linked(_))
+                && self
+                    .world
+                    .obj(vid)
+                    .is_some_and(|o| self.qualifies_for_deploy_suppression(o));
+            self.qualified_custom_suppression.insert(vid, qualified);
+        }
+    }
+
+    fn tick_dt_ms(&self) -> f32 {
+        use glasnost_ui::setup::{net_period_ms, period_ms};
+        let period = if self.setup.skirmish.network {
+            net_period_ms
+        } else {
+            period_ms
+        };
+        period(self.world.game_speed) as f32
     }
 
     /// Finds the import type of every simulation type on the map that has
@@ -1985,6 +2477,8 @@ impl Live {
         self.drawn_lines = None;
         // design: render (#139)
         self.kept_status_order = None;
+        // Step 1 (P03/O04): finalize ended/removed/retyped deploy links BEFORE taking effects.
+        self.finalize_ended_deploy_links();
         self.layer_moments = self
             .world
             .effects
@@ -1997,7 +2491,9 @@ impl Live {
         // design: render (#145) (the benchmark's parts of the scene update)
         self.laps = SceneLaps::default();
         let mut lap = self.lap_start();
+        // Step 2: Step 0 + deploy attribution + VehicleEffects + ModVfxPlayer + ModelAnim capture + follow-ups.
         self.take_effects();
+        self.prune_switched_or_ended_deploy_handles();
         self.laps.effects += self.lap_end(&mut lap);
         self.update_slots();
         self.laps.slots += self.lap_end(&mut lap);
@@ -2006,6 +2502,22 @@ impl Live {
         self.synced = Some(self.world.tick);
         // spec: S-0110 claim 11 (a building's glow from the tick it is placed; none after the step that follows its removal)
         self.glows.update(&self.world);
+        // Step 3 (P03/Q01): advance per-object animation clocks, refresh qualified suppression,
+        // and update viewer-independent prev_vehicle_state snapshot.
+        let dt_ms = self.tick_dt_ms();
+        let shown_tick = self.shown_tick();
+        self.model_anim.advance_tick(
+            &self.world,
+            dt_ms,
+            shown_tick,
+            self.view_mode,
+            self.watch_sight.as_ref(),
+            &self.types,
+            &self.models,
+            &self.mobile_meta,
+        );
+        self.refresh_qualified_custom_suppression();
+        self.prev_vehicle_state = super::model_anim::snapshot_vehicle_states(&self.world);
         self.laps.layers += self.lap_end(&mut lap);
     }
 
@@ -2082,6 +2594,15 @@ impl Live {
         if let Some(effects) = &mut self.vehicle_effects {
             effects.clear();
         }
+        self.mod_vfx.reset(Some(&self.rules));
+        self.cell_pass_invalid = true;
+        self.completed_suppressed_playbacks.clear();
+        self.qualified_custom_suppression.clear();
+        self.prev_authorized_buildings.clear();
+        self.painter.prune_buildings(|_| false);
+        self.policy_reset_pending = false;
+        self.anim_view_gen = self.anim_view_gen.wrapping_add(1);
+        self.last_anim_sig.clear();
         self.target_lines.clear();
         self.lines.beams.clear();
         self.lines.flashes.clear();
@@ -2122,6 +2643,29 @@ impl Live {
         self.synced = Some(self.world.tick);
         // spec: S-0110 claims 11 and 12 (the glows of the buildings in play in the game put in place, in the order that game carries)
         self.glows.rebuild(&self.world);
+        self.model_anim.reseed_from_world(
+            &self.world,
+            self.view_mode,
+            self.watch_sight.as_ref(),
+            &self.types,
+            &self.models,
+            &self.mobile_meta,
+            self.shown_tick(),
+        );
+        self.prev_vehicle_state = super::model_anim::snapshot_vehicle_states(&self.world);
+        self.seed_active_deploy_links_resumed();
+        self.refresh_qualified_custom_suppression();
+    }
+
+    /// Common draw policy for stock animations and prospective deploy competitors.
+    fn anim_shown(&self, a: &LiveAnim, sensors: &mut Option<Vec<ObjectId>>) -> bool {
+        self.watch_sight.as_ref().is_none_or(|s| {
+            s.clear(&self.world, a.pos.cell())
+                && [a.owner, a.ring, a.drainer, a.shooter.map(|(id, _)| id)]
+                    .into_iter()
+                    .flatten()
+                    .all(|id| self.world.obj(id).is_none_or(|o| s.body(&self.world, o)))
+        }) && self.warning_shown(a, sensors)
     }
 
     /// Whether the viewer sees playing animation `a`: every animation but a
@@ -2196,7 +2740,7 @@ impl Live {
                 // spec: S-0202 claim 14 (a resource glint has no position: not drawn)
                 (None, None) => continue,
             };
-            let name = s.player.name.clone();
+            let name = super::model_anim::sim_player_anim_bytes(&s.player.name).into_owned();
             let serial = self.anim_serial;
             match s.role {
                 // spec: S-0010 claim 19 (a tile animation started before the second pass does not survive loading)
@@ -2289,7 +2833,13 @@ impl Live {
             .makers
             .iter()
             .filter(|(id, _)| !making.contains(id))
-            .map(|(&id, m)| (id, m.player.name.clone(), m.pos))
+            .map(|(&id, m)| {
+                (
+                    id,
+                    super::model_anim::sim_player_anim_bytes(&m.player.name).into_owned(),
+                    m.pos,
+                )
+            })
             .collect();
         for (id, name, pos) in makers {
             self.counts.anims += 1;
@@ -2907,42 +3457,89 @@ impl Live {
         self.vehicle_effects = Some(VehicleEffects::new(sheet, self.setup.skirmish.network));
     }
 
-    pub(crate) fn set_mod_effects(&mut self, effects: crate::game::mod_package::ModEffects) {
-        if effects.is_empty() {
-            self.vehicle_effects = None;
-        } else {
-            self.vehicle_effects = Some(VehicleEffects::from_mod_effects(
-                effects,
-                self.setup.skirmish.network,
-            ));
+    fn compute_view_mode(
+        viewer: Option<HouseId>,
+        watch_sight: Option<&super::watch::Sight>,
+    ) -> super::model_anim::ViewMode {
+        match (viewer, watch_sight) {
+            (_, Some(s)) => super::model_anim::ViewMode::WatchedHouse {
+                house: s.house,
+                fog: s.fog(),
+            },
+            (Some(h), None) => super::model_anim::ViewMode::LocalPlayer(h),
+            (None, None) => super::model_anim::ViewMode::Overview,
         }
+    }
+
+    fn apply_view_policy(
+        &mut self,
+        new_viewer: Option<HouseId>,
+        new_watch_sight: Option<super::watch::Sight>,
+    ) {
+        let new_mode = Self::compute_view_mode(new_viewer, new_watch_sight.as_ref());
+        if self.viewer != new_viewer {
+            // spec: S-0513 claim 33 (a source marker belongs to its viewer; dropped ONLY on viewer change)
+            self.drop_source_marker();
+        }
+        self.viewer = new_viewer;
+        self.watch_sight = new_watch_sight;
+        if self.view_mode != new_mode {
+            self.view_mode = new_mode;
+            // Full viewer-dependent presentation reset (Section 0.3 / N04), keeping
+            // viewer-independent `active_deploy_links` & `prev_vehicle_state` intact!
+            if let Some(effects) = &mut self.vehicle_effects {
+                effects.clear();
+            }
+            self.mod_vfx.reset(Some(&self.rules));
+            if self.decal_splice_len > 0 {
+                self.cell_pass_invalid = true;
+            }
+            self.model_anim.reset(Some(self.shown_tick()));
+            self.completed_suppressed_playbacks.clear();
+            self.qualified_custom_suppression.clear();
+            self.policy_reset_pending = true;
+            self.anim_view_gen = self.anim_view_gen.wrapping_add(1);
+            self.last_anim_sig.clear();
+        }
+    }
+
+    /// Consumes any deferred `ViewMode` policy reset in the canonical world pass,
+    /// reseeding observable pose history with `attack_cutoff_tick = Some(shown_tick)`.
+    pub(crate) fn consume_policy_reset(&mut self) {
+        if !std::mem::take(&mut self.policy_reset_pending) {
+            return;
+        }
+        self.model_anim.reseed_from_world(
+            &self.world,
+            self.view_mode,
+            self.watch_sight.as_ref(),
+            &self.types,
+            &self.models,
+            &self.mobile_meta,
+            self.shown_tick(),
+        );
+        self.prev_authorized_buildings.clear();
+        self.painter.prune_buildings(|_| false);
+        self.refresh_qualified_custom_suppression();
     }
 
     /// Sets the house whose eyes the cloak drawing uses (S-0516 claims 28
     /// and 29); `None` draws every object as its owner sees it.
     pub fn set_viewer(&mut self, viewer: Option<HouseId>) {
-        if self.viewer != viewer {
-            // spec: S-0513 claim 33 (a source marker belongs to its viewer)
-            self.drop_source_marker();
-            // Don't carry losses seen from one viewpoint into another.
-            if let Some(effects) = &mut self.vehicle_effects {
-                effects.clear();
-            }
-        }
-        self.viewer = viewer;
+        let kept_sight = self.watch_sight.clone();
+        self.apply_view_policy(viewer, kept_sight);
     }
 
     pub(crate) fn set_watch_sight(&mut self, sight: Option<super::watch::Sight>) {
-        self.set_viewer(sight.as_ref().map(|s| s.house));
-        self.watch_sight = sight;
+        let new_viewer = sight.as_ref().map(|s| s.house);
+        self.apply_view_policy(new_viewer, sight);
     }
 
     /// Restore the local player's view after watching or replacing a scene.
     /// Going through overview would drop the same house's source marker.
     pub(crate) fn set_local_viewer(&mut self, house: HouseId) {
         // spec: S-0513 claim 33. Only a change of viewer ends its marker here.
-        self.set_viewer(Some(house));
-        self.watch_sight = None;
+        self.apply_view_policy(Some(house), None);
     }
 
     fn watch_cell(&self, c: CellXY) -> bool {
@@ -2990,6 +3587,41 @@ impl Live {
     /// shadow unless uncloaked. The rippling image has no warp effect here
     /// yet; it is drawn 50 % translucent (our placeholder, presentation only).
     /// A disguise is not drawn as its disguise yet (S-0516 claim 37).
+    fn apply_cloak_and_style(&self, id: ObjectId, items: &mut Vec<Item>) {
+        self.apply_cloak(id, items);
+        if items.is_empty() {
+            return;
+        }
+        let Some(o) = self.world.obj(id) else {
+            return;
+        };
+        let Some(style) = self.mod_vfx.winning_status_style(
+            &self.world,
+            o,
+            self.shown_tick(),
+            self.view_mode,
+            self.watch_sight.as_ref(),
+        ) else {
+            return;
+        };
+        use glasnost_render::compose::Paint;
+        for item in items.iter_mut() {
+            let (mut shade, existing) = match item.paint {
+                Paint::Lit(s) => (s, None),
+                Paint::Translucent(s, t) => (s, Some(t)),
+                _ => continue,
+            };
+            shade = shade.with_styled(true);
+            if let Some(tint) = style.tint {
+                shade = shade.with_tint(tint);
+            }
+            item.paint = match combine_codes(existing, style.translucency) {
+                Some(t) => Paint::Translucent(shade, t),
+                None => Paint::Lit(shade),
+            };
+        }
+    }
+
     fn apply_cloak(&self, id: ObjectId, items: &mut Vec<Item>) {
         use glasnost_sim::cloak::view;
         let w = &self.world;
@@ -3416,7 +4048,8 @@ impl Live {
             };
             if a.player.name != m.player.name {
                 a.player = m.player.clone();
-                a.entry = table.get(&m.player.name.to_ascii_uppercase()).cloned();
+                let canon = super::model_anim::sim_player_anim_bytes(&m.player.name);
+                a.entry = table.get(&canon.to_ascii_uppercase()).cloned();
             }
             a.frame = Some(m.player.frame());
             let house = m
@@ -3449,7 +4082,13 @@ impl Live {
             .anims
             .iter()
             .filter(|(id, _)| !shown.contains(id))
-            .map(|(&id, d)| (id, d.player.name.clone(), d.pos))
+            .map(|(&id, d)| {
+                (
+                    id,
+                    super::model_anim::sim_player_anim_bytes(&d.player.name).into_owned(),
+                    d.pos,
+                )
+            })
             .collect();
         for (id, name, pos) in new {
             self.counts.anims += 1;
@@ -3468,7 +4107,8 @@ impl Live {
             };
             if a.player.name != d.player.name {
                 a.player = d.player.clone();
-                a.entry = table.get(&d.player.name.to_ascii_uppercase()).cloned();
+                let canon = super::model_anim::sim_player_anim_bytes(&d.player.name);
+                a.entry = table.get(&canon.to_ascii_uppercase()).cloned();
             }
             a.frame = Some(d.player.frame());
             a.pos = d.pos;
@@ -3511,7 +4151,8 @@ impl Live {
             };
             if a.player.name != s.player.name {
                 // spec: S-0109 claim 15 (the same animation continues as the follow-up type)
-                a.entry = table.get(&s.player.name.to_ascii_uppercase()).cloned();
+                let canon = super::model_anim::sim_player_anim_bytes(&s.player.name);
+                a.entry = table.get(&canon.to_ascii_uppercase()).cloned();
             }
             // spec: S-0109 claim 28 (no viewer-dependent cosmetic stream substitutes for the playback draws: the stage shown is the simulation's)
             // design: render (#142) (copied only when it differs: a copy is a fresh clone of its name and fields)
@@ -3572,18 +4213,55 @@ impl Live {
     /// game state): animations start playing; shots, detonations and
     /// animations without art become short-lived markers.
     fn take_effects(&mut self) {
+        use super::model_anim::{
+            ActiveDeployLink, DeployAnimSource, DeployDir, DeployProvenance, PlaybackHandle,
+            TickEffectIndex, attribute_deploy_events,
+        };
         let now = self.shown_tick();
+        let dt_ms = self.tick_dt_ms();
         let at = |p: glasnost_sim::world::Pos| project_lifted(p.x, p.y, p.z);
+
+        // Whole-batch kill index + viewer-independent deploy attribution BEFORE
+        // both VehicleEffects and ModVfxPlayer and LiveAnim creation (Section 0.4, R01/R05).
+        let kill_index = TickEffectIndex::build(&self.world.effects);
+        let deploy_sources = attribute_deploy_events(
+            &self.world,
+            &self.world.effects,
+            &kill_index,
+            &self.prev_vehicle_state,
+        );
         if let Some(effects) = &mut self.vehicle_effects {
-            effects.tick(&self.world, self.viewer, self.watch_sight.as_ref());
+            effects.tick_with_context(
+                &self.world,
+                self.view_mode,
+                self.watch_sight.as_ref(),
+                &kill_index,
+                &deploy_sources,
+            );
         }
         let effects = std::mem::take(&mut self.world.effects);
+        self.mod_vfx.take_effects(
+            &self.world,
+            &effects,
+            &kill_index,
+            &deploy_sources,
+            dt_ms,
+            self.view_mode,
+            self.watch_sight.as_ref(),
+        );
+        self.model_anim.capture_tick_events(
+            &self.world,
+            &effects,
+            &kill_index,
+            self.view_mode,
+            self.watch_sight.as_ref(),
+        );
         // spec: S-0113 claim 19 and State and ordering (the rocking step is the first part of a body's turn, once per game tick and not per drawn frame; the tick's pushes then set the rates, which show from the next step)
         self.rocking.advance(&self.world);
         self.rocking.take(&self.world, &effects);
         // spec: S-0102 claim 22 (the walk counter grows in a tick, once per game tick and not per drawn frame)
         self.walks.advance(&self.world, &self.walk_rates);
-        for e in &effects {
+        for (event_idx, e) in effects.iter().enumerate() {
             if let Effect::Superweapon {
                 event, house, pos, ..
             } = e
@@ -3679,6 +4357,24 @@ impl Live {
                     // nocite: our own diagnostics (#442)
                     a.cause = "an animation event of the simulation";
                 }
+                if let Some(DeployAnimSource::Owned(vid)) = deploy_sources.get(event_idx).copied()
+                    && let Some(o) = self.world.obj(vid)
+                    && let Some((dir, since_tick)) = DeployDir::of_form(o.econ.deploy.form)
+                {
+                    let handle = match *id {
+                        Some(sim_id) => PlaybackHandle::Sim(sim_id),
+                        None => PlaybackHandle::Serial(serial),
+                    };
+                    if let Some(link) = ActiveDeployLink::new(
+                        &self.world,
+                        o,
+                        dir,
+                        since_tick,
+                        DeployProvenance::Linked(handle),
+                    ) {
+                        self.active_deploy_links.insert(vid, link);
+                    }
+                }
                 if !sprite && self.debug_markers {
                     self.transients.push(Transient {
                         kind: TransientKind::Anim,
@@ -3704,7 +4400,7 @@ impl Live {
                 }
             }
         }
-        for e in &effects {
+        for (event_idx, e) in effects.iter().enumerate() {
             if let Effect::Maker {
                 id,
                 name,
@@ -3719,6 +4415,45 @@ impl Live {
                 if let Some(a) = anim_mut(&mut self.anims, serial) {
                     a.maker = Some(*id);
                 }
+                if let Some(DeployAnimSource::Owned(vid)) = deploy_sources.get(event_idx).copied()
+                    && let Some(o) = self.world.obj(vid)
+                    && let Some((dir, since_tick)) = DeployDir::of_form(o.econ.deploy.form)
+                    && let Some(link) = ActiveDeployLink::new(
+                        &self.world,
+                        o,
+                        dir,
+                        since_tick,
+                        DeployProvenance::Linked(PlaybackHandle::Maker(*id)),
+                    )
+                {
+                    self.active_deploy_links.insert(vid, link);
+                }
+            }
+        }
+        // Record FreshUnmatched for any newly transitioning surviving vehicle that did not
+        // receive a unique provable Owned deploy link this tick (Section 1.4).
+        for o in self.world.objects.non_terrain_values() {
+            if !o.on_map || o.kind != SimKind::Vehicle {
+                continue;
+            }
+            let Some((dir, since_tick)) = DeployDir::of_form(o.econ.deploy.form) else {
+                continue;
+            };
+            if self
+                .active_deploy_links
+                .get(&o.id)
+                .is_some_and(|l| l.dir == dir && l.transition_tick == since_tick)
+            {
+                continue;
+            }
+            if let Some(link) = ActiveDeployLink::new(
+                &self.world,
+                o,
+                dir,
+                since_tick,
+                DeployProvenance::FreshUnmatched,
+            ) {
+                self.active_deploy_links.insert(o.id, link);
             }
         }
         for e in &effects {
@@ -4239,12 +4974,13 @@ impl Live {
     /// (S-0105 claim 6), read from the placement tick the game keeps, so a
     /// loaded, joined or caught-up game times each turn as a played one
     /// does (#81); 0 for an object the game does not hold.
+    #[cfg(test)]
     pub(crate) fn ticks_since_placed(&self, id: ObjectId) -> u32 {
         // spec: S-0105 claim 6 (When the turn starts: t₀ is the tick number current at each placement, which the game keeps through a warp's appearance and sets at a drop-pod stand-in's end; First appearance: a drawn frame shows ε = n − t₀, n the tick number current while it is drawn; Saved games: the turn and the tick number survive a save)
         // design: render (#81) a joined game's placement ticks are read as a loaded game's (joining is outside the spec)
-        let tick = self.world.tick;
-        let since = self.world.obj(id).map_or(tick, |o| o.placed_tick);
-        (tick - since).max(0) as u32
+        self.world
+            .obj(id)
+            .map_or(0, |o| placement_age(self.world.tick, o))
     }
 
     /// The body admission test shared by drawing and picking (#555).
@@ -4262,7 +4998,19 @@ impl Live {
         let drawn_type = match o.econ.deploy.form {
             Form::Mobile => o.type_index,
             Form::Deploying { .. } | Form::Undeploying { .. } => return None,
-            Form::Deployed => deployed_image(w, o.id).unwrap_or(o.type_index),
+            Form::Deployed => {
+                if super::model_anim::real_type_authorized(
+                    w,
+                    self.view_mode,
+                    self.watch_sight.as_ref(),
+                    o,
+                ) {
+                    let idx =
+                        super::model_anim::authorized_art_index(w, o, &self.types, &self.models)?;
+                    return Some((import_kind(o.kind)?, idx));
+                }
+                deployed_image(w, o.id).unwrap_or(o.type_index)
+            }
         };
         let idx = (*self.types.get(&(o.kind, drawn_type))?)?;
         Some((import_kind(o.kind)?, idx))
@@ -4273,6 +5021,20 @@ impl Live {
         let w = &self.world;
         let o = w.obj(id)?;
         let (kind, idx) = self.mobile_type(w, o)?;
+        let allow_custom_model = super::model_anim::real_type_authorized(
+            w,
+            self.view_mode,
+            self.watch_sight.as_ref(),
+            o,
+        );
+        let anim_pose = if allow_custom_model {
+            self.models.get(&(kind, idx)).and_then(|model| {
+                self.model_anim
+                    .evaluate_object(w, o, model, self.shown_tick())
+            })
+        } else {
+            None
+        };
         let owner = self.house_name(o.owner);
         let unit = self.rules.unit(o.kind, o.type_index);
         let infantry = o.infantry.as_ref().map(|s| {
@@ -4339,16 +5101,15 @@ impl Live {
             ground
         };
         let above = o.pos.z - surface;
+        let (body, turret, elevation) = mobile_angles(w, o, fire_angle);
         Some(Mobile {
             kind,
             idx,
             owner,
             pos: (o.pos.x, o.pos.y, o.pos.z),
-            // spec: S-0206 F1 (the facings' values at the current tick number)
-            body: o.body.value(w.tick),
-            turret: o.turret.value(w.tick),
-            // spec: S-0105 claim 6 (placed level, then turned toward the fire angle; First appearance: a drawn frame shows ε = n − t₀ with n the tick number current while it is drawn)
-            elevation: voxel::barrel_elevation_after(fire_angle, self.ticks_since_placed(id)),
+            body,
+            turret,
+            elevation,
             // spec: S-0105 claim 16 and S-0609 claim 14 (the animation-frame counter as the simulation keeps it; the bit pattern, taken modulo the frame count)
             anim: o.combat.anim_frame as u32,
             infantry,
@@ -4394,7 +5155,263 @@ impl Live {
             },
             // spec: S-0104 claim 13 (the bridge-deck rows of vehicles and infantry)
             deck: o.layer == Layer::Deck,
+            allow_custom_model,
+            anim_pose,
         })
+    }
+
+    /// Draw-time mobile admission & custom model/deploy resolution (keeping public
+    /// `Live::mobile` & `mobile_type` unchanged for picking, K11/L01/P01/F01/F02).
+    fn mobile_for_draw(
+        &mut self,
+        inputs: &Inputs,
+        scene: &mut Scene,
+        id: ObjectId,
+        battlefield: Option<[i64; 4]>,
+        deploy: &mut DeployPass,
+        coverage_budget: &mut usize,
+    ) -> Option<Mobile> {
+        use super::model_anim::{DeployProvenance, authorized_art_index, real_type_authorized};
+        use glasnost_sim::econ::inplace::Form;
+
+        let o = self.world.obj(id)?;
+        if !o.kind.is_mobile()
+            || !o.on_map
+            || self
+                .watch_sight
+                .as_ref()
+                .is_some_and(|s| !s.body(&self.world, o))
+        {
+            return None;
+        }
+        let allow_custom_model =
+            real_type_authorized(&self.world, self.view_mode, self.watch_sight.as_ref(), o);
+        let art_kind = import_kind(o.kind)?;
+        let idx = if allow_custom_model {
+            let idx = authorized_art_index(&self.world, o, &self.types, &self.models)?;
+            if matches!(
+                o.econ.deploy.form,
+                Form::Deploying { .. } | Form::Undeploying { .. }
+            ) {
+                self.models.get(&(art_kind, idx))?.animations.deploy?;
+                // Only a playback that actually emits visible pixels competes.
+                if let Some(link) = self.active_deploy_links.get(&id)
+                    && !matches!(link.provenance, DeployProvenance::Linked(_))
+                    && deploy.competes(link, o, &self.rules, self.shown_tick(), |a| {
+                        self.painter.anim_emits_visible_item(
+                            inputs,
+                            scene,
+                            a.idx,
+                            a.frame,
+                            (a.pos.x, a.pos.y, a.pos.z),
+                            battlefield,
+                            coverage_budget,
+                        )
+                    })
+                {
+                    return None;
+                }
+            }
+            idx
+        } else {
+            self.mobile_type(&self.world, o)?.1
+        };
+        let anim_pose = if allow_custom_model {
+            self.models.get(&(art_kind, idx)).and_then(|model| {
+                self.model_anim
+                    .evaluate_object(&self.world, o, model, self.shown_tick())
+            })
+        } else {
+            None
+        };
+
+        let owner = self.house_name(o.owner);
+        let unit = self.rules.unit(o.kind, o.type_index);
+        let infantry = o.infantry.as_ref().map(|s| {
+            let wet = || {
+                o.layer == Layer::Ground
+                    && self.world.cells.cell(o.pos.cell()).is_some_and(|c| {
+                        c.land == land::WATER
+                            || (!self.rules.quirks.tread_default_water_only
+                                && c.land == land::BEACH)
+                    })
+            };
+            let key = match s.seq {
+                Some(q) => q.key(),
+                None if wet() => "tread",
+                None => "stand",
+            };
+            let e = unit.and_then(|u| u.sequences.get(key));
+            InfantryFrame {
+                start: e.map_or(0, |e| e.start),
+                count: e.map_or(0, |e| e.count),
+                multiplier: e.map_or(0, |e| e.multiplier),
+                stage: if s.seq.is_some() {
+                    s.stage(self.shown_tick())
+                } else {
+                    0
+                },
+            }
+        });
+        let (fire_angle, tilt_crash_jumpjet) = self
+            .mobile_meta
+            .get(&(art_kind, idx))
+            .copied()
+            .unwrap_or_else(|| {
+                (
+                    super::build::fire_angle(inputs, art_kind, idx),
+                    super::build::rule_bool(
+                        inputs.import,
+                        art_kind,
+                        idx,
+                        b"TiltCrashJumpjet",
+                        false,
+                    ),
+                )
+            });
+        let tilt_crash = match self.types.get(&(o.kind, o.type_index)).copied().flatten() {
+            Some(i) if i == idx => tilt_crash_jumpjet,
+            Some(i) => self.mobile_meta.get(&(art_kind, i)).map_or_else(
+                || super::build::rule_bool(inputs.import, art_kind, i, b"TiltCrashJumpjet", false),
+                |&(_, t)| t,
+            ),
+            None => false,
+        };
+        let walk = if art_kind == Kind::Vehicles {
+            self.walks.of(id)
+        } else {
+            super::walk::Walk::default()
+        };
+        let shadow = (art_kind == Kind::Aircraft || art_kind == Kind::Vehicles)
+            .then(|| shadow_anchor(&self.world, o));
+        let ground = shadow.map_or_else(|| self.world.surface_at(o.pos.x, o.pos.y), |s| s.ground);
+        let deck_marked = o.air.as_ref().is_some_and(|a| a.deck);
+        let surface = if o.layer == Layer::Deck || deck_marked {
+            ground + glasnost_sim::hover::DECK
+        } else {
+            ground
+        };
+        let above = o.pos.z - surface;
+        let (body, turret, elevation) = mobile_angles(&self.world, o, fire_angle);
+        Some(Mobile {
+            kind: art_kind,
+            idx,
+            owner,
+            pos: (o.pos.x, o.pos.y, o.pos.z),
+            body,
+            turret,
+            elevation,
+            anim: o.combat.anim_frame as u32,
+            infantry,
+            object: sim_code(id),
+            harvesting: if o.econ.harvest.is_some() {
+                super::harvesting::of(&self.world, id, walk.counter as i32)
+            } else {
+                None
+            },
+            walk,
+            shadow,
+            alternative: o.spawn.is_some()
+                && glasnost_sim::spawn::any_docked(&self.world, id) == Some(false),
+            attitude: jumpjet_tilt(
+                attitude_with(&self.world, o, &self.rocking),
+                &self.world,
+                o,
+                tilt_crash,
+            ),
+            disabled: art_kind == Kind::Vehicles
+                && glasnost_sim::econ::power::unit_disabled(&self.world, id),
+            above,
+            protection: self.protection_look(o),
+            generic_shadow: (art_kind == Kind::Infantry)
+                .then(|| generic_shadow(&self.world, o))
+                .flatten(),
+            berserk: o.combat.berserk.is_some().then(|| {
+                self.viewer.is_some_and(|v| {
+                    !glasnost_sim::econ::shroud::explored(&self.world, v, o.pos.cell())
+                })
+            }),
+            turret_index: if art_kind == Kind::Vehicles {
+                super::build::selected_turret_index(
+                    &self.world,
+                    id,
+                    self.shown_tick(),
+                    inputs.import.turret_tables.get(&idx),
+                )
+            } else {
+                None
+            },
+            deck: o.layer == Layer::Deck,
+            allow_custom_model,
+            anim_pose,
+        })
+    }
+
+    fn has_custom_building_model(&self, o: &Object) -> bool {
+        let Some(idx) = self.types.get(&(o.kind, o.type_index)).copied().flatten() else {
+            return false;
+        };
+        self.models.contains_key(&(Kind::Buildings, idx))
+    }
+
+    /// Always checks `real_type_authorized` FIRST before model lookup (Section 0.4 / N08).
+    fn wants_live_custom_building(&self, o: &Object) -> bool {
+        super::model_anim::real_type_authorized(
+            &self.world,
+            self.view_mode,
+            self.watch_sight.as_ref(),
+            o,
+        ) && self.has_custom_building_model(o)
+    }
+
+    fn ghost_visible(&self, ghost: &super::model_anim::DeathGhost) -> bool {
+        let p = ghost.kill.pos;
+        super::model_anim::point_visible(
+            &self.world,
+            self.view_mode.house(),
+            self.watch_sight.as_ref(),
+            p,
+        ) && self
+            .models
+            .get(&(ghost.art_kind, ghost.art_idx))
+            .is_some_and(|model| {
+                super::build::model_visible(
+                    self.object_view(),
+                    project_lifted(p.x, p.y, p.z),
+                    None,
+                    model,
+                )
+            })
+    }
+
+    fn has_transient_building_ownership(&self, o: &Object) -> bool {
+        if !super::model_anim::real_type_authorized(
+            &self.world,
+            self.view_mode,
+            self.watch_sight.as_ref(),
+            o,
+        ) {
+            return false;
+        }
+        let has_style = self
+            .mod_vfx
+            .winning_status_style(
+                &self.world,
+                o,
+                self.shown_tick(),
+                self.view_mode,
+                self.watch_sight.as_ref(),
+            )
+            .is_some();
+        if has_style {
+            return true;
+        }
+        let Some(idx) = self.types.get(&(o.kind, o.type_index)).copied().flatten() else {
+            return false;
+        };
+        self.models
+            .get(&(Kind::Buildings, idx))
+            .is_some_and(|m| m.is_animated() || m.is_articulated() || m.max_scale > 1)
     }
 
     /// The drawn frame of a tick that no one sees (a rejoining peer's
@@ -4538,6 +5555,157 @@ impl Live {
             || self.requested_enhanced != self.installed_enhanced
     }
 
+    /// Queues a new VFX quality setting without mutating live pools until the
+    /// next permitted body redraw (`install_queued_settings == true`, Section 2.3).
+    pub(crate) fn set_requested_vfx_quality(&mut self, q: crate::settings::VfxQuality) {
+        self.requested_vfx_quality = q;
+    }
+
+    /// Whether a queued VFX quality change awaits a permitted body redraw.
+    pub(crate) fn vfx_quality_stale(&self) -> bool {
+        self.requested_vfx_quality != self.installed_vfx_quality
+    }
+
+    /// The VFX quality tier currently installed in `ModVfxPlayer`.
+    #[cfg(test)]
+    pub(crate) fn installed_vfx_quality(&self) -> crate::settings::VfxQuality {
+        self.installed_vfx_quality
+    }
+
+    /// Controls whether queued presentation settings (VFX quality) may be
+    /// installed during the next `redraw` (false while redraw-suppressed, Q05).
+    pub(crate) fn set_install_queued_settings(&mut self, allow: bool) {
+        self.install_queued_settings = allow;
+    }
+
+    /// Whether the animated pose scheduler has pending Phase A/B work requiring another redraw.
+    pub(crate) fn has_pending_redraw(&self) -> bool {
+        self.cell_pass_invalid || self.painter.has_pending_animated_redraw()
+    }
+
+    /// Monotonically applies a higher GPU degradation tier, evicting dynamic
+    /// caches, downgrading HD sheets in place + remapping retained item image IDs,
+    /// evicting unused optional sheets at Tier 2+ (Round 16 F03), and rebuilding
+    /// terrain tiles and props when their density or availability changes.
+    pub(crate) fn apply_gpu_degrade_tier(
+        &mut self,
+        inputs: &Inputs,
+        scene: &mut Scene,
+        tier: crate::art::GpuDegradeTier,
+    ) {
+        use std::collections::HashSet;
+        if tier <= self.gpu_degrade_tier {
+            return;
+        }
+        self.gpu_degrade_tier = tier;
+        self.painter.set_gpu_degrade_tier(tier);
+
+        // Retire the entire published draw list before evicting any dynamic
+        // slots. Only the retained sources below can survive the transaction.
+        self.cell_pass_invalid = true;
+        scene.items.clear();
+        scene.cell_pass_len = 0;
+        self.kept_overlays.clear();
+        self.live_overlays.clear();
+        self.painter.prune_buildings(|_| false);
+
+        // 1. Evict dynamic poses, composites, and gather tileset slots to release.
+        let (tileset_rgba, tileset_idx) = self.painter.evict_dynamic_caches_for_tier(scene, tier);
+
+        // 2. Downgrade resident Painter::frames and ModVfxPlayer sheets in place.
+        let max_scale = tier.max_scale();
+        let frame_report =
+            self.painter
+                .downgrade_frames_in_place_for_tier(scene, inputs.assets, max_scale);
+
+        // Collect protected image IDs referenced by retained art & active decals (F03).
+        let mut protected: HashSet<u32> = HashSet::new();
+        let remap_items = |items: &mut [Item], remap: &BTreeMap<u32, u32>| {
+            for item in items {
+                if let Some(&new_id) = remap.get(&item.image) {
+                    item.image = new_id;
+                }
+            }
+        };
+        if !frame_report.duplicate_remap.is_empty() {
+            remap_items(&mut self.cell_pass, &frame_report.duplicate_remap);
+            for g in &mut self.static_ground {
+                remap_items(&mut g.items, &frame_report.duplicate_remap);
+            }
+            for (_, g) in &mut self.static_layered {
+                remap_items(&mut g.items, &frame_report.duplicate_remap);
+            }
+        }
+
+        // 3. Regenerate all references before releasing prohibited map art.
+        if !tileset_rgba.is_empty() || !tileset_idx.is_empty() {
+            self.rebuild_map_art(inputs, scene);
+            if self
+                .painter
+                .release_evicted_tileset_slots(scene, &tileset_rgba, &tileset_idx)
+            {
+                // Outgoing HD buffers can leave no room even for 1×. Retry once
+                // after retirement, before exposing or protecting the final references.
+                self.rebuild_map_art(inputs, scene);
+            }
+        }
+
+        for item in self
+            .cell_pass
+            .iter()
+            .chain(self.static_ground.iter().flat_map(|g| g.items.iter()))
+            .chain(self.static_layered.iter().flat_map(|(_, g)| g.items.iter()))
+            .chain(self.live_overlays.iter())
+        {
+            protected.insert(item.image);
+        }
+        protected.extend(self.mod_vfx.active_decal_image_ids().iter().copied());
+
+        // 4. Downgrade & evict ModVfxPlayer and legacy VehicleEffects sheets (F03).
+        let vfx_report = self.mod_vfx.apply_gpu_degrade_tier(scene, tier, &protected);
+        if let Some(effects) = &mut self.vehicle_effects {
+            effects.apply_gpu_degrade_tier(scene, tier, &protected);
+        }
+
+        // 5. Round 16 F03: at Tier 2+, evict unused optional Painter::frames slots.
+        if tier >= crate::art::GpuDegradeTier::Tier2 {
+            self.painter
+                .evict_unused_optional_for_tier2(scene, &protected);
+        }
+
+        // 6. Release redundant slots AFTER remapping/rebuilding all retained references.
+        self.painter
+            .release_redundant_slots(scene, &frame_report.redundant_hd_ids);
+        self.mod_vfx
+            .release_redundant_slots(scene, &vfx_report.redundant_hd_ids);
+
+        // The enclosing canonical-world transaction must finish with a full
+        // redraw before preflight or CPU composition can see the scene.
+        self.mod_vfx.mark_decals_paint_dirty();
+        self.anim_view_gen = self.anim_view_gen.wrapping_add(1);
+        self.last_anim_sig.clear();
+    }
+
+    fn rebuild_map_art(&mut self, inputs: &Inputs, scene: &mut Scene) {
+        let lighting_inputs = Inputs {
+            cells: Some(&self.world.cells.grid),
+            ..*inputs
+        };
+        let (new_terrain_end, new_ground_pass_len) =
+            self.painter.rebuild_terrain_and_props_for_tier(
+                &lighting_inputs,
+                scene,
+                self.gpu_degrade_tier,
+                &mut self.cell_pass,
+                self.terrain_items_end,
+                self.ground_pass_len,
+                &mut self.terrain_layout,
+                &mut self.static_ground,
+            );
+        self.terrain_items_end = new_terrain_end;
+        self.ground_pass_len = new_ground_pass_len;
+    }
+
     /// Whether a frame put off ([`Live::put_off_frame`]) waits for a
     /// redraw (design: render (#138)).
     pub fn owes_frame(&self) -> bool {
@@ -4617,6 +5785,14 @@ impl Live {
     /// ground entries are reused and the mobile objects are drawn from the
     /// game, all in ground-layer order.
     pub fn redraw(&mut self, inputs: &Inputs, scene: &mut Scene) {
+        // Step 0: consume deferred ViewMode policy reset & install queued VFX quality
+        // ONLY when `install_queued_settings == true` (Section 0.3 / Q05).
+        self.consume_policy_reset();
+        if self.install_queued_settings && self.requested_vfx_quality != self.installed_vfx_quality
+        {
+            self.mod_vfx.set_quality(self.requested_vfx_quality);
+            self.installed_vfx_quality = self.requested_vfx_quality;
+        }
         // design: render (#138) (this redraw draws every frame put off before it)
         self.owed = false;
         self.sync_voxels(inputs, scene);
@@ -4624,14 +5800,8 @@ impl Live {
         let mut lap = self.lap_start();
         // design: render (#139) (the redraw finds the status order afresh)
         self.kept_status_order = None;
-        self.drawn_view = self.battlefield.map(|((ox, oy), (vw, vh))| {
-            [
-                i64::from(ox) - OBJECT_SCROLL_MARGIN,
-                i64::from(oy) - OBJECT_SCROLL_MARGIN,
-                i64::from(ox) + i64::from(vw) + OBJECT_SCROLL_MARGIN,
-                i64::from(oy) + i64::from(vh) + OBJECT_SCROLL_MARGIN,
-            ]
-        });
+        self.drawn_body_ids.clear();
+        self.drawn_view = self.padded_battlefield();
         self.learn_types(inputs);
         // design: render (#146) (the mobile objects the tick's sync placed are not evaluated again for the game at that tick: objects enter and leave the map only in a tick, and orders wait for the next)
         if self.synced.take() == Some(self.world.tick) {
@@ -4641,10 +5811,170 @@ impl Live {
         }
         self.sort_upper_layers();
         self.laps.layers += self.lap_end(&mut lap);
-        let mobiles: Vec<_> = self
-            .mobile_order()
-            .filter_map(|id| self.mobile(inputs, id).map(|m| (id, m)))
+
+        // Resolve pending DeathGhosts BEFORE unified animated pose admission (Section 1.4).
+        self.model_anim
+            .resolve_pending_ghosts(&self.rules, inputs.import, &self.models);
+
+        let view = self.object_view();
+        let battlefield = self.battlefield_rect(0);
+        let mobile_ids: Vec<ObjectId> = self.mobile_order().collect();
+        let mut deploy = DeployPass::new(self);
+        self.painter.begin_coverage_pass();
+        let mut coverage_budget: usize = 65_536;
+        let mobiles: Vec<_> = mobile_ids
+            .into_iter()
+            .filter_map(|id| {
+                self.mobile_for_draw(
+                    inputs,
+                    scene,
+                    id,
+                    battlefield,
+                    &mut deploy,
+                    &mut coverage_budget,
+                )
+                .map(|m| (id, m))
+            })
             .collect();
+
+        self.deploy_view_dependent = deploy.view_dependent;
+        let suppressed = deploy.suppressed;
+        #[cfg(test)]
+        {
+            self.deploy_work = deploy.work;
+        }
+        drop(deploy.groups);
+
+        // Unified deterministic animated pose admission for authorized live animated
+        // mobiles, live animated buildings, and visible unexpired DeathGhosts (Section 1.4).
+        {
+            let mut anim_reqs: Vec<crate::art::AnimatedPoseRequest<'_>> = Vec::new();
+            let mut sig: Vec<crate::art::AnimatedKey> = Vec::new();
+            for (_, m) in &mobiles {
+                if !m.allow_custom_model {
+                    continue;
+                }
+                let Some(super::model_anim::AnimPoseDraw::Clip {
+                    clip_idx,
+                    frame_step,
+                    steps,
+                    duration_bits,
+                }) = m.anim_pose
+                else {
+                    continue;
+                };
+                let Some(model) = self.models.get(&(m.kind, m.idx)) else {
+                    continue;
+                };
+                if !m.model_visible(view, model) {
+                    continue;
+                }
+                let heading = m.model_heading();
+                let key = crate::art::AnimatedKey::new(
+                    model,
+                    clip_idx,
+                    frame_step,
+                    steps,
+                    heading,
+                    m.turret,
+                    m.elevation,
+                );
+                sig.push(key);
+                anim_reqs.push(crate::art::AnimatedPoseRequest {
+                    key,
+                    model,
+                    body: heading,
+                    turret: m.turret,
+                    duration_sec: super::model_anim::AnimPoseDraw::duration_sec(duration_bits),
+                });
+            }
+            for o in self.world.objects.non_terrain_values() {
+                if o.kind != SimKind::Building || !o.on_map {
+                    continue;
+                }
+                if !self.wants_live_custom_building(o) || self.buildup_of(o).is_some() {
+                    continue;
+                }
+                let Some(idx) = self.types.get(&(o.kind, o.type_index)).copied().flatten() else {
+                    continue;
+                };
+                let Some(model) = self.models.get(&(Kind::Buildings, idx)) else {
+                    continue;
+                };
+                if !self
+                    .painter
+                    .building_model_visible(inputs, idx, o.pos.cell(), view, model)
+                {
+                    continue;
+                }
+                let Some(super::model_anim::AnimPoseDraw::Clip {
+                    clip_idx,
+                    frame_step,
+                    steps,
+                    duration_bits,
+                }) = self
+                    .model_anim
+                    .evaluate_object(&self.world, o, model, self.shown_tick())
+                else {
+                    continue;
+                };
+                let (heading, turret, elevation) =
+                    super::build::building_orientation(o.turret.value(self.world.tick));
+                let key = crate::art::AnimatedKey::new(
+                    model, clip_idx, frame_step, steps, heading, turret, elevation,
+                );
+                sig.push(key);
+                anim_reqs.push(crate::art::AnimatedPoseRequest {
+                    key,
+                    model,
+                    body: heading,
+                    turret,
+                    duration_sec: super::model_anim::AnimPoseDraw::duration_sec(duration_bits),
+                });
+            }
+            for g in self.model_anim.death_ghosts() {
+                if !self.ghost_visible(g) {
+                    continue;
+                }
+                let Some(super::model_anim::AnimPoseDraw::Clip {
+                    clip_idx,
+                    frame_step,
+                    steps,
+                    duration_bits,
+                }) = super::model_anim::ModelAnimState::evaluate_ghost(g)
+                else {
+                    continue;
+                };
+                let Some(model) = self.models.get(&(g.art_kind, g.art_idx)) else {
+                    continue;
+                };
+                let key = crate::art::AnimatedKey::new(
+                    model,
+                    clip_idx,
+                    frame_step,
+                    steps,
+                    g.snapshot.facing,
+                    g.snapshot.turret,
+                    g.snapshot.elevation,
+                );
+                sig.push(key);
+                anim_reqs.push(crate::art::AnimatedPoseRequest {
+                    key,
+                    model,
+                    body: g.snapshot.facing,
+                    turret: g.snapshot.turret,
+                    duration_sec: super::model_anim::AnimPoseDraw::duration_sec(duration_bits),
+                });
+            }
+            if sig != self.last_anim_sig {
+                self.anim_view_gen = self.anim_view_gen.wrapping_add(1);
+                self.last_anim_sig = sig;
+            }
+            // The LRU pins belong to this visible set. Panning while paused
+            // can replace it without advancing the simulation clock.
+            self.painter
+                .service_animated_frame(scene, &anim_reqs, self.anim_view_gen);
+        }
         let (lambda, lambda_air) = object_levels(&self.world);
         self.painter.set_object_levels(lambda, lambda_air);
         // spec: S-0104 claim 19 (the marks of intact high bridges and of shadow-casting tiles, from the terrain the game holds now: a mark holds while its overlay or tile lies in its cell)
@@ -4679,6 +6009,7 @@ impl Live {
         // spec: S-0104 claim 10 (a change of the player's detail level fully recomputes every cell); design: render (#530)
         let detail_changed = inputs.options.detail != self.lit_detail;
         let relit = key != self.lit
+            || self.painter.tile_palette_changed(&inputs.palettes.tile)
             || fields_changed
             || buildings_changed
             || detail_changed
@@ -4693,8 +6024,14 @@ impl Live {
                 cells: Some(&self.world.cells.grid),
                 ..*inputs
             };
-            self.painter
-                .relight(&lighting, scene, &mut self.cell_pass, key.0, set);
+            self.painter.relight_with_ground(
+                &lighting,
+                scene,
+                &mut self.cell_pass,
+                &mut self.static_ground,
+                key.0,
+                set,
+            );
             self.lit = key;
             self.lit_detail = inputs.options.detail;
         }
@@ -4740,28 +6077,69 @@ impl Live {
             .map(|(id, m)| (m, view.filter(|_| !self.target_lines.contains_key(id))));
         let (entries, notes) = self.painter.mobiles_in_view(inputs, scene, drawings);
         self.notes.extend(notes);
-        let mut by_code: super::FastHashMap<u32, GroundEntry> =
+        let mut by_code: super::FastHashMap<u32, BodyItems> =
             super::FastHashMap::with_capacity_and_hasher(mobiles.len(), Default::default());
         for ((id, m), mut e) in mobiles.iter().zip(entries) {
             if !e.items.is_empty() {
-                self.apply_cloak(*id, &mut e.items);
-                by_code.insert(m.object, e);
+                self.apply_cloak_and_style(*id, &mut e.items);
+                if !e.items.is_empty() {
+                    by_code.insert(m.object, e);
+                }
             }
         }
         self.draw_target_lines(inputs, scene, &mut by_code);
         if view.is_some() {
             by_code.retain(|_, entry| self.meets_drawn_view(scene, &entry.items));
         }
+        // A hidden cloak clears the entry. Otherwise it can strip shadows,
+        // and a line piercing the view can retain an entirely offscreen firer.
+        for (&code, entry) in &by_code {
+            if entry.body.is_some_and(|body| body.visible(scene, view))
+                && let Some(id) = self.object_of_code(code)
+            {
+                self.drawn_body_ids.insert(id);
+            }
+        }
         self.laps.mobiles += self.lap_end(&mut lap);
+        // Independent building authorization delta tracking (N08): evaluate
+        // `real_type_authorized` FIRST for all on-map buildings before model lookup,
+        // and immediately evict any building whose authorization changed even when
+        // `gone` did not change or `own` is empty!
+        let mut cur_authorized_buildings: super::FastHashSet<ObjectId> =
+            super::FastHashSet::default();
+        for o in self.world.objects.non_terrain_values() {
+            if o.kind == SimKind::Building
+                && o.on_map
+                && super::model_anim::real_type_authorized(
+                    &self.world,
+                    self.view_mode,
+                    self.watch_sight.as_ref(),
+                    o,
+                )
+            {
+                cur_authorized_buildings.insert(o.id);
+            }
+        }
+        let mut auth_changed = false;
+        for &id in cur_authorized_buildings.symmetric_difference(&self.prev_authorized_buildings) {
+            self.painter.evict_building(sim_code(id));
+            auth_changed = true;
+        }
+        if auth_changed {
+            self.prev_authorized_buildings = cur_authorized_buildings;
+        }
         // Single-pass classification of map-placed buildings:
         // - `gone`: buildings removed/hidden, gates, protected/marked/flashing/erased,
-        //   or changed/posed/cloaked/occupied/animated (all leave the cell pass).
+        //   or changed/posed/cloaked/occupied/animated/custom-owned (all leave the cell pass).
         // - `kept_map`: buildings that stay in the cell pass (neither gate, protected,
         //   nor changed).
         self.note_posed();
         // spec: S-0108 claims 2 and 4. Gates and occupiable buildings
         // keep their static art hidden even if their mapping is removed.
         let mut gone = self.live_gates.clone();
+        gone.extend(self.terrain_ids.iter().filter_map(|(&code, &id)| {
+            self.world.obj(id).is_none_or(|o| !o.on_map).then_some(code)
+        }));
         let mut kept_map = BTreeSet::new();
         for (&code, &id) in &self.building_ids {
             if self.live_gates.contains(&code) {
@@ -4789,7 +6167,9 @@ impl Live {
                         || self
                             .slot_anims
                             .get(&id)
-                            .is_some_and(|s| !s.running.is_empty());
+                            .is_some_and(|s| !s.running.is_empty())
+                        || self.wants_live_custom_building(o)
+                        || self.has_transient_building_ownership(o);
                     (prot, chg)
                 }
                 _ => (false, false),
@@ -4798,6 +6178,8 @@ impl Live {
                 gone.insert(code);
             }
             if !is_protected && !is_changed {
+                // A winning style always routes through live composition.
+                // A frozen map registration alone proves nothing about its body.
                 kept_map.insert(id);
             }
         }
@@ -4898,48 +6280,89 @@ impl Live {
                 gone.extend(codes.iter().copied());
             }
         }
-        // design: perf (#548): a relight or a retint with the same buildings gone changes only
-        // the paints of the cell pass's items; they are copied in place, and the cell pass
-        // keeps its revision while every item keeps its place, image and stack
-        let repainted = gone == self.gone
-            && (relit || retinted)
-            && scene.items.len() >= self.cell_pass_len
-            && {
-                let mut now = self
-                    .cell_pass
-                    .iter()
-                    .filter(|i| i.object.is_none_or(|o| !gone.contains(&o)));
-                let mut same = true;
-                for dst in &mut scene.items[..self.cell_pass_len] {
-                    match now.next() {
-                        Some(src)
-                            if (src.image, src.x, src.y, src.stack)
-                                == (dst.image, dst.x, dst.y, dst.stack) =>
-                        {
-                            *dst = *src;
-                        }
-                        _ => {
-                            same = false;
-                            break;
-                        }
+        // Step 1 (Section 2.3): collect visible Pillar 2 decals and splice at ground_pass_len.
+        let mut sprite_budget = super::mod_vfx_play::SpriteDrawBudget::for_quality(
+            self.installed_vfx_quality,
+            self.painter.render_scale,
+        );
+        let (decal_items, decal_snap, decal_paints) = {
+            let world = &self.world;
+            let painter = &mut self.painter;
+            let palettes = inputs.palettes;
+            self.mod_vfx.collect_visible_decals(
+                world,
+                scene,
+                self.view_mode,
+                self.watch_sight.as_ref(),
+                self.drawn_view,
+                &mut sprite_budget,
+                |scene, pos| painter.tile_shade_for_cell(scene, palettes, pos.cell()),
+            )
+        };
+        let (decal_geom_changed, decal_paint_changed) =
+            self.mod_vfx.commit_decal_state(decal_snap, decal_paints);
+        let decal_paint_only = decal_paint_changed || self.mod_vfx.decal_paint_dirty();
+        let gp_len = self.ground_pass_len.min(self.cell_pass.len());
+        // design: perf (#548): a relight, retint, or decal paint update with unchanged
+        // geometry copies paints in place without bumping `cell_pass_rev`.
+        let rebuild = self.cell_pass_invalid
+            || gone != self.gone
+            || decal_geom_changed
+            || decal_items.len() != self.decal_splice_len
+            || scene.cell_pass_len != self.cell_pass_len
+            || scene.items.len() < self.cell_pass_len;
+        let repainted = !rebuild && (relit || retinted || decal_paint_only) && {
+            let mut now = self.cell_pass[..gp_len]
+                .iter()
+                .filter(|i| i.object.is_none_or(|o| !gone.contains(&o)))
+                .chain(decal_items.iter())
+                .chain(
+                    self.cell_pass[gp_len..]
+                        .iter()
+                        .filter(|i| i.object.is_none_or(|o| !gone.contains(&o))),
+                );
+            let mut same = true;
+            for dst in &mut scene.items[..self.cell_pass_len] {
+                match now.next() {
+                    Some(src)
+                        if (src.image, src.x, src.y, src.stack)
+                            == (dst.image, dst.x, dst.y, dst.stack) =>
+                    {
+                        *dst = *src;
+                    }
+                    _ => {
+                        same = false;
+                        break;
                     }
                 }
-                same && now.next().is_none()
-            };
+            }
+            same && now.next().is_none()
+        };
         if repainted {
             scene.cell_pass_paint_rev = scene.cell_pass_paint_rev.wrapping_add(1);
-        } else if gone != self.gone || relit || retinted {
+            self.mod_vfx.clear_decal_paint_dirty();
+        } else if rebuild || relit || retinted || decal_paint_only {
             scene.items.clear();
             scene.items.extend(
-                self.cell_pass
+                self.cell_pass[..gp_len]
+                    .iter()
+                    .filter(|i| i.object.is_none_or(|o| !gone.contains(&o))),
+            );
+            self.decal_splice_at = scene.items.len();
+            self.decal_splice_len = decal_items.len();
+            scene.items.extend(decal_items);
+            scene.items.extend(
+                self.cell_pass[gp_len..]
                     .iter()
                     .filter(|i| i.object.is_none_or(|o| !gone.contains(&o))),
             );
             self.cell_pass_len = scene.items.len();
             scene.cell_pass_len = self.cell_pass_len;
             // design: render (#113): the cell pass is new
-            scene.cell_pass_rev += 1;
+            self.cell_pass_invalid = false;
+            scene.cell_pass_rev = scene.cell_pass_rev.wrapping_add(1);
             scene.cell_pass_paint_rev = scene.cell_pass_paint_rev.wrapping_add(1);
+            self.mod_vfx.clear_decal_paint_dirty();
             self.gone = gone;
         }
         scene.items.truncate(self.cell_pass_len);
@@ -4970,6 +6393,32 @@ impl Live {
                     .buildings
                     .get(o.type_index as usize)
                     .map_or(0, |b| b.strength);
+                let allow_custom_model = super::model_anim::real_type_authorized(
+                    &self.world,
+                    self.view_mode,
+                    self.watch_sight.as_ref(),
+                    o,
+                );
+                let buildup = self.buildup_of(o);
+                if allow_custom_model
+                    && buildup.is_none()
+                    && let Some(model) = self.models.get(&(Kind::Buildings, idx))
+                    && !self
+                        .painter
+                        .building_model_visible(inputs, idx, o.pos.cell(), view, model)
+                {
+                    return None;
+                }
+                let transient_custom =
+                    allow_custom_model && self.has_transient_building_ownership(o);
+                let anim_pose = if allow_custom_model {
+                    self.models.get(&(Kind::Buildings, idx)).and_then(|m| {
+                        self.model_anim
+                            .evaluate_object(&self.world, o, m, self.shown_tick())
+                    })
+                } else {
+                    None
+                };
                 Some((
                     o.id,
                     LiveBuilding {
@@ -4997,11 +6446,18 @@ impl Live {
                         protection: self.protection_look(o),
                         // spec: S-0519 claims 25 and 26, F7 (the flash count and the mark)
                         adjust: self.building_look(o).adjust,
-                        buildup: self.buildup_of(o),
+                        buildup,
+                        allow_custom_model,
+                        transient_custom,
+                        anim_pose,
                     },
                 ))
             })
             .collect();
+        // Always prune `Painter::buildings` on every redraw — even when `own.is_empty()` (J05/N08)!
+        let own_codes: super::FastHashSet<u32> = own.iter().map(|(_, b)| b.object).collect();
+        self.painter
+            .prune_buildings(|code| own_codes.contains(&code));
         // The own buildings' ground-layer entries (object-pass parts and slot animations) by sort
         // key, and their slot animations of the other layers.
         let mut own_ground: Vec<(i64, OwnItems)> = Vec::new();
@@ -5014,7 +6470,23 @@ impl Live {
             self.painter.set_protected_cells(BTreeMap::new());
             self.notes.extend(notes);
             for (id, d) in ids.into_iter().zip(drawn) {
-                if !self.cloak_active(id) {
+                let needs_post = self.cloak_active(id)
+                    || self.world.obj(id).is_some_and(|o| {
+                        self.mod_vfx
+                            .winning_status_style(
+                                &self.world,
+                                o,
+                                self.shown_tick(),
+                                self.view_mode,
+                                self.watch_sight.as_ref(),
+                            )
+                            .is_some()
+                    });
+                let body_visible = d.body.is_some_and(|body| body.visible(scene, view));
+                if !needs_post {
+                    if body_visible {
+                        self.drawn_body_ids.insert(id);
+                    }
                     scene.items.extend_from_slice(&d.items);
                     for (gi, g) in d.ground.iter().enumerate() {
                         own_ground.push((g.key, OwnItems::SharedGround(Arc::clone(&d), gi)));
@@ -5024,16 +6496,19 @@ impl Live {
                     }
                 } else {
                     let mut items = d.items.clone();
-                    self.apply_cloak(id, &mut items);
+                    self.apply_cloak_and_style(id, &mut items);
+                    if body_visible && !items.is_empty() {
+                        self.drawn_body_ids.insert(id);
+                    }
                     scene.items.extend(items);
                     for g in &d.ground {
                         let mut items = g.items.clone();
-                        self.apply_cloak(id, &mut items);
+                        self.apply_cloak_and_style(id, &mut items);
                         own_ground.push((g.key, OwnItems::Owned(items)));
                     }
                     for (layer, g) in &d.layered {
                         let mut items = g.items.clone();
-                        self.apply_cloak(id, &mut items);
+                        self.apply_cloak_and_style(id, &mut items);
                         own_layered.push((*layer, OwnItems::Owned(items)));
                     }
                 }
@@ -5049,22 +6524,16 @@ impl Live {
         let mut sensors = None;
         let mut anim_meta: Vec<(u32, super::slots::Layer)> = Vec::new();
         let mut anim_draws: Vec<AnimDraw> = Vec::new();
-        for a in &self.anims {
+        for (i, a) in self.anims.iter().enumerate() {
             let Some(e) = a.entry.as_ref().filter(|e| e.sprite) else {
                 continue;
             };
             // spec: S-0101 claim 6, S-0109 claims 26 and 27. An animation's
             // shifted image or tiled stack may reach far beyond its anchor.
-            if let Some(s) = &self.watch_sight
-                && (!s.clear(&self.world, a.pos.cell())
-                    || [a.owner, a.ring, a.drainer, a.shooter.map(|(id, _)| id)]
-                        .into_iter()
-                        .flatten()
-                        .any(|id| self.world.obj(id).is_some_and(|o| !s.body(&self.world, o))))
-            {
+            if !self.anim_shown(a, &mut sensors) {
                 continue;
             }
-            if !self.warning_shown(a, &mut sensors) {
+            if suppressed.contains(&i) {
                 continue;
             }
             anim_meta.push((a.serial, a.layer));
@@ -5173,8 +6642,17 @@ impl Live {
         );
         self.objects_end = scene.items.len();
         self.laps.order += self.lap_end(&mut lap);
-        self.draw_effects(scene);
+        self.draw_effects(inputs, scene, sprite_budget);
         self.draw_lines(inputs, scene);
+        // Step 4 (Section 2.3): mod beam/particle SpotGroups right after draw_lines,
+        // BEFORE watch_sight clipping and vehicle_effects.after_lines.
+        self.mod_vfx.draw_spots(
+            &self.world,
+            scene,
+            self.view_mode,
+            self.watch_sight.as_ref(),
+            self.drawn_view,
+        );
         // design: watch mode. Cached beams, bolts and waves are world
         // pixels. Clip the frame's copy so another viewer can reuse them.
         if self.watch_sight.is_some() {
@@ -5583,7 +7061,7 @@ impl Live {
         &mut self,
         inputs: &Inputs,
         scene: &mut Scene,
-        by_code: &mut super::FastHashMap<u32, GroundEntry>,
+        by_code: &mut super::FastHashMap<u32, BodyItems>,
     ) {
         let t = self.shown_tick();
         let world = &self.world;
@@ -5687,7 +7165,7 @@ impl Live {
         scene: &mut Scene,
         anims: &super::FastHashMap<u32, (super::slots::Layer, Vec<Item>)>,
         particles: &BTreeMap<ObjectId, Vec<Item>>,
-        mobiles: &mut super::FastHashMap<u32, GroundEntry>,
+        mobiles: &mut super::FastHashMap<u32, BodyItems>,
         waves: &mut [(u32, Vec<Spot>)],
         own: &[(super::slots::Layer, OwnItems)],
         which: impl Fn(super::slots::Layer) -> bool,
@@ -5774,8 +7252,39 @@ impl Live {
     /// Draws the combat placeholders after the object pass: projectiles in
     /// flight (invisible ones are not drawn) and the shots, detonations and
     /// animations still shown. Our own presentation, provisional.
-    fn draw_effects(&mut self, scene: &mut Scene) {
+    fn draw_effects(
+        &mut self,
+        inputs: &Inputs,
+        scene: &mut Scene,
+        sprite_budget: super::mod_vfx_play::SpriteDrawBudget,
+    ) {
         scene.items.truncate(self.objects_end);
+        // Step 3 (Section 2.3): draw admitted Pillar 1 DeathGhosts & Pillar 2 textured
+        // particles inside draw_effects BEFORE effects_end.
+        let view = self.object_view();
+        self.painter.object_view = view;
+        for g in self.model_anim.death_ghosts() {
+            if !self.ghost_visible(g) {
+                continue;
+            }
+            let Some(pose_draw) = super::model_anim::ModelAnimState::evaluate_ghost(g) else {
+                continue;
+            };
+            let owner = self.house_name(g.snapshot.owner);
+            let ghost_items = self
+                .painter
+                .draw_death_ghost(inputs, scene, g, pose_draw, &owner);
+            scene.items.extend(ghost_items);
+        }
+        self.painter.object_view = None;
+        self.mod_vfx.draw_textured_particles(
+            &self.world,
+            scene,
+            self.view_mode,
+            self.watch_sight.as_ref(),
+            self.drawn_view,
+            sprite_budget,
+        );
         let rules = self.rules.clone();
         // S-0306 claim 28: the game view draws only the projectile's art; the debug-markers view
         // marks a projectile that drew nothing (no stand-in picture in the game view).
@@ -6180,7 +7689,11 @@ impl Live {
 
     /// Redraws only the status extras (after [`Live::set_marks`]).
     pub fn redraw_status(&mut self, inputs: &Inputs, scene: &mut Scene) {
-        self.draw_status(inputs, scene);
+        if self.cell_pass_invalid {
+            self.redraw(inputs, scene);
+        } else {
+            self.draw_status(inputs, scene);
+        }
     }
 
     /// Whether the battlefield view has changed since the status extras
@@ -6190,9 +7703,28 @@ impl Live {
         self.status_view != self.battlefield
     }
 
-    /// Whether the battlefield extends outside the region the last
-    /// redraw covered, requiring another object pass before it is shown.
+    fn padded_battlefield(&self) -> Option<[i64; 4]> {
+        self.battlefield_rect(OBJECT_SCROLL_MARGIN)
+    }
+
+    fn battlefield_rect(&self, margin: i64) -> Option<[i64; 4]> {
+        self.battlefield.map(|((ox, oy), (vw, vh))| {
+            [
+                i64::from(ox) - margin,
+                i64::from(oy) - margin,
+                i64::from(ox) + i64::from(vw) + margin,
+                i64::from(oy) + i64::from(vh) + margin,
+            ]
+        })
+    }
+
+    /// A change to the viewport can change deploy coverage even inside the
+    /// scroll margin or with all objects retained. The padded bounds uniquely
+    /// identify the viewport of the last full redraw, independent of status.
     pub fn objects_view_stale(&self) -> bool {
+        if self.deploy_view_dependent && self.drawn_view != self.padded_battlefield() {
+            return true;
+        }
         match (self.drawn_view, self.battlefield) {
             (None, _) => false,
             (Some(_), None) => true,
@@ -6215,7 +7747,10 @@ impl Live {
     /// object's begin, in the object order of S-0102 (claim 17).
     fn draw_status(&mut self, inputs: &Inputs, scene: &mut Scene) {
         scene.items.truncate(self.effects_end);
+        let mut overlay_budget = self.mod_vfx.status_budget(self.painter.render_scale);
         self.status_view = self.battlefield;
+        // Status-only pans can move within the previous object pass.
+        let overlay_view = self.padded_battlefield();
         let r = self.rules.clone();
         let ratios = Ratios {
             yellow: r.general.condition_yellow,
@@ -6352,113 +7887,141 @@ impl Live {
                     == glasnost_sim::cloak::view::Look::Hidden;
             let insignia =
                 combat::insignia(o.combat.experience, infantry).filter(|_| !disguised && !hidden);
-            if bar.is_none() && insignia.is_none() {
-                continue;
-            }
-            let import_idx = self.types.get(&(o.kind, o.type_index)).copied().flatten();
-            let mut pips: Vec<combat::Pip> = insignia.into_iter().collect();
-            if let Some(selected) = bar {
-                if o.kind == SimKind::Building {
-                    let strength = r
-                        .buildings
-                        .get(o.type_index as usize)
-                        .map_or(0, |b| b.strength);
-                    // spec: S-0111 Import mapping (the building art's height field, absent 2)
-                    let levels = import_idx
-                        .and_then(|i| {
-                            self.painter
-                                .art_int(inputs.import, Kind::Buildings, i, b"Height")
-                        })
-                        .unwrap_or(combat::DEFAULT_ART_HEIGHT);
-                    let (w, d) = o.foundation;
-                    if selected {
-                        // spec: S-0111 claim 8 (a selected building gets corner brackets instead of a bracket image: palette index 15, index 12 when its height above the terrain is below -4 leptons; design: the terrain is its cell's level height)
-                        let level = self
-                            .world
-                            .cells
-                            .grid
-                            .get(o.pos.cell())
-                            .map_or(0, |c| c.level);
-                        let above =
-                            p.z - glasnost_render::projection::LEVEL_LEPTONS * i32::from(level);
-                        let index = if above < combat::CORNER_LOW {
-                            combat::CORNER_INDEX_LOW
-                        } else {
-                            combat::CORNER_INDEX
+            if bar.is_some() || insignia.is_some() {
+                let import_idx = self.types.get(&(o.kind, o.type_index)).copied().flatten();
+                let mut pips: Vec<combat::Pip> = insignia.into_iter().collect();
+                if let Some(selected) = bar {
+                    if o.kind == SimKind::Building {
+                        let strength = r
+                            .buildings
+                            .get(o.type_index as usize)
+                            .map_or(0, |b| b.strength);
+                        // spec: S-0111 Import mapping (the building art's height field, absent 2)
+                        let levels = import_idx
+                            .and_then(|i| {
+                                self.painter
+                                    .art_int(inputs.import, Kind::Buildings, i, b"Height")
+                            })
+                            .unwrap_or(combat::DEFAULT_ART_HEIGHT);
+                        let (w, d) = o.foundation;
+                        if selected {
+                            // spec: S-0111 claim 8 (a selected building gets corner brackets instead of a bracket image: palette index 15, index 12 when its height above the terrain is below -4 leptons; design: the terrain is its cell's level height)
+                            let level = self
+                                .world
+                                .cells
+                                .grid
+                                .get(o.pos.cell())
+                                .map_or(0, |c| c.level);
+                            let above =
+                                p.z - glasnost_render::projection::LEVEL_LEPTONS * i32::from(level);
+                            let index = if above < combat::CORNER_LOW {
+                                combat::CORNER_INDEX_LOW
+                            } else {
+                                combat::CORNER_INDEX
+                            };
+                            items.extend(self.cache.corner_item(
+                                scene,
+                                inputs.assets,
+                                anchor,
+                                (w, d),
+                                combat::box_height(levels),
+                                index,
+                                Some(sim_code(o.id)),
+                            ));
+                        }
+                        pips.extend(combat::building_bar(
+                            w, d, levels, o.health, strength, &ratios,
+                        ));
+                    } else {
+                        let strength = r.unit(o.kind, o.type_index).map_or(0, |u| u.strength);
+                        // spec: S-0111 Import mapping (PixelSelectionBracketDelta, absent 0)
+                        let delta = match (import_kind(o.kind), import_idx) {
+                            (Some(k), Some(i)) => {
+                                rule_int(inputs.import, k, i, b"PixelSelectionBracketDelta", 0)
+                            }
+                            _ => 0,
                         };
-                        items.extend(self.cache.corner_item(
-                            scene,
-                            inputs.assets,
-                            anchor,
-                            (w, d),
-                            combat::box_height(levels),
-                            index,
-                            Some(sim_code(o.id)),
+                        pips.extend(combat::unit_bar(
+                            infantry, delta, o.health, strength, selected, &ratios,
                         ));
                     }
-                    pips.extend(combat::building_bar(
-                        w, d, levels, o.health, strength, &ratios,
-                    ));
-                } else {
-                    let strength = r.unit(o.kind, o.type_index).map_or(0, |u| u.strength);
-                    // spec: S-0111 Import mapping (PixelSelectionBracketDelta, absent 0)
-                    let delta = match (import_kind(o.kind), import_idx) {
-                        (Some(k), Some(i)) => {
-                            rule_int(inputs.import, k, i, b"PixelSelectionBracketDelta", 0)
-                        }
-                        _ => 0,
-                    };
-                    pips.extend(combat::unit_bar(
-                        infantry, delta, o.health, strength, selected, &ratios,
-                    ));
                 }
-            }
-            // spec: S-0111 claims 9 and 11 and State and ordering (the pip scale is drawn with the health bar when claim 9 lets the viewer see it, after the bar, covering it)
-            let pip_scale = bar.is_some() && self.pip_scale_shown(inputs, o);
-            if pip_scale {
-                pips.extend(self.pip_rows(inputs, o));
-            }
-            items.extend(self.cache.pip_items(
-                scene,
-                inputs.assets,
-                anchor,
-                &pips,
-                Some(sim_code(o.id)),
-            ));
-            // spec: S-0111 claim 17 and State and ordering (the group number is drawn with the pip scale, so with the health bar, when claim 9 lets the viewer see the pip scale; drawn last among the object's own status extras, covering them)
-            if pip_scale
+                // spec: S-0111 claims 9 and 11 and State and ordering (the pip scale is drawn with the health bar when claim 9 lets the viewer see it, after the bar, covering it)
+                let pip_scale = bar.is_some() && self.pip_scale_shown(inputs, o);
+                if pip_scale {
+                    pips.extend(self.pip_rows(inputs, o));
+                }
+                items.extend(self.cache.pip_items(
+                    scene,
+                    inputs.assets,
+                    anchor,
+                    &pips,
+                    Some(sim_code(o.id)),
+                ));
+                // spec: S-0111 claim 17 and State and ordering (the group number is drawn with the pip scale, so with the health bar, when claim 9 lets the viewer see the pip scale; drawn last among the object's own status extras, covering them)
+                if pip_scale
                 && let Some(&digit) = self.group_digits.get(&o.id)
                 && let Some(font) = self.group_font.as_ref()
                 // spec: S-0111 claim 17 (the owner's house display RGB of S-0103 claim 15; every object has an owning house in skirmish, so no ownerless case arises)
                 && let Some(&colour) = o.owner.and_then(|h| self.house_colours.get(usize::from(h.0)))
+                {
+                    let building = (o.kind == SimKind::Building).then_some(o.foundation);
+                    let at = combat::group_number_at(infantry, building);
+                    items.extend(self.cache.group_number_item(
+                        scene,
+                        font,
+                        anchor,
+                        at,
+                        digit,
+                        colour,
+                        Some(sim_code(o.id)),
+                    ));
+                }
+            }
+            // Step 5 (Section 2.3 / 3.2): custom status overlay sprites ONLY for
+            // actually drawn bodies (never on hidden/cloaked/culled bodies!).
+            if self.drawn_body_ids.contains(&o.id)
+                && let Some(style) = self.mod_vfx.winning_status_style(
+                    &self.world,
+                    o,
+                    self.shown_tick(),
+                    self.view_mode,
+                    self.watch_sight.as_ref(),
+                )
             {
-                let building = (o.kind == SimKind::Building).then_some(o.foundation);
-                let at = combat::group_number_at(infantry, building);
-                items.extend(self.cache.group_number_item(
+                self.mod_vfx.draw_status_overlay_for(
                     scene,
-                    font,
                     anchor,
-                    at,
-                    digit,
-                    colour,
-                    Some(sim_code(o.id)),
-                ));
+                    overlay_view,
+                    sim_code(o.id),
+                    &style,
+                    &mut overlay_budget,
+                    &mut items,
+                );
             }
         }
         self.kept_status_order = Some((stamp, order));
         scene.items.extend(items);
         if let Some(effects) = &mut self.vehicle_effects {
-            effects.draw(scene, &self.world, self.viewer, self.watch_sight.as_ref());
+            effects.draw_with_mode(
+                scene,
+                &self.world,
+                self.view_mode,
+                self.watch_sight.as_ref(),
+            );
         }
     }
 
     /// The simulation object an item code names: a live object, or a static
-    /// building's simulation object.
+    /// building or terrain object's simulation object.
     pub fn object_of_code(&self, code: u32) -> Option<ObjectId> {
         if code & SIM_OBJECT != 0 {
             Some(ObjectId(code & !SIM_OBJECT))
         } else {
-            self.building_ids.get(&code).copied()
+            self.building_ids
+                .get(&code)
+                .or_else(|| self.terrain_ids.get(&code))
+                .copied()
         }
     }
 
@@ -6489,6 +8052,7 @@ impl Live {
                     Paint::Lit(_) => "lit",
                     Paint::LitDiamond(_) => "lit-diamond",
                     Paint::Translucent(..) => "translucent",
+                    Paint::Additive(..) => "additive",
                     Paint::Pixel(_) => "pixel",
                 };
                 let what = match it.object {
@@ -6809,3 +8373,74 @@ pub(super) fn generic_shadow(w: &World, o: &Object) -> Option<i32> {
     // spec: S-0107 claim 19 (c) (drawn exactly when hₛ > 0; nothing while h < 0)
     (h > 0 && hs > 0).then_some(hs)
 }
+
+/// Design #635 R6-03. spec: S-0003 claim 14, S-0109 claim 15.
+/// Only the qualified handle with the original name is suppressed. A serial
+/// playback carries raw bytes, while simulation and maker names are encoded.
+#[test]
+fn deploy_index_preserves_route_name_bytes_and_qualified_suppression() {
+    use super::model_anim::DeployProvenance;
+
+    super::live_tests::with_resumed_deployers(4, |live, inputs, scene, ids| {
+        let encoded = "F\u{f780}".as_bytes();
+        for a in &mut live.anims {
+            a.player.name = encoded.to_vec();
+        }
+        for link in live.active_deploy_links.values_mut() {
+            link.orig_anim_bytes = b"f\x80".to_vec();
+        }
+        let linked = live.anims[0].playback_handle();
+        live.active_deploy_links
+            .get_mut(&ids[0])
+            .unwrap()
+            .provenance = DeployProvenance::Linked(linked);
+        live.completed_suppressed_playbacks
+            .insert(live.anims[1].playback_handle(), b"f\x80".to_vec());
+        live.refresh_qualified_custom_suppression();
+        let mid = live.anims[2].sim.take().unwrap();
+        live.anims[2].maker = Some(mid);
+        let pos = live.anims[2].pos;
+        live.world.mutation.makers.insert(
+            mid,
+            glasnost_sim::mutation::Maker {
+                anim: None,
+                player: live.anims[2].player.clone(),
+                pos,
+                layer: Layer::Ground,
+                owner: None,
+                spot: (pos.cell(), 0),
+                conversion: false,
+            },
+        );
+        live.active_deploy_links
+            .get_mut(&ids[2])
+            .unwrap()
+            .uses_maker_route = true;
+        live.anims[3].sim = None;
+        live.active_deploy_links
+            .get_mut(&ids[3])
+            .unwrap()
+            .orig_anim_bytes = encoded.to_vec();
+
+        let pass = DeployPass::new(live);
+        let group = |i: usize| &pass.groups[&live.active_deploy_links[&ids[i]].competition_key()];
+        assert!(group(1).is_empty());
+        assert_eq!(group(2).len(), 1);
+        assert_eq!(group(3).len(), 1);
+        live.redraw(inputs, scene);
+        assert_eq!(live.counts.anims_drawn, 2);
+        assert_eq!(live.deploy_work.emission_checks, 2);
+
+        // A change of qualification releases the active handle. A follow-up
+        // releases the completed handle without joining the old name's group.
+        live.qualified_custom_suppression.insert(ids[0], false);
+        live.anims[1].player.name = b"OTHERX".to_vec();
+        live.redraw(inputs, scene);
+        assert_eq!(live.counts.anims_drawn, 4);
+        assert_eq!(live.deploy_work.emission_checks, 3);
+    });
+}
+
+#[cfg(test)]
+#[path = "presentation_tests.rs"]
+pub(crate) mod presentation_tests;

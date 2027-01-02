@@ -12,11 +12,12 @@ const FOLDER: &str = "Choose a readable source directory without links";
 const READ: &str = "Cannot read the requested file or folder";
 const REGULAR: &str = "Include only regular files in ordinary folders, without links";
 
-pub(super) struct Source {
+pub(in super::super) struct Source {
     #[cfg(unix)]
     root: File,
     #[cfg(not(unix))]
     root: std::path::PathBuf,
+    reserved_top_dir: Option<&'static str>,
 }
 
 // Compare original bytes and ignore unrelated non-ASCII names. Avoid the
@@ -32,7 +33,14 @@ fn consider(found: &mut Option<String>, requested: &str, name: &[u8]) -> Result<
 }
 
 impl Source {
-    pub(super) fn new(dir: &Path) -> Result<Self, String> {
+    pub(in super::super) fn new(dir: &Path) -> Result<Self, String> {
+        Self::with_reserved_top_dir(dir, None)
+    }
+
+    pub(in super::super) fn with_reserved_top_dir(
+        dir: &Path,
+        reserved_top_dir: Option<&'static str>,
+    ) -> Result<Self, String> {
         // Remove a trailing slash or '/.' so the final link cannot be
         // followed as an intermediate component of the root path.
         let root = dir.components().collect::<std::path::PathBuf>();
@@ -49,11 +57,37 @@ impl Source {
         if !regular(&root, true) {
             return Err(FOLDER.into());
         }
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            reserved_top_dir,
+        })
     }
 
-    pub(super) fn read(&self, name: &str, limit: u64) -> Result<(String, Vec<u8>), String> {
-        let (actual, file) = self.file(name).map_err(|why| format!("{name}: {why}"))?;
+    pub(in super::super) fn exists_regular(&self, name: &str) -> Result<bool, String> {
+        self.file(name)
+            .map(|file| file.is_some())
+            .map_err(|why| format!("{name}: {why}"))
+    }
+
+    pub(in super::super) fn read(
+        &self,
+        name: &str,
+        limit: u64,
+    ) -> Result<(String, Vec<u8>), String> {
+        if let Some(reserved) = self.reserved_top_dir
+            && name
+                .split('/')
+                .next()
+                .is_some_and(|first| first.eq_ignore_ascii_case(reserved))
+        {
+            return Err(format!(
+                "{name}: base mod cannot reference files under '{reserved}/' in --split-cosmetics mode; keep independent copies outside '{reserved}/'"
+            ));
+        }
+        let (actual, file) = self
+            .file(name)
+            .map_err(|why| format!("{name}: {why}"))?
+            .ok_or_else(|| format!("{name}: Missing source file or folder"))?;
         let info = file.metadata().map_err(|_| format!("{name}: {READ}"))?;
         if !info.is_file() {
             return Err(format!("{name}: {REGULAR}"));
@@ -74,7 +108,7 @@ impl Source {
     }
 
     #[cfg(unix)]
-    fn file(&self, name: &str) -> Result<(String, File), &'static str> {
+    fn file(&self, name: &str) -> Result<Option<(String, File)>, &'static str> {
         let mut dir = self.root.try_clone().map_err(|_| READ)?;
         let mut actual = Vec::new();
         let mut parts = name.split('/').peekable();
@@ -87,7 +121,10 @@ impl Source {
                     entry.map_err(|_| READ)?.file_name().to_bytes(),
                 )?;
             }
-            let found = found.ok_or("Missing source file or folder")?;
+            // Only a complete, successful scan with no match means absent.
+            let Some(found) = found else {
+                return Ok(None);
+            };
             let folder = parts.peek().is_some();
             let kind = if folder {
                 FileType::Directory
@@ -111,11 +148,11 @@ impl Source {
             dir = File::from(openat(&dir, &found, flags, Mode::empty()).map_err(|_| READ)?);
             actual.push(found);
         }
-        Ok((actual.join("/"), dir))
+        Ok(Some((actual.join("/"), dir)))
     }
 
     #[cfg(not(unix))]
-    fn file(&self, name: &str) -> Result<(String, File), &'static str> {
+    fn file(&self, name: &str) -> Result<Option<(String, File)>, &'static str> {
         let mut path = self.root.clone();
         let mut actual = Vec::new();
         let mut parts = name.split('/').peekable();
@@ -130,7 +167,10 @@ impl Source {
                     entry.map_err(|_| READ)?.file_name().as_encoded_bytes(),
                 )?;
             }
-            let found = found.ok_or("Missing source file or folder")?;
+            // Only a complete, successful scan with no match means absent.
+            let Some(found) = found else {
+                return Ok(None);
+            };
             path.push(&found);
             actual.push(found);
             let folder = parts.peek().is_some();
@@ -146,7 +186,7 @@ impl Source {
         let file = open_windows(&path, false)?;
         #[cfg(not(windows))]
         let file = File::open(path).map_err(|_| READ)?;
-        Ok((actual.join("/"), file))
+        Ok(Some((actual.join("/"), file)))
     }
 }
 
