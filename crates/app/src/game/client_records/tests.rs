@@ -1376,6 +1376,67 @@ fn unsupported_included_generator_allows_repair_without_losing_other_picks() {
 }
 
 #[test]
+fn match_files_disclose_lua_entry_points_and_cross_zip_modules() {
+    use crate::game::mod_package::tests::libraries::chain;
+
+    fn check(c: &mut Client) {
+        let text = c.frame().0.texts().join(" ");
+        assert_eq!(text.matches("No Lua entry points").count(), 2, "{text}");
+        for label in [
+            "Lua AI",
+            "Gameplay Lua (1)",
+            "Lua map generator (not run)",
+            "Lua modules from other selected ZIPs",
+        ] {
+            assert!(text.contains(label), "{text}");
+        }
+    }
+
+    on_stack(|| {
+        let mut source = player(false);
+        source.open_mod_manager(chain(b"return {n=7}"));
+        source.apply_mods();
+        settle(&mut source);
+        start(&mut source, 15);
+        panel(&mut source);
+        check(&mut source);
+        let save = export(&mut source, Hit::Save);
+        hit(&mut source, Hit::Include);
+        check(&mut source);
+        let replay = export(&mut source, Hit::Export);
+        drop(source);
+
+        for bytes in [save.clone(), replay] {
+            let mut c = player(false);
+            panel(&mut c);
+            read(&mut c, bytes);
+            check(&mut c);
+        }
+
+        // A network recording without shared scripts still lists the ZIPs'
+        // capabilities, even though its match cannot run those programs.
+        let mut file = MatchFile::decode(save).unwrap();
+        file.core.journal.setup.skirmish.network = true;
+        let mut c = player(false);
+        let mut setup = glasnost_ui::setup::Setup::new(&c.install.as_ref().unwrap().setup);
+        setup.fixes = file.core.layers.play_fixes;
+        setup.resolve_colours(file.core.journal.setup.seed);
+        file.core.roster = Some(Roster {
+            option_source: None,
+            setup,
+            names: vec!["A".into(), "B".into()],
+            shared_scripts: false,
+        });
+        panel(&mut c);
+        read(&mut c, file.encode(false, false).unwrap().into());
+        let text = c.frame().0.texts().join(" ");
+        assert!(text.contains("Gameplay Lua (1)"), "{text}");
+        assert!(text.contains("scripts stay off"), "{text}");
+        assert!(!text.contains("can run Lua modules"), "{text}");
+    });
+}
+
+#[test]
 fn a_changed_disabled_generator_can_be_skipped_for_a_finished_layout() {
     use crate::game::mod_package::{ModLibrary, ModPackage};
     on_stack(|| {
@@ -1387,7 +1448,16 @@ fn a_changed_disabled_generator_can_be_skipped_for_a_finished_layout() {
         panel(&mut c);
         read(&mut c, save);
         assert!(c.files.review.as_ref().unwrap().file.layout.is_some());
-        assert!(c.frame().0.texts().join(" ").contains("Changed"));
+        let text = c.frame().0.texts().join(" ");
+        for label in [
+            "Changed",
+            "Lua map generator (not run)",
+            "Using instead",
+            "Gameplay Lua (1)",
+            "Lua modules from other selected ZIPs",
+        ] {
+            assert!(text.contains(label), "{text}");
+        }
         hit(&mut c, Hit::Load);
         assert!(
             c.files.error && c.files.note.contains("scripts differ"),
@@ -1508,7 +1578,9 @@ fn choose_each_replacement_on_a_full_list_without_changing_the_library() {
         panel(&mut c);
         read(&mut c, recording.encode(false, false).unwrap().into());
         hit(&mut c, Hit::Changes);
-        let _ = c.frame();
+        let text = c.frame().0.texts().join(" ");
+        assert!(text.contains("Lua map generator (not run)"), "{text}");
+        assert!(!text.contains("can run Lua modules"), "{text}");
         key(&mut c, Key::Enter);
         key(&mut c, Key::Enter);
         assert!(c.files.focus.shown && c.files.focus.at == Some(Hit::ToggleChanged(0)));
@@ -2325,6 +2397,36 @@ fn option_only_zip_is_required_for_raw_replay_and_try_available_uses_recorded_va
         assert_eq!(game.replay().mod_options, values);
         assert_eq!(game.state_hash(), hash);
         assert!(c.active_mod().is_none());
+    });
+}
+
+#[test]
+fn deathmatch_save_discloses_inactive_package_scripts() {
+    on_stack(|| {
+        let mut c = player(false);
+        c.open_mod_manager(crate::game::mod_package::tests::libraries::chain(
+            b"return {n=7}",
+        ));
+        c.apply_mods();
+        settle(&mut c);
+        c.menu_press(MenuHit::Skirmish);
+        c.update(0);
+        c.setup_press(SetupHit::Deathmatch);
+        c.setup_press(SetupHit::Start_);
+        settle(&mut c);
+        let session = c.session.as_mut().expect("started");
+        assert_eq!(session.play.game.gameplay_script_count(), 0);
+        session.step();
+        panel(&mut c);
+        let check = |c: &mut Client| {
+            let text = c.frame().0.texts().join(" ");
+            assert!(text.contains("scripts stay off"), "{text}");
+            assert!(!text.contains("can run Lua modules"), "{text}");
+        };
+        check(&mut c);
+        let bytes = export(&mut c, Hit::Save);
+        read(&mut c, bytes);
+        check(&mut c);
     });
 }
 

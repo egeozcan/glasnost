@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use crate::lua_host::VmFault;
+use crate::lua_host::{Locations, Source};
 pub use memory::{GameplayMemory, MemKey, MemValue};
 pub use vm::Fault;
 
@@ -84,6 +85,7 @@ impl ProgramOptions {
 #[derive(Clone, Debug)]
 pub struct Program {
     chunk: Arc<CompiledChunk>,
+    lines: Locations,
     start: bool,
     interests: Interests,
     every: Option<u32>,
@@ -109,6 +111,27 @@ impl Program {
     /// Validate subscriptions and manifest options and compile without executing any code.
     pub fn compile_with(
         source: &str,
+        events: &[&str],
+        every: Option<u32>,
+        units: bool,
+        options: ProgramOptions,
+    ) -> Result<Self, String> {
+        Self::compile_source(Source::Plain(source), events, every, units, options)
+    }
+
+    /// Validate subscriptions and compile one script with its resolved modules.
+    pub fn compile_linked(
+        plan: &glasnost_lua::LinkPlan,
+        events: &[&str],
+        every: Option<u32>,
+        units: bool,
+        options: ProgramOptions,
+    ) -> Result<Self, String> {
+        Self::compile_source(Source::Linked(plan), events, every, units, options)
+    }
+
+    fn compile_source(
+        source: Source<'_>,
         events: &[&str],
         every: Option<u32>,
         units: bool,
@@ -151,8 +174,7 @@ impl Program {
             Some(API_VERSION) => true,
             Some(_) => return Err("Unknown gameplay api_version (expected 1 or 2)".into()),
         };
-        let chunk = Arc::new(glasnost_lua::compile(source, b"=gameplay")?);
-        let mut hash = Sha256::new();
+        let mut hash = source.hasher();
         hash.update(b"glasnost-gameplay\0");
         hash.update(VERSION.to_le_bytes());
         hash.update([u8::from(start), u8::from(units)]);
@@ -160,7 +182,7 @@ impl Program {
         hash.update(every.unwrap_or(0).to_le_bytes());
         hash.update((API.len() as u32).to_le_bytes());
         hash.update(API);
-        hash.update(source);
+        let (chunk, lines) = source.compile(b"=gameplay", &mut hash)?;
         if v2 {
             // Bind the full v2 execution environment (`API_VERSION`, `EXT_API`,
             // v2 subscriptions, and manifest options) whenever v2 is active.
@@ -177,6 +199,7 @@ impl Program {
         }
         Ok(Self {
             chunk,
+            lines,
             start,
             interests,
             every,
@@ -443,6 +466,14 @@ impl Scripts {
             .checked_sub(1)
             .and_then(|i| self.fault_details.get(i))
             .and_then(|d| d.as_deref())
+    }
+
+    pub fn fault_location(&self, index: usize) -> Option<String> {
+        let i = index.checked_sub(1)?;
+        let (_, Fault::Vm(VmFault::Runtime(Some(line)))) = self.states.get(i)?.fault? else {
+            return None;
+        };
+        self.programs[i].lines.location(line)
     }
 
     pub fn len(&self) -> usize {

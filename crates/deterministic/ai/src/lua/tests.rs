@@ -1717,3 +1717,132 @@ fn ai_game_log_is_bounded_sanitized_non_hashed_and_preserves_order_budget() {
     assert_eq!(a.state_hash(), c.state_hash());
     assert_eq!(a.save(), c.save());
 }
+
+#[test]
+fn linked_strategy_initializes_once_per_decision_and_rolls_back_one_seat() {
+    let entry = "local a = require('lib')
+        if a ~= require('lib') or a.count ~= 0 then missing() end
+        a.count = 1";
+    let module = "memory.n = (memory.n or 0) + 1
+        game.log(memory.n)
+        if game.difficulty == 'easy' and memory.n == 3 then
+            order.deploy(game.own[1])
+            missing()
+        end
+        return {count = 0}";
+    let compile = |text| Program::compile_linked(&crate::lua_host::test_plan(entry, text)).unwrap();
+    let program = compile(module);
+    let changed = compile(&format!("{module}\n-- revision"));
+    assert_ne!(program.digest(), changed.digest());
+    assert_ne!(program.digest(), Program::compile(entry).unwrap().digest());
+
+    let mut setup = fixture::setup(5);
+    setup.ai = [AiDifficulty::Easy, AiDifficulty::Hard]
+        .map(|difficulty| glasnost_sim::world::AiSeat {
+            script: ID,
+            difficulty,
+        })
+        .to_vec();
+    let mut g = Game::new(
+        fixture::rules(),
+        &fixture::map(),
+        "test",
+        fixture::catalogue(),
+        setup,
+    )
+    .unwrap();
+    g.set_lua_program(&program).unwrap();
+    for _ in 0..90 {
+        g.step_observing(|w| assert!(w.houses[0].pending.is_empty()));
+    }
+    assert_eq!(
+        g.lua_fault_location(ME).as_deref(),
+        Some("base:helper line 5")
+    );
+    assert_eq!(g.lua_fault_location(HouseId(1)), None);
+    assert_eq!(g.lua_faults().count(), 1);
+    let logs = g.take_ai_logs();
+    for (seat, count) in g.seats().iter().zip([2, 6]) {
+        let crate::scripts::ScriptState::Lua(lua) = seat.script() else {
+            panic!()
+        };
+        assert_eq!(lua.memory["n"], Scalar::Int(count));
+        let lines: Vec<_> = logs
+            .iter()
+            .filter(|(h, _)| *h == seat.house())
+            .map(|(_, line)| line.clone())
+            .collect();
+        assert_eq!(
+            lines,
+            (1..=count).map(|n| n.to_string()).collect::<Vec<_>>()
+        );
+    }
+    let bytes = g.save();
+    let load = |p| Game::load_with_lua(&bytes, fixture::rules(), fixture::catalogue(), Some(p));
+    assert!(load(&changed).is_err());
+    let restored = load(&program).unwrap();
+    assert_eq!(restored.state_hash(), g.state_hash());
+    assert_eq!(restored.lua_fault_location(ME), g.lua_fault_location(ME));
+}
+
+#[test]
+fn linked_strategy_reports_loader_reentry_without_a_generated_line() {
+    let plan = crate::lua_host::test_plan(
+        "function again() return require('lib') end again()",
+        "again()",
+    );
+    let mut g = match_with_lua(&fixture::map());
+    g.set_lua_program(&Program::compile_linked(&plan).unwrap())
+        .unwrap();
+    for _ in 0..20 {
+        g.step();
+    }
+    assert!(matches!(
+        g.lua_faults().next(),
+        Some((ME, Fault::Runtime(Some(_))))
+    ));
+    assert_eq!(g.lua_fault_location(ME).as_deref(), Some("module loader"));
+}
+
+#[test]
+fn linked_strategy_has_one_fuel_heap_order_and_memory_budget() {
+    let g = game();
+    let (snapshot, _) = observe(&View::new(&g.world, ME), AiDifficulty::Hard);
+    let map = Summary::new(&fixture::map());
+    let run_linked = |before: &str, module: &str| {
+        let entry = format!("{before}\nrequire('lib')");
+        let plan = crate::lua_host::test_plan(&entry, module);
+        decide(
+            &Program::compile_linked(&plan).unwrap(),
+            &map,
+            &snapshot,
+            &Memory::new(),
+        )
+    };
+    let work = "local i = 0 while i < 30000 do i = i + 1 end";
+    // Retain distinct strings below the individual string limit. Each
+    // batch uses just under 5 MiB, together above the 8 MiB heap.
+    let objects = format!(
+        "local t = {{}} held = held or t
+        local prefix = '{}' local i = 0 while i < 320 do
+            i = i + 1 t[i] = prefix .. (i .. (held == t and 'a' or 'b'))
+        end",
+        "x".repeat(15 * 1024)
+    );
+    let orders = "for i in range(1, 33) do order.stop(game.own[1]) end";
+    for (part, fault) in [
+        (work, Fault::Fuel),
+        (objects.as_str(), Fault::Memory),
+        (orders, Fault::TooMany),
+    ] {
+        assert!(run_linked("", part).is_ok(), "{part}");
+        assert_eq!(run_linked(part, part), Err(fault), "{part}");
+    }
+    assert_eq!(
+        run_linked(
+            "memory.first = true",
+            "for i in range(1, 64) do memory['v' .. i] = true end"
+        ),
+        Err(Fault::State)
+    );
+}

@@ -41,6 +41,10 @@ pub struct ReviewMod<'a> {
     pub metadata_warning: Option<&'a str>,
     /// High-level content capabilities detected in the verified archive.
     pub contents: Contents,
+    /// Library capabilities and pins from the verified manifest.
+    pub libraries: &'a [String],
+    /// Local or imported Lua modules, including export-only libraries.
+    pub has_modules: bool,
     /// The package is excluded from room offers and replay dependencies.
     pub client_only: bool,
     /// Number of named Lua AI opponents bundled in the archive.
@@ -240,7 +244,12 @@ impl ReviewMod<'_> {
             || self.named_ais > 0
             || self.contents.generators
             || self.generators > 0;
-        if !has_lua {
+        details.extend(
+            self.libraries
+                .iter()
+                .map(|line| (line.clone(), colour::TEXT)),
+        );
+        if !has_lua && !self.has_modules {
             details.push(("No Lua scripts".to_owned(), colour::DIM));
         }
 
@@ -443,6 +452,8 @@ mod tests {
             metadata_warning: Some(
                 "Catalog metadata differs from verified mod.json (verified manifest takes precedence).",
             ),
+            libraries: &[],
+            has_modules: false,
             contents: Contents {
                 options: false,
                 rules: true,
@@ -594,6 +605,8 @@ mod tests {
             target_incompatible: true,
             catalog_target_note: None,
             metadata_warning: None,
+            libraries: &[],
+            has_modules: false,
             contents: Contents {
                 rules: true,
                 ..Contents::default()

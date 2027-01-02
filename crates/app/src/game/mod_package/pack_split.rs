@@ -332,10 +332,7 @@ fn validate_pairwise_compatibility(
             "Base and visuals sidecar combined effect sheets exceed 16M pixel budget".into(),
         );
     }
-    let effect_count = usize::from(base_pkg.vehicle_destroyed.is_some())
-        + base_pkg.effects.len()
-        + usize::from(sidecar_pkg.vehicle_destroyed.is_some())
-        + sidecar_pkg.effects.len();
+    let effect_count = base_pkg.effect_count() + sidecar_pkg.effect_count();
     if effect_count > MAX_EFFECTS {
         return Err(format!(
             "Base and visuals sidecar combined exceed {MAX_EFFECTS} mod effects"
@@ -555,6 +552,23 @@ mod tests {
         assert!(err.contains("visuals/"), "{err}");
         assert!(!out3.exists());
         assert!(!tmp.path().join("alpha3-visuals.zip").exists());
+    }
+
+    #[test]
+    fn split_base_cannot_load_a_module_from_the_cosmetic_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        write_file(&src,"mod.json",json!({
+            "schema":1,"name":"Base","id":"base",
+            "modules":[{"name":"entry","file":"a.lua"},{"name":"detail","file":"ViSuAlS/detail.lua"}],
+            "exports":{"modules":["entry"]}
+        }).to_string());
+        write_file(&src, "a.lua", "return require('detail')");
+        write_file(&src, "visuals/detail.lua", "return true");
+        let out = tmp.path().join("base.zip");
+        let why = pack_split_cosmetics(&src, &out).unwrap_err();
+        assert!(why.contains("visuals/"), "{why}");
+        assert!(!out.exists());
     }
 
     #[test]

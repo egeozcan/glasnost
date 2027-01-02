@@ -18,6 +18,7 @@ viewer = ["dep:egui", "dep:egui-wgpu"]
 glasnost-audio.workspace = true
 glasnost-convert.workspace = true
 glasnost-ini.workspace = true
+glasnost-lua.workspace = true
 glasnost-map.workspace = true
 glasnost-mapgen.workspace = true
 glasnost-num.workspace = true

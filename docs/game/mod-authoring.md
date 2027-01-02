@@ -35,6 +35,18 @@ A mod can supply just one part of a game. Try [Frost and Ember](../../site/mods/
 
 Each ZIP must include all the files it names. A rules patch can change a type introduced earlier in the list. Tell players which mods to enable, in what order and which game version you tested. Try the [combined setup](mod-packages.md#combine-mods) in the game. You can also [check several ZIPs in order](#run-the-checker) by repeating `--mod`.
 
+### Check a library and its consumer
+
+Use the [Steps and Rounds manifests](mod-packages.md#lua-modules-and-shared-libraries) in separate directories. Pack each from its own sources, then check the full set in load order. Packing checks each ZIP independently and charges all known code, including the minimum cost of external calls. The combined check verifies external names, pins and the full cost of the imported code. Add your game folder to exercise the scripts.
+
+```sh
+cargo run --locked -q -p glasnost-app --example mod_tool -- pack steps target/steps.zip
+cargo run --locked -q -p glasnost-app --example mod_tool -- pack rounds target/rounds.zip
+cargo run --locked -q -p glasnost-app --example mod_tool -- check target/steps.zip --mod target/rounds.zip target/free-pack --ticks 90
+```
+
+For fast desktop edits, load `--mod target/steps.zip --mod-dir rounds` and use **Reload**. If a library changes, check its version and SHA-256 pins and rerun the combination. Lua faults in linked code identify the originating module and line when available.
+
 ## Your first edit
 
 Make a copy called **Six a Side**. No compiler is needed for this edit.

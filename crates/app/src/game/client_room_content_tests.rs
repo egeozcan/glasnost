@@ -1234,3 +1234,71 @@ fn cosmetic_only_host_disclosure_and_two_client_lockstep_isolation() {
 
 #[path = "client_saved_room_tests.rs"]
 mod saved;
+
+#[test]
+fn a_new_guest_receives_the_whole_library_chain_and_setup_binds_the_leaf() {
+    use crate::game::mod_package::tests::libraries::chain;
+    use glasnost_net::{
+        lobby::content::Offer,
+        start::{Params, StartInfo},
+    };
+
+    let (_rt, relay) = relay(366);
+    let clock = Clock::new();
+    let mut a = player(&relay, "Ann", None);
+    let mut b = player(&relay, "Bea", None);
+    let mut list = chain(b"return {n=7}");
+    // Only the host overrides the imported HD sheet. The guest must
+    // reconstruct the consumer binding from the three shared ZIPs.
+    let local = zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Accent","client_only":true,
+        "vehicle_destroyed":{"file":"local.png","columns":1,"rows":1}}"#,
+        ),
+        ("local.png", &crate::art::tests::png(3, 3, [128; 4])),
+    ]);
+    list.add(Arc::new(ModPackage::parse(&local).unwrap()))
+        .unwrap();
+    a.open_mod_manager(list);
+    a.apply_mods();
+    finish(&mut a);
+    host(&mut a, &clock, false);
+    ask(&mut a, &mut b, &clock);
+    let text = b.frame().0.texts().join(" ");
+    for label in ["1. Base", "2. Middle", "3. Top", "Lua modules"] {
+        assert!(text.contains(label), "{text}");
+    }
+    accept(&mut a, &mut b, &clock);
+    begin(&mut a, &mut b, &clock);
+    agree(&mut a, &mut b, &clock, 8);
+    assert!(b.library.entries.is_empty());
+    let has_hd = |c: &Client| {
+        c.session
+            .as_ref()
+            .unwrap()
+            .loaded
+            .live
+            .as_ref()
+            .unwrap()
+            .has_hd_vehicle_effect()
+    };
+    assert!(!has_hd(&a));
+    assert!(has_hd(&b));
+    let packages = &b.match_package().unwrap().packages;
+    assert_eq!(packages.len(), 3);
+    let changed = chain(b"return {n=8}").resolve().unwrap().unwrap();
+    let offer = |list: &[Arc<ModPackage>]| {
+        Offer::new(list.iter().map(|p| p.info()).collect(), None).unwrap()
+    };
+    let original = offer(packages);
+    assert_eq!(a.shared_offer().unwrap().id, original.id);
+    let other = offer(&changed.packages);
+    assert_eq!(original.mods[1..], other.mods[1..]);
+    assert_ne!(original.id, other.id);
+    let game = &b.session.as_ref().unwrap().play.game;
+    assert_eq!(game.gameplay_script_count(), 1);
+    let setup =
+        |id| StartInfo::for_game("test", game, "map", Params::default(), Some(id)).setup_hash;
+    assert_ne!(setup(original.id), setup(other.id));
+}

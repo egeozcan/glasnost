@@ -1160,3 +1160,167 @@ fn gameplay_log_is_bounded_sanitized_non_hashed_and_preserves_command_budget() {
     .unwrap();
     assert_eq!(a.state_hash(), rerun.state_hash());
 }
+
+#[test]
+fn linked_gameplay_binds_options_subscriptions_and_modules_through_save_and_replay() {
+    let entry = "local t = require('lib')
+        if t ~= require('lib') or t.tick ~= game.tick then missing() end
+        memory.last = t";
+    let module = "game.order_group({}, 'stop')
+        for i in range(1, 32) do game.house(0) end
+        game.log(game.tick)
+        return {tick = game.tick, roll = game.rand()}";
+    let plan = crate::lua_host::test_plan(entry, module);
+    let v2 = ProgramOptions::v2();
+    let compile = |plan, events: &[&str], every, units, options| {
+        Program::compile_linked(plan, events, every, units, options).unwrap()
+    };
+    let p = compile(&plan, &["start"], Some(1), true, v2);
+    let changed = crate::lua_host::test_plan(entry, &format!("{module}\n-- revision"));
+    let other = compile(&changed, &["start"], Some(1), true, v2);
+    for different in [
+        other.clone(),
+        compile(&plan, &[], Some(1), true, v2),
+        compile(&plan, &["start"], Some(2), true, v2),
+        compile(&plan, &["start"], Some(1), false, v2),
+        compile(&plan, &["start"], Some(1), true, ProgramOptions::default()),
+        compile(
+            &plan,
+            &["start"],
+            Some(1),
+            true,
+            ProgramOptions { houses: true, ..v2 },
+        ),
+        Program::compile_with(entry, &["start"], Some(1), true, v2).unwrap(),
+    ] {
+        assert_ne!(p.digest(), different.digest());
+        assert_ne!(
+            derive_prng_seed(193, 0, p.digest()),
+            derive_prng_seed(193, 0, different.digest())
+        );
+    }
+    assert!(Program::compile_linked(&plan, &[], None, false, v2).is_err());
+    assert!(
+        Program::compile_linked(
+            &plan,
+            &["victory"],
+            None,
+            false,
+            ProgramOptions {
+                api_version: Some(VERSION),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+
+    let failure = crate::lua_host::test_plan("require('lib')", "game.log('discard')\r\nmissing()");
+    let sibling = compile(&failure, &["start"], None, false, ProgramOptions::default());
+    let programs = [p, sibling.clone()];
+    let mut g = game();
+    g.set_gameplay_scripts(&programs).unwrap();
+    g.step();
+    assert_eq!(g.gameplay_activations(), [2, 0]);
+    assert_eq!(g.take_gameplay_logs(), [(1, "0".into()), (1, "1".into())]);
+    assert_eq!(g.gameplay_fault_location(1), None);
+    assert_eq!(
+        g.gameplay_fault_location(2).as_deref(),
+        Some("base:helper line 2")
+    );
+    let bytes = g.save();
+    assert!(load(&bytes, &[other, sibling]).is_err());
+    let mut restored = load(&bytes, &programs).unwrap();
+    assert_eq!(
+        restored.gameplay_fault_location(2),
+        g.gameplay_fault_location(2)
+    );
+    assert_eq!(restored.save(), bytes);
+    g.step();
+    restored.step();
+    assert_eq!(g.gameplay_activations(), [3, 0]);
+    assert_eq!(restored.state_hash(), g.state_hash());
+    let replayed = Game::run_replay_with_scripts(
+        g.replay(),
+        fixture::rules(),
+        &fixture::map(),
+        fixture::catalogue(),
+        None,
+        &programs,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(replayed.state_hash(), g.state_hash());
+}
+
+#[test]
+fn linked_gameplay_shares_batch_limits_and_discards_failed_work() {
+    let v1 = ProgramOptions::default();
+    let v2 = ProgramOptions::v2();
+    let point = fixture::at(0, 0);
+    let spawn = format!("game.spawn_unit('CART', 0, {}, {})", point.x, point.y);
+    let spawns = format!("for i in range(1, 16) do {spawn} end");
+    let text = "x".repeat(128);
+    let weighted = format!("for i in range(1, 60) do memory['v' .. i] = '{text}' end");
+    let weighted_more = format!("for i in range(1, 60) do memory['w' .. i] = '{text}' end");
+    let commands = "for i in range(1, 65) do unit.set_health(game.units[1], 1) end";
+    let invalid_state = Fault::Vm(VmFault::State);
+    for (options, module, after, expected, category) in [
+        (v1, "memory.t = {}", "", invalid_state, None),
+        (
+            v1,
+            "for i in range(1, 64) do memory['k' .. i] = i end",
+            "memory.extra = 1",
+            invalid_state,
+            None,
+        ),
+        (v1, commands, commands, Fault::TooMany, None),
+        (
+            v2,
+            weighted.as_str(),
+            weighted_more.as_str(),
+            invalid_state,
+            None,
+        ),
+        (
+            v2,
+            "for i in range(1, 32) do game.house(0) end",
+            "game.house(0)",
+            Fault::Budget,
+            Some("queries"),
+        ),
+        (
+            v2,
+            spawns.as_str(),
+            spawn.as_str(),
+            Fault::Budget,
+            Some("spawn"),
+        ),
+        // Each group validation wait pays the query fuel surcharge even for
+        // empty groups. The loop alone takes about 196,000 instructions.
+        (
+            v2,
+            "local i = 0 while i < 49000 do i = i + 1 end",
+            "for i in range(1, 10) do game.order_group({}, 'stop') end",
+            Fault::Vm(VmFault::Fuel),
+            None,
+        ),
+    ] {
+        let init = if options == v2 { "game.rand()" } else { "" };
+        let entry = format!("game.log('discard') {init} require('lib')\n{after}");
+        let plan = crate::lua_host::test_plan(&entry, module);
+        let p = Program::compile_linked(&plan, &["start"], None, true, options).unwrap();
+        let mut scripts = Scripts::new(&[p]).unwrap();
+        let mut w = game().world;
+        let before = glasnost_sim::save::state_hash(&w);
+        scripts.before_tick(&mut w, 193, &ModOptions::default());
+        assert_eq!(scripts.faults().next(), Some((1, 0, expected)), "{module}");
+        if let Some(category) = category {
+            assert!(scripts.fault_detail(1).unwrap().contains(category));
+        }
+        assert_eq!(glasnost_sim::save::state_hash(&w), before);
+        assert!(scripts.states[0].memory.is_empty());
+        assert_eq!(scripts.prng, [None]);
+        assert!(scripts.logs.is_empty());
+        assert_eq!(scripts.activations(), [0]);
+    }
+}

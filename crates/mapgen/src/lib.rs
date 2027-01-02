@@ -242,6 +242,42 @@ pub fn generate_with_metadata_and_options(
     allow_biome_call: bool,
     options: &ModOptions,
 ) -> Result<GeneratedMap, String> {
+    generate_script(
+        recipe,
+        lua::Script::Plain(source),
+        palette,
+        allow_biome_call,
+        options,
+    )
+}
+
+/// Generate a packaged map from linked Lua. A biome binding belongs
+/// to the local tileset even when the caller uses imported helpers.
+pub fn generate_linked_with_metadata(
+    recipe: Recipe,
+    linked: &glasnost_lua::Linked,
+    palette: &Palette,
+) -> Result<GeneratedMap, String> {
+    generate_linked_with_options(recipe, linked, palette, &ModOptions::default())
+}
+
+/// Linked generators get the same read-only options and packaged biome policy.
+pub fn generate_linked_with_options(
+    recipe: Recipe,
+    linked: &glasnost_lua::Linked,
+    palette: &Palette,
+    options: &ModOptions,
+) -> Result<GeneratedMap, String> {
+    generate_script(recipe, lua::Script::Linked(linked), palette, false, options)
+}
+
+fn generate_script(
+    recipe: Recipe,
+    source: lua::Script<'_>,
+    palette: &Palette,
+    allow_biome_call: bool,
+    options: &ModOptions,
+) -> Result<GeneratedMap, String> {
     recipe.validate()?;
     if palette.theater != recipe.theater {
         return Err("The map needs a different theater".into());

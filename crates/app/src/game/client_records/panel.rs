@@ -9,7 +9,7 @@ use glasnost_ui::{
     shell::Screen,
 };
 
-use super::{Client, Page, Pick};
+use super::{Client, Page, Pick, Review, Roster};
 use crate::game::recording::{Kind, Origin, Source};
 
 fn size(bytes: u32) -> String {
@@ -20,25 +20,61 @@ fn size(bytes: u32) -> String {
     }
 }
 
-fn describe(p: &mut Panel, row: usize, m: &ModInfo, source: &str, exact: bool) {
-    let code = u32::from_be_bytes(m.zip.digest[..4].try_into().unwrap());
-    let mut line = format!(
-        "{}. {}   /   {}   /   {}   #{code:08x}",
-        row + 1,
-        m.name,
-        source,
-        size(m.zip.len)
-    );
-    if m.scripts.ai {
-        line.push_str("   Lua AI");
+// Disclose the match policy once, alongside the first relevant ZIP. A
+// replacement can be the only row with an AI or gameplay entry point.
+struct ModRows {
+    script_notice: Option<&'static str>,
+}
+
+impl ModRows {
+    fn new(setup: &glasnost_sim::world::GameSetup, roster: Option<&Roster>) -> Self {
+        let notice = if setup.sandbox
+            || matches!(
+                setup.skirmish.mode,
+                glasnost_sim::deathmatch::Mode::Deathmatch(_)
+            )
+            || (setup.skirmish.network && roster.is_none_or(|r| !r.shared_scripts))
+        {
+            "Package AI and gameplay scripts stay off in this match."
+        } else {
+            "AI and gameplay scripts can run Lua modules from other selected ZIPs, even those with no entry points."
+        };
+        Self {
+            script_notice: Some(notice),
+        }
     }
-    if m.scripts.gameplay > 0 {
-        line.push_str(&format!("   Gameplay Lua ({})", m.scripts.gameplay));
+
+    fn for_review(review: &Review) -> Self {
+        let core = &review.file.core;
+        Self::new(&core.journal.setup, core.roster.as_ref())
     }
-    if m.scripts.generators {
-        line.push_str("   Map design");
+
+    fn describe(&mut self, p: &mut Panel, row: usize, m: &ModInfo, source: &str, exact: bool) {
+        let code = u32::from_be_bytes(m.zip.digest[..4].try_into().unwrap());
+        let mut line = format!(
+            "{}. {}   /   {}   /   {}   #{code:08x}",
+            row + 1,
+            m.name,
+            source,
+            size(m.zip.len)
+        );
+        if m.scripts.ai {
+            line.push_str("   Lua AI");
+        }
+        if m.scripts.gameplay > 0 {
+            line.push_str(&format!("   Gameplay Lua ({})", m.scripts.gameplay));
+        }
+        let match_scripts = m.scripts.ai || m.scripts.gameplay > 0;
+        if m.scripts.generators {
+            line.push_str("   Lua map generator (not run)");
+        } else if !match_scripts {
+            line.push_str("   No Lua entry points");
+        }
+        p.note(line, if exact { colour::TEXT } else { colour::ACCENT });
+        if match_scripts && let Some(notice) = self.script_notice.take() {
+            p.note(notice, colour::ACCENT);
+        }
     }
-    p.note(line, if exact { colour::TEXT } else { colour::ACCENT });
 }
 
 fn loose(p: &mut Panel, rules: bool, lua: bool) {
@@ -170,8 +206,9 @@ impl Client {
                             ),
                             colour::GOOD,
                         );
+                        let mut rows = ModRows::new(&s.play.game.replay().setup, i.roster.as_ref());
                         for (row, m) in mods.iter().enumerate() {
-                            describe(
+                            rows.describe(
                                 &mut p,
                                 row,
                                 m,
@@ -213,6 +250,7 @@ impl Client {
             }
             Page::Position => {
                 let review = f.review.as_ref().expect("file under review");
+                let mut rows = ModRows::for_review(review);
                 let mut p = Panel::new("MOD ORDER");
                 if let Some(last) = review.deps.extra.last() {
                     p.line(format!("Where should {} load?", last.package.name()));
@@ -229,7 +267,7 @@ impl Client {
                             } else {
                                 "Skipped"
                             };
-                            describe(&mut p, i, original, name, here);
+                            rows.describe(&mut p, i, original, name, here);
                             if !here {
                                 p.button(Hit::Place(Some(i)), format!("Use for ZIP {}", i + 1));
                             }
@@ -243,6 +281,7 @@ impl Client {
             }
             Page::Changes => {
                 let review = f.review.as_ref().expect("file under review");
+                let mut rows = ModRows::for_review(review);
                 let mut p = Panel::new("CHANGED ZIPS");
                 p.line("Choose replacements for this match");
                 p.line(
@@ -250,7 +289,7 @@ impl Client {
                 );
                 for (i, source) in review.deps.rows.iter().enumerate() {
                     if let Some((package, selected)) = source.alternative() {
-                        describe(
+                        rows.describe(
                             &mut p,
                             i,
                             &package.info(),
@@ -265,6 +304,7 @@ impl Client {
             }
             Page::Review => {
                 let review = f.review.as_ref().expect("file under review");
+                let mut rows = ModRows::for_review(review);
                 let file = &review.file;
                 let c = &file.core;
                 let net = c.journal.setup.skirmish.network;
@@ -358,17 +398,17 @@ impl Client {
                             selected: false, ..
                         } => "Skipped",
                     };
-                    describe(&mut p, i, m, name, source.exact());
+                    rows.describe(&mut p, i, m, name, source.exact());
                     if let Some((replacement, selected)) = source.alternative() {
                         let choice = if selected {
                             "Using instead"
                         } else {
                             "Not selected"
                         };
-                        describe(&mut p, i, &replacement.info(), choice, false);
+                        rows.describe(&mut p, i, &replacement.info(), choice, false);
                     }
                     if let Some(package) = review.deps.at(i) {
-                        describe(&mut p, i, &package.info(), "Using instead", false);
+                        rows.describe(&mut p, i, &package.info(), "Using instead", false);
                     }
                     missing |= !source.exact();
                 }
@@ -379,7 +419,7 @@ impl Client {
                     .filter(|p| p.slot.is_none())
                     .enumerate()
                 {
-                    describe(&mut p, c.mods.len() + i, &m.package.info(), "Added", false);
+                    rows.describe(&mut p, c.mods.len() + i, &m.package.info(), "Added", false);
                 }
                 if missing {
                     let advice = if c.journal.mod_options.is_empty() {
@@ -411,7 +451,7 @@ impl Client {
                     }
                 }
                 if !c.mods.is_empty() || !review.deps.extra.is_empty() {
-                    p.line("Continuing loads the selected ZIPs in order for this match only. Allow scripts only from sources you trust.");
+                    p.line("Continuing loads the selected ZIPs in order for this match only. Choose only ZIPs you trust.");
                 } else if c.formats.is_none()
                     || c.loose_ai
                     || c.loose_rules

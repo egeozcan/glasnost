@@ -2,7 +2,12 @@
 //! respective hosts. The install's search path never sees the ZIP.
 
 pub(in crate::game) mod archive;
+mod declarations;
 mod layout;
+mod linking;
+use declarations::Declarations;
+pub use declarations::Dependency;
+use linking::{Entry, Libraries, Programs};
 mod library;
 mod options;
 #[cfg(not(target_arch = "wasm32"))]
@@ -191,6 +196,9 @@ pub struct Metadata {
     /// Mod IDs that must be enabled and loaded before this mod.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<String>,
+    /// Required, explicitly identified library packages and their exact pins.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dependencies: Vec<Dependency>,
     /// Mod IDs that cannot be enabled together with this mod.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<String>,
@@ -208,6 +216,7 @@ impl Metadata {
             && self.description.is_none()
             && self.target_game.is_any()
             && self.requires.is_empty()
+            && self.dependencies.is_empty()
             && self.conflicts.is_empty()
             && self.load_after.is_empty()
     }
@@ -232,6 +241,14 @@ struct Manifest {
     client_only: Option<bool>,
     #[serde(default)]
     requires: Vec<String>,
+    #[serde(default)]
+    modules: Vec<Box<RawValue>>,
+    #[serde(default)]
+    dependencies: Vec<Box<RawValue>>,
+    #[serde(default, deserialize_with = "present")]
+    exports: Option<Box<RawValue>>,
+    #[serde(default, deserialize_with = "present")]
+    imports: Option<Box<RawValue>>,
     #[serde(default)]
     conflicts: Vec<String>,
     #[serde(default)]
@@ -272,6 +289,10 @@ struct Manifest {
 impl Manifest {
     fn has_gameplay(&self) -> bool {
         !self.options.is_empty()
+            || !self.modules.is_empty()
+            || !self.dependencies.is_empty()
+            || self.exports.is_some()
+            || self.imports.is_some()
             || self.ai.is_some()
             || !self.rules.is_empty()
             || !self.ais.is_empty()
@@ -285,7 +306,7 @@ impl Manifest {
             && (self.client_only.unwrap_or(false) || self.vfx.is_some() || self.tilesets.is_some())
     }
 
-    fn parse(manifest: &[u8], verified: Option<&ModInfo>) -> Result<Self, String> {
+    fn parse(manifest: &[u8], verified: Option<&ModInfo>) -> Result<(Self, Declarations), String> {
         let mut m: Self = object(manifest).map_err(|why| format!("mod.json: {why}"))?;
         if m.schema != 1 {
             return Err("mod.json: expected schema 1".into());
@@ -348,7 +369,7 @@ impl Manifest {
             && m.has_gameplay()
         {
             return Err(
-                "mod.json: client_only, vfx and tilesets cannot be combined with gameplay fields (rules, ai, ais, scripts, options, generators or maps); place client-only visuals under visuals/ and run 'mod_tool pack --split-cosmetics' or ship a separate client_only: true ZIP"
+                "mod.json: client_only, vfx and tilesets cannot be combined with gameplay fields (rules, ai, ais, scripts, options, generators, maps, modules, dependencies, imports or exports); place client-only visuals under visuals/ and run 'mod_tool pack --split-cosmetics' or ship a separate client_only: true ZIP"
                     .into(),
             );
         }
@@ -369,7 +390,16 @@ impl Manifest {
                 gameplay::MAX_SCRIPTS
             ));
         }
-        if m.effects.len() + usize::from(m.vehicle_destroyed.is_some()) > MAX_EFFECTS {
+        let decl = Declarations::parse(&m)?;
+        // Each distinct imported template requires a separate retained
+        // provider file in addition to this ZIP's local and exported rules.
+        let max_rules = glasnost_convert::user_rules::MAX_FILES;
+        if m.rules.len() + decl.export_rules.len() + decl.import_rules.len() > max_rules {
+            return Err(format!("Use at most {max_rules} rules files"));
+        }
+        if m.effects.len() + decl.import_assets.len() + usize::from(m.vehicle_destroyed.is_some())
+            > MAX_EFFECTS
+        {
             return Err(format!("Use at most {MAX_EFFECTS} mod effects"));
         }
         if m.rules.is_empty()
@@ -386,13 +416,16 @@ impl Manifest {
             && m.tilesets.is_none()
             && m.vehicle_destroyed.is_none()
             && m.effects.is_empty()
+            && m.exports.is_none()
+            && decl.import_rules.is_empty()
+            && decl.import_assets.is_empty()
         {
             return Err(
                 "mod.json: declare rules, ai, ais, scripts, options, generators, maps, art, strings, audio, vfx, tilesets, vehicle_destroyed or effects"
                     .into(),
             );
         }
-        Ok(m)
+        Ok((m, decl))
     }
 }
 
@@ -485,7 +518,7 @@ fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     T::deserialize(d).map(Some)
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Script {
     file: String,
@@ -520,6 +553,7 @@ pub(super) struct NamedAi {
 pub(super) struct Design {
     pub name: String,
     pub source: String,
+    pub linked: Option<glasnost_lua::Linked>,
 }
 
 /// The match loader receives just the shared rules and renderer inputs.
@@ -544,11 +578,10 @@ pub struct ModPackage {
     metadata: Metadata,
     options: Vec<ModOption>,
     client_only: bool,
+    has_gameplay: bool,
     pub(super) rules: RuleFiles,
-    pub(super) ai: Option<Program>,
-    pub(super) ais: Vec<Arc<NamedAi>>,
-    pub(super) scripts: Vec<gameplay::Program>,
-    pub(super) generators: Vec<Arc<Design>>,
+    libraries: Libraries,
+    programs: Programs,
     pub(super) maps: Vec<Arc<LocalMap>>,
     pub(super) art: Option<Arc<art::Bundle>>,
     pub(super) strings: Option<strings::ModStrings>,
@@ -885,16 +918,9 @@ impl ModPackage {
         &self.options
     }
 
-    /// Whether this package declares any gameplay-affecting content
-    /// (rules, AI, gameplay scripts, options, generators, or maps).
+    /// Includes shared library declarations even without a direct entry point.
     pub fn has_gameplay(&self) -> bool {
-        !self.options.is_empty()
-            || self.ai.is_some()
-            || !self.rules.is_empty()
-            || !self.ais.is_empty()
-            || !self.scripts.is_empty()
-            || !self.generators.is_empty()
-            || !self.maps.is_empty()
+        self.has_gameplay
     }
 
     /// Whether this package is strictly a local client-only cosmetic package
@@ -926,7 +952,9 @@ impl ModPackage {
 
     /// Legacy sprite-sheet effects. VFX manifests have their own capability.
     pub(in crate::game) fn effect_count(&self) -> usize {
-        self.effects.len() + usize::from(self.vehicle_destroyed.is_some())
+        self.effects.len()
+            + self.libraries.asset_imports.len()
+            + usize::from(self.vehicle_destroyed.is_some())
     }
 
     pub(super) fn effect_sheets(&self) -> impl Iterator<Item = &art::Sheet> {
@@ -939,7 +967,7 @@ impl ModPackage {
     pub(super) fn unique_effect_pixels(&self) -> u64 {
         let mut seen = std::collections::BTreeSet::new();
         let mut total = 0u64;
-        for sheet in self.effect_sheets() {
+        for sheet in self.effect_sheets().chain(self.libraries.assets.values()) {
             if seen.insert(sheet.image_ptr()) {
                 total = total.saturating_add(sheet.image_pixels());
             }
@@ -956,15 +984,14 @@ impl ModPackage {
 
     pub(super) fn contents(&self) -> Contents {
         Contents {
-            rules: !self.rules.is_empty(),
-            gameplay: self.scripts.len(),
+            rules: !self.rules.is_empty() || !self.libraries.rule_imports.is_empty(),
+            gameplay: self.script_count(),
             options: !self.options.is_empty(),
-            ai: self.ai.is_some() || !self.ais.is_empty(),
+            ai: self.programs.has_ai(),
             maps: !self.maps.is_empty(),
-            generators: !self.generators.is_empty(),
+            generators: self.generator_count() != 0,
             art: self.art.is_some()
-                || self.vehicle_destroyed.is_some()
-                || !self.effects.is_empty()
+                || self.effect_count() != 0
                 || self.vfx.is_some()
                 || self.tilesets.is_some(),
             animated_models: self.art.as_ref().is_some_and(|art| art.has_animations()),
@@ -980,9 +1007,9 @@ impl ModPackage {
             name: self.name.clone(),
             zip: self.file,
             scripts: Scripts {
-                ai: self.ai.is_some() || !self.ais.is_empty(),
-                gameplay: self.scripts.len() as u8,
-                generators: !self.generators.is_empty(),
+                ai: self.programs.has_ai(),
+                gameplay: self.script_count() as u8,
+                generators: self.generator_count() != 0,
             },
         }
     }
@@ -1097,9 +1124,12 @@ impl ModPackage {
         let manifest = files
             .take("mod.json", ".json")
             .map_err(|_| "Put mod.json at the root of the ZIP")?;
-        let m = Manifest::parse(&manifest, verified)?;
+        let (m, mut decl) = Manifest::parse(&manifest, verified)?;
+        let mut libraries = Libraries::default();
+        libraries.owner = m.id.clone();
         let is_local_cosmetic_only = m.is_local_cosmetic_only();
         let client_only = m.client_only.unwrap_or(false);
+        let has_gameplay = m.has_gameplay();
         if verified.is_some() && is_local_cosmetic_only {
             return Err("The received mod does not match its description.".into());
         }
@@ -1117,57 +1147,35 @@ impl ModPackage {
             work.checkpoint(source.len()).await?;
             rules.push_after(&prior.rules, &layer, source)?;
         }
-        work.checkpoint(64 * 1024).await?;
-        let ai =
-            m.ai.map(|path| {
-                let source = text(&mut files, &path, ".lua").map_err(|why| format!("AI: {why}"))?;
-                Program::compile(&source).map_err(|why| format!("AI: {why}"))
-            })
-            .transpose()?;
-        let mut ais = Vec::new();
-        for Named { name, file } in parse_named_entries(m.ais, "ai", prior.ais)? {
-            let source =
-                text(&mut files, &file, ".lua").map_err(|why| format!("AI {name}: {why}"))?;
-            work.checkpoint(source.len().max(64 * 1024)).await?;
-            let program = Program::compile(&source).map_err(|why| format!("AI {name}: {why}"))?;
-            ais.push(Arc::new(NamedAi { name, program }));
+        libraries
+            .load(&mut decl, &mut files, &rules, prior, work)
+            .await?;
+        let mut programs = Programs::default();
+        if let Some(path) = m.ai {
+            programs
+                .read(Entry::Ai, &path, &mut files, &libraries, work)
+                .await?;
         }
-        let mut scripts = Vec::new();
+        for Named { name, file } in parse_named_entries(m.ais, "ai", prior.ais)? {
+            programs
+                .read(Entry::Named(name), &file, &mut files, &libraries, work)
+                .await?;
+        }
         for (i, value) in m.scripts.iter().enumerate() {
-            work.checkpoint(64 * 1024).await?;
             let n = i + 1;
             let script: Script = object(value.get().as_bytes())
                 .map_err(|why| format!("mod.json script {n}: {why}"))?;
-            let source = text(&mut files, &script.file, ".lua")
-                .map_err(|why| format!("Script {n}: {why}"))?;
-            let events: Vec<_> = script.events.iter().map(String::as_str).collect();
-            let options = gameplay::ProgramOptions {
-                api_version: script.api_version,
-                buildings: script.buildings,
-                houses: script.houses,
-                override_victory: script.override_victory,
-            };
-            scripts.push(
-                gameplay::Program::compile_with(
-                    &source,
-                    &events,
-                    script.every,
-                    script.units,
-                    options,
-                )
-                .map_err(|why| format!("Script {n} {}: {why}", script.file))?,
-            );
+            let file = script.file.clone();
+            programs
+                .read(Entry::Gameplay(script), &file, &mut files, &libraries, work)
+                .await?;
         }
-        let mut generators = Vec::new();
         for Named { name, file } in parse_named_entries(m.generators, "generator", prior.designs)? {
-            let source = text(&mut files, &file, ".lua").map_err(|why| format!("{name}: {why}"))?;
-            work.checkpoint(source.len().max(128 * 1024)).await?;
-            glasnost_mapgen::check_script(&source).map_err(|why| format!("{name}: {why}"))?;
-            generators.push(Arc::new(Design {
-                name: format!("Mod {name}"),
-                source,
-            }));
+            programs
+                .read(Entry::Generator(name), &file, &mut files, &libraries, work)
+                .await?;
         }
+        programs.link_local(&libraries, prior, work).await?;
         let mut maps = Vec::new();
         let mut budget = prior.layouts;
         for Named { name, file } in parse_named_entries(m.maps, "map", prior.maps)? {
@@ -1182,8 +1190,12 @@ impl ModPackage {
             ));
         }
         let mut decoded_effects: BTreeMap<String, (usize, Arc<image::RgbaImage>)> = BTreeMap::new();
-        let mut pkg_effect_pixels = 0u64;
-        let mut effect_pixels = prior.effect_pixels;
+        let mut pkg_effect_pixels = libraries
+            .assets
+            .values()
+            .map(art::Sheet::image_pixels)
+            .sum::<u64>();
+        let mut effect_pixels = prior.effect_pixels + pkg_effect_pixels;
         let vehicle_destroyed = if let Some(raw) = m.vehicle_destroyed {
             let grid = effect_grid(&raw)?;
             let key = archive::key(&grid.file)?;
@@ -1226,6 +1238,13 @@ impl ModPackage {
                 sheet
             };
             effects.push((trigger, sheet));
+        }
+        for (_, trigger) in &libraries.asset_imports {
+            if (vehicle_destroyed.is_some() && *trigger == EffectTrigger::VehicleDestroyed)
+                || effects.iter().any(|(local, _)| local == trigger)
+            {
+                return Err("mod.json imports: duplicate effect trigger".into());
+            }
         }
         let mod_strings = if let Some(path) = m.strings {
             let data = files
@@ -1312,6 +1331,7 @@ impl ModPackage {
             description: m.description,
             target_game: m.target_game.unwrap_or_default(),
             requires: m.requires,
+            dependencies: decl.dependencies,
             conflicts: m.conflicts,
             load_after: m.load_after,
         };
@@ -1325,11 +1345,10 @@ impl ModPackage {
             metadata,
             options: m.options,
             client_only,
+            has_gameplay,
             rules,
-            ai,
-            ais,
-            scripts,
-            generators,
+            programs,
+            libraries,
             maps,
             art,
             strings: mod_strings,

@@ -6,7 +6,9 @@ use std::sync::{Arc, LazyLock};
 pub use glasnost_lua::SOURCE_LIMIT;
 use glasnost_lua::compile;
 use moonseed::CompiledChunk;
-use sha2::{Digest, Sha256};
+use sha2::Digest;
+
+use crate::lua_host::{Locations, Source};
 
 // nocite: design: own AI, embedded helper source
 const API: &str = include_str!("api.lua");
@@ -21,21 +23,31 @@ pub(super) static PRELUDE: LazyLock<CompiledChunk> =
 #[derive(Clone, Debug)]
 pub struct Program {
     pub(super) chunk: Arc<CompiledChunk>,
+    pub(crate) lines: Locations,
     digest: [u8; 32], // nocite: SHA-256
 }
 
 impl Program {
     /// Compile the integer subset of Lua used by the game. Does not run the script.
     pub fn compile(source: &str) -> Result<Self, String> {
-        let chunk = Arc::new(compile(source, b"=strategy")?);
-        let mut hash = Sha256::new();
+        Self::compile_source(Source::Plain(source))
+    }
+
+    /// Compile one strategy and its resolved modules without executing them.
+    pub fn compile_linked(plan: &glasnost_lua::LinkPlan) -> Result<Self, String> {
+        Self::compile_source(Source::Linked(plan))
+    }
+
+    fn compile_source(source: Source<'_>) -> Result<Self, String> {
+        let mut hash = source.hasher();
         hash.update(b"glasnost-lua\0");
         hash.update(super::VERSION.to_le_bytes());
         hash.update(API);
         hash.update([0]);
-        hash.update(source);
+        let (chunk, lines) = source.compile(b"=strategy", &mut hash)?;
         Ok(Self {
             chunk,
+            lines,
             digest: hash.finalize().into(),
         })
     }

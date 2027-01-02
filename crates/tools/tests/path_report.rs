@@ -19,6 +19,8 @@ use glasnost_sim::world::{ObjectId, Target};
 use glasnost_tools::desync::Inputs;
 use glasnost_tools::path_report::{self, Options};
 
+mod linked_mods;
+
 /// The reports the test store keeps.
 static SAVED: Mutex<Vec<(String, Vec<u8>)>> = Mutex::new(Vec::new());
 
@@ -238,6 +240,76 @@ fn path_report_mod_and_mod_dir_replay_gameplay_and_named_ai_snapshots() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn path_report_restores_linked_scripts_and_refuses_changed_providers() {
+    use glasnost_app::game::mod_package::load_mod_set;
+    use glasnost_sim::world::AiSeat;
+
+    let mods = linked_mods::Mods::new("paths");
+    let file = mods.root.join("linked.gpath");
+    let parse = |inputs: &[String]| {
+        let mut args = vec![file.display().to_string()];
+        args.extend_from_slice(inputs);
+        path_report::parse(&args).unwrap()
+    };
+    let set = load_mod_set(&parse(&mods.record()).mods).unwrap();
+    let mut setup = fixture::setup(7);
+    setup.ai = [glasnost_ai::lua::ID, glasnost_ai::scripts::MOD_ID_BASE]
+        .map(|script| AiSeat {
+            script,
+            ..AiSeat::DEFAULT
+        })
+        .to_vec();
+    let mut game = Game::new(
+        fixture::rules(),
+        &fixture::map(),
+        "synthetic",
+        fixture::catalogue(),
+        setup,
+    )
+    .unwrap();
+    game.set_lua_programs(set.ai(), &set.ai_programs()).unwrap();
+    game.set_gameplay_scripts(set.scripts()).unwrap();
+    let mut play = Play::new(game, None);
+    step(&mut play, 60);
+    assert_eq!(play.game.gameplay_activations(), &[1]);
+    assert!(play.game.lua_faults().next().is_none());
+    let bundle = play
+        .capture
+        .bundle(&play.game, false, Look::default())
+        .unwrap();
+    std::fs::write(&file, bundle.to_bytes()).unwrap();
+
+    let restore = mods.restore();
+    let pinned = mods.pinned();
+    for inputs in [&restore, &pinned] {
+        let (analysis, _) = path_report::run(&parse(inputs), None).unwrap();
+        assert!(analysis.reproduced, "{}", analysis.text);
+    }
+    let refused = |inputs: &[String]| path_report::run(&parse(inputs), None).err().unwrap().0;
+    let missing = refused(&restore[2..]);
+    assert!(missing.contains("requires library 'helpers'"), "{missing}");
+    for (name, reason) in [
+        ("legacy.lua", "Lua strategy mismatch"),
+        ("scout.lua", "Lua strategy mismatch"),
+        ("opening.lua", "changed or invalid gameplay scripts"),
+    ] {
+        let leaf = mods.library.join(name);
+        std::fs::write(&leaf, "return 1 -- edited").unwrap();
+        let error = refused(&restore);
+        assert!(error.contains(reason), "{name}: {error}");
+        std::fs::write(leaf, "return 1").unwrap();
+    }
+    std::fs::write(mods.library.join("unused.lua"), "return 2").unwrap();
+    let (analysis, _) = path_report::run(&parse(&restore), None).unwrap();
+    assert!(analysis.reproduced, "{}", analysis.text);
+    let error = refused(&pinned);
+    assert!(
+        error.contains("SHA-256") && error.contains("helpers"),
+        "{error}"
+    );
 }
 
 #[test]

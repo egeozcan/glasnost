@@ -2,8 +2,8 @@
 
 use std::sync::LazyLock;
 
-use glasnost_lua::compile;
 use glasnost_lua::options::{self, Scalar};
+use glasnost_lua::{Linked, SourceMap, compile};
 use glasnost_map::CellXY;
 use glasnost_sim::mod_options::{ModOptions, Value as OptionValue};
 use moonseed::{
@@ -22,7 +22,12 @@ const MEMORY: &str = "Lua memory limit exceeded";
 static API: LazyLock<CompiledChunk> =
     LazyLock::new(|| compile(include_str!("api.lua"), b"=drawing").expect("checked map API"));
 
-fn run(rt: &mut Runtime, chunk: &CompiledChunk) -> Result<(), String> {
+pub(super) enum Script<'a> {
+    Plain(&'a str),
+    Linked(&'a Linked),
+}
+
+fn run(rt: &mut Runtime, chunk: &CompiledChunk, lines: Option<&SourceMap>) -> Result<(), String> {
     rt.load_main(chunk).map_err(|_| MEMORY)?;
     match rt.run(FUEL, &mut Journal::new()) {
         Ok(StepOutcome::Completed) => Ok(()),
@@ -36,6 +41,12 @@ fn run(rt: &mut Runtime, chunk: &CompiledChunk) -> Result<(), String> {
                 .and_then(|b| std::str::from_utf8(b).ok())
                 .and_then(|s| s.split_once("generator:"))
                 .and_then(|(_, s)| s.split(':').next()?.parse::<u32>().ok());
+            if let Some(lines) = lines {
+                return Err(match line.and_then(|n| lines.location(n)) {
+                    Some(location) => format!("Lua runtime error at {location}"),
+                    None => "Lua runtime error in linked generator".into(),
+                });
+            }
             let reason = options::write_error(rt, fault).unwrap_or_else(|| fault.text());
             Err(line.map_or_else(
                 || format!("Lua: {reason}"),
@@ -97,12 +108,19 @@ pub fn check_script(source: &str) -> Result<(), String> {
 
 #[cfg(test)]
 pub(super) fn draw(recipe: Recipe, source: &str) -> Result<Field, String> {
-    draw_inner(recipe, source, None, true, &ModOptions::default()).map(|(field, _, _)| field)
+    draw_inner(
+        recipe,
+        Script::Plain(source),
+        None,
+        true,
+        &ModOptions::default(),
+    )
+    .map(|(field, _, _)| field)
 }
 
 pub(super) fn draw_with_metadata(
     recipe: Recipe,
-    source: &str,
+    source: Script<'_>,
     palette: &Palette,
     allow_biome_call: bool,
     options: &ModOptions,
@@ -112,12 +130,19 @@ pub(super) fn draw_with_metadata(
 
 fn draw_inner(
     recipe: Recipe,
-    source: &str,
+    source: Script<'_>,
     palette: Option<&Palette>,
     allow_biome_call: bool,
     options: &ModOptions,
 ) -> Result<(Field, Vec<String>, Option<BiomeSlug>), String> {
-    let chunk = script(source)?;
+    let plain;
+    let (chunk, lines) = match source {
+        Script::Plain(text) => {
+            plain = script(text)?;
+            (&plain, None)
+        }
+        Script::Linked(linked) => (linked.chunk.as_ref(), Some(&linked.lines)),
+    };
     let mut config = Config::default();
     config.fuel_limit = Some(FUEL);
     config.max_objects = 65_536;
@@ -135,7 +160,7 @@ fn draw_inner(
         .build()
         .map_err(|_| MEMORY)?;
     let (queue, logs_table) = install(&mut rt, recipe, palette).map_err(|_| MEMORY)?;
-    run(&mut rt, &API)?;
+    run(&mut rt, &API, None)?;
     if !options.is_empty() {
         let map: Table = rt.globals().raw_get(&mut rt, "map").map_err(|_| MEMORY)?;
         let entries = options.as_slice().iter().map(|entry| {
@@ -148,7 +173,7 @@ fn draw_inner(
         });
         options::install(&mut rt, &map, entries).map_err(|_| MEMORY)?;
     }
-    run(&mut rt, &chunk)?;
+    run(&mut rt, chunk, lines)?;
 
     // The prelude alone owns the packed array. No guest code can run here.
     let count = queue.raw_len(&rt).map_err(|_| MEMORY)?;

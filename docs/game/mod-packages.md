@@ -33,7 +33,7 @@ The built-in offer uses no space in the list. Enabling it adds one ordinary ZIP.
 
 Try [Frost and Ember](../../site/mods/Frost-and-Ember.zip?raw=1) and the [Second Wind Ability add-on](../../site/mods/Second-Wind-Ability.zip?raw=1) together. Enable both and choose **Apply**. The result plays like standalone Second Wind. To try the same duel without the boost, switch the add-on from **On** to **Off** and apply again. Use either the standalone version or the pair. Enabling both copies of the ability shows a duplicate script notice. Both scripts still run. The manager compares the program source, event subscriptions and settings, so two scripts with the same filename can be different.
 
-The manager reads enabled ZIPs from top to bottom. **Up** loads a mod earlier. **Down** loads it later. **Auto-sort load order** (**Auto-sort** on narrow screens) reorders enabled mods to satisfy declared `requires` and `load_after` relations. The order also applies on desktop when you repeat `--mod` or `--mod-dir`.
+The manager reads enabled ZIPs from top to bottom. **Up** loads a mod earlier. **Down** loads it later. **Auto-sort load order** (**Auto-sort** on narrow screens) reorders enabled mods to satisfy declared `dependencies`, `requires` and `load_after` relations. The order also applies on desktop when you repeat `--mod` or `--mod-dir`.
 
 **Match presentation** loads shared mods first, then your enabled client-only cosmetics. Each group keeps its list order. Gameplay keeps the shared mods’ order. The manager’s override notices and `mod_tool check` use the exact list or argument order. If a cosmetic comes before a shared mod and both set the same display name, the shared mod wins in the checker and the cosmetic wins in the match. Both tools flag this order. Move client-only cosmetics to the end or choose **Auto-sort** to align the two.
 
@@ -203,7 +203,8 @@ To use an individual component, keep just its line alongside `schema` and `name`
 | Field | What to include | Where to try it |
 | --- | --- | --- |
 | `id`, `version`, `author`, `description`, `target_game` | Optional metadata and base-game compatibility (`"any"`, `"free"` or `"yr"`). `id` is a lowercase slug (`1–48` chars) used for relations. | Shown in the Mod Manager and `mod_tool check` metadata. |
-| `client_only` | Optional boolean (default `false`). Marks a purely visual/audio client-only cosmetic package that never enters multiplayer offers, replay dependencies or simulation hashes. Cannot be combined with gameplay fields (`rules`, `ai`, `ais`, `scripts`, `options`, `generators`, `maps`). | Layers locally over any shared match or standalone `--lua-map` session. Required for animated glTF models in a ZIP. |
+| `modules`, `exports`, `dependencies`, `imports` | Optional [Lua modules and shared libraries](#lua-modules-and-shared-libraries). | Load providers before consumers. |
+| `client_only` | Optional boolean (default `false`). Marks a purely visual/audio client-only cosmetic package that never enters multiplayer offers, replay dependencies or simulation hashes. Cannot be combined with gameplay fields (`rules`, `ai`, `ais`, `scripts`, `options`, `generators`, `maps`, `modules`, `exports`, `dependencies`, `imports`). | Layers locally over any shared match or standalone `--lua-map` session. Required for animated glTF models in a ZIP. |
 | `requires`, `conflicts`, `load_after` | Optional arrays of up to 8 mod `id` slugs each declaring dependencies, incompatibilities or preferred order. | Checked on **Apply**; use **Auto-sort load order** to fix ordering. Shared gameplay `requires` cannot target a client-only cosmetic mod. |
 | `rules` | One or more [JSONC rules files](rules-files.md) in application order | Skirmish defaults, unit properties and production |
 | `options` | Up to 16 [toggles, stepped integers or named choices](mod-authoring.md#mod-options) per ZIP, 32 across enabled mods | **Mod options** in Skirmish and rooms sharing the ZIPs. Gameplay and generator scripts can read the choices. |
@@ -238,7 +239,7 @@ An invalid declaration or missing primary file stops the load. A missing sidecar
 
 **Scripts** compile at selection. They run in the existing integer Lua hosts with instruction and memory limits and no file or network access. A generator runs once per preview and can request 2–8 starts. An invalid recipe leaves the generator open to adjust the inputs or change design. A runtime fault in an opponent disables the affected seat’s program. A gameplay script runs once per matching event batch. Its `events` can include `start`, `entered`, `captured`, `damaged` and `destroyed`. A positive `every` adds a timer. Supply an interval or at least one event. Use `units: true` for a roster. A faulty batch is discarded and that script stops for the match. A fault identifies its global script number. With multiple mods the game also shows its mod name and position inside that manifest. Deathmatch uses its own tactics. Only selected or explicitly accepted ZIPs supply package scripts. Maps, replays and snapshots cannot supply code.
 
-**Client-only cosmetic packages (`client_only`, `vfx`, `tilesets`, animated glTF)** enforce a strict gameplay-exclusion rule: declaring `"client_only": true`, `"vfx"`, or `"tilesets"` forbids `rules`, `ai`, `ais`, `scripts`, `options`, `generators`, and `maps` in the same `mod.json`. Client-only ZIPs **never** enter multiplayer room offers, room transfers, replay dependencies, saved-room requirements, or simulation/layout hashes; they apply locally for presentation only, and adding or removing them leaves shared base ZIP digests bit-for-bit identical. To ship gameplay alongside client-only visuals or animated glTF models from one source directory, put the visuals under `<dir>/visuals/` and use [`mod_tool pack --split-cosmetics`](mod-authoring.md#split-cosmetics-for-multiplayer).
+**Client-only cosmetic packages (`client_only`, `vfx`, `tilesets`, animated glTF)** enforce a strict gameplay-exclusion rule: declaring `"client_only": true`, `"vfx"`, or `"tilesets"` forbids `rules`, `ai`, `ais`, `scripts`, `options`, `generators`, `maps`, `modules`, `exports`, `dependencies`, and `imports` in the same `mod.json`. A client-only ZIP cannot satisfy a library dependency. Client-only ZIPs **never** enter multiplayer room offers, room transfers, replay dependencies, saved-room requirements, or simulation/layout hashes; they apply locally for presentation only, and adding or removing them leaves shared base ZIP digests bit-for-bit identical. To ship gameplay alongside client-only visuals or animated glTF models from one source directory, put the visuals under `<dir>/visuals/` and use [`mod_tool pack --split-cosmetics`](mod-authoring.md#split-cosmetics-for-multiplayer).
 
 **Multiplayer** checks the ordered rule inputs in the room and the resolved rules, setup and map at game start. A shared room also checks the exact shared-eligible ZIPs in order and any generated map, plus the active Lua programs and settings. Client-only cosmetic ZIPs stay local and never appear in the room offer; if all enabled mods are client-only cosmetics and no generated layout is selected, hosting opens an ordinary unshared room with no offer. Everyone loads the same shared packaged art, while each peer can layer their own local client-only cosmetic sidecars on top. In an unshared room, players provide compatible local rules and installed maps. Local artwork can differ and Lua seats use the bundled strategy. Gameplay scripts stay off in unshared rooms, Deathmatch and the viewer. For saves and replays, keep the exact game, rules, map and Lua sources used for that match.
 
@@ -301,6 +302,49 @@ Reference a strict UTF-8 JSON file (`schema: 1`, max 256 KiB, no duplicate keys 
 3. `map_bindings` exact match on `map_id` content hash (skipped on ambiguous installed/packaged label collisions).
 4. `auto_apply_theaters` scanning deduplicated biome load order (last matching active biome wins).
 5. Stock theater.
+
+## Lua modules and shared libraries
+
+To split a script inside one ZIP, add `"modules":[{"name":"math.step","file":"lib/step.lua"}]` to its manifest. Put `return function(n) return n + 1 end` in `lib/step.lua`. Any packaged AI, gameplay script, generator or module in that ZIP can now call `local step = require("math.step")` and use `step(4)`. The name is a declaration, so the game never searches folders or guesses filenames.
+
+To share that helper between ZIPs, package a library first. This example also offers a rules patch and a two-frame PNG sheet. Supply your own evenly divisible horizontal sheet in `flash.png` and a normal [rules file](rules-files.md) in `start.jsonc`. Omit the corresponding entries in both manifests if you only need Lua.
+
+```json
+{
+  "schema": 1, "id": "steps", "name": "Steps", "version": "1.0",
+  "modules": [{"name": "math.step", "file": "lib/step.lua"}],
+  "exports": {
+    "modules": ["math.step"],
+    "rules": [{"name": "start", "file": "start.jsonc"}],
+    "assets": [{"name": "fx.flash", "file": "flash.png", "columns": 2, "rows": 1}]
+  }
+}
+```
+
+A second ZIP can use those exports. Put `local step = require("shared.step")` and `memory.count = step(memory.count or 0)` on separate lines in `round.lua`.
+
+```json
+{
+  "schema": 1, "name": "Rounds",
+  "dependencies": [{"id": "steps", "version": "1.0"}],
+  "imports": {
+    "modules": [{"from": "steps", "name": "math.step", "as": "shared.step"}],
+    "rules": [{"from": "steps", "name": "start"}],
+    "assets": [{"from": "steps", "name": "fx.flash", "on": "destroyed"}]
+  },
+  "scripts": [{"file": "round.lua", "every": 30}]
+}
+```
+
+Enable **Steps** before **Rounds**. Each library needs an explicit `id`. Each direct dependency pins its exact manifest `version`, its entire ZIP's `sha256` (64 lowercase hex digits), or both. Both must match when present. Repacking can change the digest. A dependency can have dependencies of its own. Enable every provider in order and choose a compatible base game. **Auto-sort** fixes order. It cannot supply missing ZIPs, resolve cycles or choose a replacement. Catalog installs never fetch dependencies automatically. A shared room includes all enabled shared ZIPs in order and binds their exact bytes to the match, including libraries with no Lua entry points.
+
+* Use at most 8 direct dependencies. Keep each `modules`, `rules` or `assets` list in the library declarations to 32 entries. Give each logical name or alias 1–64 lowercase ASCII letters, digits, underscores and separating dots. Start each segment with a letter or underscore. Omit the `.lua` suffix. Use a separate declared file for each role.
+* Modules are private by default. Import public names from direct dependencies only. Each alias must be unique and separate from local names. A library helper retains access to its own private helpers and imports. Neither `requires` nor `load_after` grants access to exports. Use `dependencies` alone for a required library.
+* Exports alone have no effect. Imported templates apply in list order immediately before the consumer's own rules. Imported PNG grids use the normal effect limits and `on` and `target` fields at the consumer's position. Bind each trigger once per consumer, including local effects. Later mods can override it. In matches, local cosmetics can override a shared binding if they fit within the remaining effect budget. Each binding uses a slot even when several triggers share one sheet.
+* Declaring local or imported Lua modules reserves `require` in all Lua files in that package. Use only a direct call with one plain single- or double-quoted name in parentheses. Dynamic names, escapes in names, shadowing, private cross-package access and cycles fail validation, even in unused code. Avoid identifiers beginning with `__glasnost_` in linked code. Standalone Lua files have no loader.
+* The first call runs the module in the entry's VM and caches its first return value, including `false` or `nil`. Aliases of the same module share the same object. Each AI decision, gameplay batch or generator run starts fresh. Store persistent script state in permitted `memory` values. Modules share the caller's capabilities, fuel, heap and request limits.
+* Each UTF-8 source can use 64 KiB and up to 1,024 import sites. An entry including its reachable code can use 32 distinct modules, 256 KiB of authored source and 320 KiB after linking. The whole linked program, including generated helpers, gets 16,384 instructions, 128 functions and a conservative limit of 2,048 identifier and quoted-string occurrences to bound constants. Authored nesting stays at 32 levels.
+* Module sources, including unused ones, can total 512 KiB per ZIP, 2 MiB enabled and 8 MiB installed. Linked compiler input counts repeated code once **per entry**, including overridden entries. The limit is 4 MiB per ZIP and per enabled set, with up to 16 MiB of locally linked input across installed ZIPs. Exported templates and sheets count against rules and image budgets even when unused. Each application also counts against the relevant rules or effect limits.
 
 ## Package limits
 
