@@ -2768,3 +2768,87 @@ fn prepared_cache_invalidates_and_preserves_miss_counts() {
     assert!(a.prepare(id_long).is_some());
     assert!(a.prepare(id_utf8).is_some());
 }
+
+// nocite: design #631
+#[test]
+fn audio_cues_pump_without_music_and_clear_on_reset_and_start() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct CaptureOutput {
+        out: Rc<RefCell<Vec<i16>>>,
+    }
+
+    impl Output for CaptureOutput {
+        fn rate(&self) -> u32 {
+            RATE
+        }
+        fn pump(&mut self, mixer: &mut Mixer) {
+            if mixer.is_idle() {
+                return;
+            }
+            let mut buf = vec![0i16; 32];
+            mixer.render(&mut buf);
+            self.out.borrow_mut().extend_from_slice(&buf);
+        }
+        fn state(&self) -> OutputState {
+            OutputState::Running
+        }
+    }
+
+    let captured = Rc::new(RefCell::new(Vec::new()));
+    let mut a = Audio::new(Box::new(CaptureOutput {
+        out: Rc::clone(&captured),
+    }));
+    assert!(a.music().is_none());
+
+    let wav = Arc::new(
+        Pcm {
+            sample_rate: RATE,
+            channels: 1,
+            samples: vec![3000; 64],
+        }
+        .to_wav(),
+    );
+
+    // Menu frame pumps a voice cue cleanly even with no music database.
+    a.play_cue(Arc::clone(&wav), CueBus::Voice).unwrap();
+    assert!(a.has_cue());
+    assert!(!a.has_music_cue());
+    a.menu_frame();
+    assert!(
+        !captured.borrow().is_empty() && captured.borrow().iter().all(|&s| s == 3000),
+        "menu_frame must render cue when music is None"
+    );
+
+    // Under Stand::Menu, voice cues are held while music cues keep pumping.
+    let mut u = Rng::new(1);
+    captured.borrow_mut().clear();
+    a.frame_in(100, Stand::Menu, &mut u);
+    assert!(
+        captured.borrow().is_empty(),
+        "voice cue held in Stand::Menu"
+    );
+    assert!(a.has_cue());
+
+    a.mixer_mut().set_music_volume(FULL);
+    a.play_cue(Arc::clone(&wav), CueBus::Music).unwrap();
+    assert!(a.has_music_cue());
+    a.frame_in(200, Stand::Menu, &mut u);
+    assert!(
+        !captured.borrow().is_empty() && captured.borrow().iter().all(|&s| s == 3000),
+        "music cue must still pump in Stand::Menu"
+    );
+
+    // reset_effects clears the active cue.
+    a.reset_effects();
+    assert!(!a.has_cue());
+    assert!(!a.has_music_cue());
+
+    // start also clears any active cue.
+    let w = world();
+    a.play_cue(wav, CueBus::Voice).unwrap();
+    assert!(a.has_cue());
+    a.start(&w, Some(ME));
+    assert!(!a.has_cue());
+}

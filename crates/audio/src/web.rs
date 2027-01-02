@@ -7,8 +7,8 @@
 //! `touchend` listeners on the window that resume it, and
 //! [`Output::resume`] does the same for a caller's own input handler. While
 //! the context is suspended, pumps drop sound instances and announcements so
-//! that nothing plays late while keeping the active music voice ready for the
-//! gesture.
+//! that nothing plays late while keeping the active music voice and any
+//! campaign cue ready for the gesture.
 
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
