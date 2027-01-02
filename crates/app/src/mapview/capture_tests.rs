@@ -838,6 +838,236 @@ fn a_map_building_garrisoned_by_its_owner_shows_its_occupied_frame() {
     });
 }
 
+/// spec: S-0508 claims 7 and 8 (civilian garrison building changes owner to its
+/// first occupant's house and reverts to the civilian house on evacuation),
+/// S-0108 claim 2 (occupied frame 2 = 2·1 + 0), S-0103 claim 8 (owner's
+/// 53-shade house-colour palette): a neutral civilian building garrisoned by
+/// Alpha switches to both its occupied body frame and Alpha's house-colour
+/// palette, reverts to frame 0 and Neutral's palette when evacuated, and takes
+/// Beta's house-colour palette when garrisoned by Beta.
+#[test]
+fn garrisoned_civilian_building_shows_occupiers_colour_and_occupied_frame() {
+    let mut r = ruleset(false);
+    r.registries
+        .get_mut("countries")
+        .unwrap()
+        .push("Civland".into());
+    let mut civ = glasnost_rules::sim::Country {
+        multiplay_passive: Some(true),
+        ..Default::default()
+    };
+    civ.econ.side = Some("Civilian".into());
+    r.sim.countries.insert("Civland".into(), civ);
+    let hut = r.sim.buildings.get_mut("HUTX").unwrap();
+    hut.can_be_occupied = Some(true);
+    hut.max_number_occupants = Some(4);
+    hut.tech_level = Some(-1);
+    let man = r.sim.infantry.get_mut("MANX").unwrap();
+    man.occupier = Some(true);
+    let rules = Arc::new(SimRules::new(&r, "synthetic-test"));
+
+    let rules_text = format!(
+        "{RULES}[Animations]\n0=SLOTL\n[HUTX]\nCanBeOccupied=yes\nMaxNumberOccupants=4\nTechLevel=-1\n"
+    );
+    let (import, catalogue, mut assets) = context_full(&rules_text, ART);
+    // 8 image frames (4 body frames 0..=3 + 4 shadows 4..=7); frame i carries pixel i + 1.
+    assets.insert(
+        b"hutx.shp",
+        shp((20, 20), 8, (BODY_FRAME, BODY_FRAME), (8, 8)),
+    );
+
+    let mut map = testkit::empty_map(SIZE);
+    let at = testkit::mid(SIZE, 2, 0);
+    map.objects.structures.push(Structure {
+        placed: Placed {
+            key: b"0".to_vec(),
+            owner: b"Neutral".to_vec(),
+            type_name: b"HUTX".to_vec(),
+            health: 256,
+            cell: at,
+            facing: 0,
+            raw: Vec::new(),
+        },
+    });
+    let mut game_setup = testkit::setup(7);
+    game_setup.houses.push(HouseSetup {
+        name: "Neutral".into(),
+        country: "Civland".into(),
+        human: false,
+        start: None,
+        role: HouseRole::Neutral,
+        ai: false,
+    });
+    let world =
+        glasnost_sim::load::new_game(rules.clone(), &map, testkit::catalogue(), &game_setup)
+            .expect("the synthetic game loads");
+    let b = world
+        .objects
+        .values()
+        .find(|o| o.kind == SimKind::Building && o.pos.cell() == at)
+        .map(|o| o.id)
+        .expect("the map's building");
+    let palettes = PaletteState::at_program_start(None, None, PaletteQuirks::default());
+    let options = Options {
+        slots: vec![(b"Alpha".to_vec(), 1), (b"Beta".to_vec(), 2)],
+        ..Options::default()
+    };
+    let cells = world.cells.grid.clone();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &palettes,
+        assets: &assets,
+        options: &options,
+        rules: Some(&rules),
+        cells: Some(&cells),
+    };
+    let (mut built, painter) = build_parts(&inputs, true);
+    let mut live = Live::new(
+        &inputs,
+        &mut built,
+        painter,
+        (world, rules.clone(), game_setup, Vec::new()),
+    );
+    let mut scene = built.scene;
+    let code = *live
+        .building_ids
+        .iter()
+        .find(|(_, id)| **id == b)
+        .expect("the building is the map's")
+        .0;
+    for _ in 0..4 {
+        live.step();
+    }
+    live.redraw(&inputs, &mut scene);
+
+    let frames = |v: Vec<u8>| v.into_iter().collect::<BTreeSet<u8>>();
+    let body_paint = |scene: &Scene, id: ObjectId| {
+        let item = lit(scene, sim_code(id), BODY_FRAME)
+            .into_iter()
+            .next()
+            .expect("live body item");
+        paint_shown(scene, &item.paint)
+    };
+    let body_remap_peak = |scene: &Scene, id: ObjectId| {
+        let item = lit(scene, sim_code(id), BODY_FRAME)
+            .into_iter()
+            .next()
+            .expect("live body item");
+        match item.paint {
+            Paint::Lit(s) => scene.rows[s.base as usize + 26][16],
+            other => panic!("expected Lit paint, got {other:?}"),
+        }
+    };
+    let expected_peak = |owner: &[u8]| {
+        let hsv = super::build::owner_definition(&import, &options, owner).0;
+        let pal = glasnost_render::palette::house_palette(&palettes.unit, hsv);
+        let table = glasnost_render::light::shade_table(
+            &pal,
+            [1000, 1000, 1000],
+            53,
+            Some(glasnost_render::palette::TINT_EXEMPT),
+        );
+        let c = table[26][16];
+        (u16::from(c.r >> 3) << 11) | (u16::from(c.g >> 2) << 5) | u16::from(c.b >> 3)
+    };
+    assert!(items_of(&scene, code).is_empty(), "occupiable stays live");
+    assert_eq!(
+        frames(pixels(&scene, sim_code(b), BODY_FRAME)),
+        [1].into(),
+        "empty civilian building shows frame 0"
+    );
+    let neutral_paint = body_paint(&scene, b);
+    let neutral_peak = expected_peak(b"Neutral");
+    let alpha_peak = expected_peak(b"Alpha");
+    let beta_peak = expected_peak(b"Beta");
+    assert_ne!(neutral_peak, alpha_peak);
+    assert_ne!(neutral_peak, beta_peak);
+    assert_ne!(alpha_peak, beta_peak);
+    assert_eq!(body_remap_peak(&scene, b), neutral_peak);
+
+    // Alpha's infantry garrisons the neutral civilian building.
+    let alpha_man = testkit::spawn(
+        &mut live.world,
+        SimKind::Infantry,
+        "MANX",
+        ALPHA.0,
+        testkit::mid(SIZE, -2, 0),
+        0,
+    );
+    assert!(glasnost_sim::structures::garrison::attempt(
+        &mut live.world,
+        alpha_man,
+        b
+    ));
+    live.step();
+    live.redraw(&inputs, &mut scene);
+
+    assert_eq!(live.world.obj(b).unwrap().owner, Some(ALPHA));
+    assert_eq!(
+        frames(pixels(&scene, sim_code(b), BODY_FRAME)),
+        [3].into(),
+        "garrisoned civilian building shows occupied frame 2 (pixel 3)"
+    );
+    assert_eq!(
+        body_remap_peak(&scene, b),
+        alpha_peak,
+        "garrisoned building must use Alpha's house-colour palette"
+    );
+    assert_ne!(body_paint(&scene, b), neutral_paint);
+
+    // Evacuate and step so S-0508 claim 8 restores Neutral ownership.
+    assert!(glasnost_sim::structures::garrison::evict(
+        &mut live.world,
+        b,
+        glasnost_sim::structures::garrison::Evict::PLAIN,
+    ));
+    live.step();
+    live.redraw(&inputs, &mut scene);
+
+    assert_eq!(live.world.obj(b).unwrap().owner, Some(NEUTRAL));
+    assert_eq!(
+        frames(pixels(&scene, sim_code(b), BODY_FRAME)),
+        [1].into(),
+        "evacuated building returns to empty frame 0"
+    );
+    assert_eq!(
+        body_paint(&scene, b),
+        neutral_paint,
+        "evacuated building returns to Neutral's palette"
+    );
+
+    // Beta garrisons the building next and takes its colour.
+    let beta_man = testkit::spawn(
+        &mut live.world,
+        SimKind::Infantry,
+        "MANX",
+        BETA.0,
+        testkit::mid(SIZE, -2, 2),
+        0,
+    );
+    assert!(glasnost_sim::structures::garrison::attempt(
+        &mut live.world,
+        beta_man,
+        b
+    ));
+    live.step();
+    live.redraw(&inputs, &mut scene);
+
+    assert_eq!(live.world.obj(b).unwrap().owner, Some(BETA));
+    assert_eq!(
+        frames(pixels(&scene, sim_code(b), BODY_FRAME)),
+        [3].into(),
+        "re-garrisoned building shows occupied frame 2"
+    );
+    assert_eq!(
+        body_remap_peak(&scene, b),
+        beta_peak,
+        "re-garrisoned building must use Beta's house-colour palette"
+    );
+}
+
 /// The paint of a drawing as it shows: its kind and the palette rows it
 /// takes, by their contents.
 fn paint_shown(scene: &Scene, paint: &Paint) -> String {

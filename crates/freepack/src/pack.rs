@@ -639,30 +639,21 @@ fn building(
     size: (i32, i32),
     buildup: bool,
     hd_scale: i32,
+    occupied: Option<Model>,
     model: impl Fn(f32) -> Model,
 ) -> Vec<Item> {
     let lens = building_lens(size);
     let at_rest = model(0.0);
     let whole = lens.body(&at_rest);
     let (seed, dmg_models) = damage_models(&lens, &at_rest, size, name);
-    let [[hurt, hurt_shadow], [gone, gone_shadow]] = [
-        wreck(
-            &lens,
-            dmg_models[0].1.clone(),
-            size,
-            dmg_models[0].0,
-            seed,
-            name,
-        ),
-        wreck(
-            &lens,
-            dmg_models[1].1.clone(),
-            size,
-            dmg_models[1].0,
-            seed,
-            name,
-        ),
-    ];
+    let [hurt, hurt_shadow] = wreck(
+        &lens,
+        dmg_models[0].1.clone(),
+        size,
+        dmg_models[0].0,
+        seed,
+        name,
+    );
     let shadow = lens.shadow(&at_rest);
     let ar = |n: String, b: Vec<u8>| ("conquer.mix".to_owned(), n, b);
     let mut views = Vec::with_capacity(PHASES);
@@ -670,10 +661,34 @@ fn building(
     views.extend((1..PHASES).map(|i| lens.body(&model(i as f32 / PHASES as f32))));
     let parts = moving(&views);
     let whole = still(&views[0], &parts, &views);
-    let sprite = sprite::shp_shadowed(
-        vec![whole.clone(), hurt, whole, gone],
-        vec![shadow.clone(), hurt_shadow, shadow, gone_shadow],
-    );
+    let occ_hurt_model = occupied
+        .as_ref()
+        .map(|m| broken(&lens, m, size.0 * size.1 == 1, 0.54, seed));
+    // spec: S-0108 claim 2 (occupiable body frames: 2·[occupied] + [hurt])
+    let sprite = if let (Some(occ_model), Some(occ_hurt_m)) =
+        (occupied.as_ref(), occ_hurt_model.as_ref())
+    {
+        let occ_whole = lens.body(occ_model);
+        let occ_shadow = lens.shadow(occ_model);
+        let [occ_hurt, occ_hurt_shadow] = wreck(&lens, occ_hurt_m.clone(), size, 0.54, seed, name);
+        sprite::shp_shadowed(
+            vec![whole, hurt, occ_whole, occ_hurt],
+            vec![shadow, hurt_shadow, occ_shadow, occ_hurt_shadow],
+        )
+    } else {
+        let [gone, gone_shadow] = wreck(
+            &lens,
+            dmg_models[1].1.clone(),
+            size,
+            dmg_models[1].0,
+            seed,
+            name,
+        );
+        sprite::shp_shadowed(
+            vec![whole.clone(), hurt, whole, gone],
+            vec![shadow.clone(), hurt_shadow, shadow, gone_shadow],
+        )
+    };
     let mut out = vec![ar(format!("{name}.SHP"), sprite)];
     // What moves on it stands where it stands.
     let foot = (0..lens.h)
@@ -750,24 +765,31 @@ fn building(
         let hlens = lens.scaled(hd_scale);
         let hd = |n: String, b: Vec<u8>| (HD_ARCHIVE.to_owned(), n, b);
         let [(k0, m0), (k1, m1)] = dmg_models;
-        let [[hhurt, hhurt_shadow], [hgone, hgone_shadow]] = [
-            wreck(&hlens, m0, size, k0, seed, name),
-            wreck(&hlens, m1, size, k1, seed, name),
-        ];
+        let [hhurt, hhurt_shadow] = wreck(&hlens, m0, size, k0, seed, name);
         let hshadow = hlens.shadow(&at_rest);
         let hviews: Vec<Picture> = (0..PHASES)
             .map(|i| hlens.body(&model(i as f32 / PHASES as f32)))
             .collect();
         let hparts = moving(&hviews);
         let hwhole = still(&hviews[0], &hparts, &hviews);
-        out.push(hd(
-            format!("{name}.SHP"),
+        let hsprite = if let (Some(occ_model), Some(occ_hurt_m)) = (occupied, occ_hurt_model) {
+            let hocc_whole = hlens.body(&occ_model);
+            let hocc_shadow = hlens.shadow(&occ_model);
+            let [hocc_hurt, hocc_hurt_shadow] = wreck(&hlens, occ_hurt_m, size, 0.54, seed, name);
+            sprite::shp_shadowed_scaled(
+                vec![hwhole, hhurt, hocc_whole, hocc_hurt],
+                vec![hshadow, hhurt_shadow, hocc_shadow, hocc_hurt_shadow],
+                hd_scale,
+            )
+        } else {
+            let [hgone, hgone_shadow] = wreck(&hlens, m1, size, k1, seed, name);
             sprite::shp_shadowed_scaled(
                 vec![hwhole.clone(), hhurt, hwhole, hgone],
                 vec![hshadow.clone(), hhurt_shadow, hshadow, hgone_shadow],
                 hd_scale,
-            ),
-        ));
+            )
+        };
+        out.push(hd(format!("{name}.SHP"), hsprite));
         if has_moving && shows(&hparts) {
             let hfoot = (foot * hd_scale + hd_scale - 1).min(hlens.h - 1);
             out.push(hd(
@@ -940,13 +962,16 @@ fn jobs(hd_scale: i32) -> Vec<Job> {
         add(Box::new(move || {
             let st = rules::style_of(side);
             // The guns turn as voxels of their own.
-            building(&name, role.size(), true, hd_scale, |t| role.model(st, t))
+            building(&name, role.size(), true, hd_scale, None, |t| {
+                role.model(st, t)
+            })
         }));
     }
     for (c, name) in CIVILS {
         add(Box::new(move || {
             let c: Civil = c;
-            building(name, c.size(), false, hd_scale, |t| c.model(t))
+            let occ = c.occupiable().then(|| c.garrisoned_model());
+            building(name, c.size(), false, hd_scale, occ, |t| c.model(t))
         }));
     }
     for s in SIDES {
@@ -2380,5 +2405,58 @@ mod tests {
             &infantry::sprite("MEWARD"),
             &infantry::sprite_scaled("MEWARD", HD_SCALE),
         );
+    }
+
+    #[test]
+    fn hd_garrisoned_building_produces_aligned_occupied_frames() {
+        let paint = palette::HOUSE..palette::HOUSE + 16;
+        for (c, name) in [(Civil::Cottage, "CVCOTT"), (Civil::Tower, "CVTOWR")] {
+            let items = building(
+                name,
+                c.size(),
+                false,
+                HD_SCALE,
+                Some(c.garrisoned_model()),
+                |t| c.model(t),
+            );
+            let file = format!("{name}.SHP");
+            let lo_bytes = &items
+                .iter()
+                .find(|(ar, n, _)| ar == "conquer.mix" && n == &file)
+                .unwrap()
+                .2;
+            let hi_bytes = &items
+                .iter()
+                .find(|(ar, n, _)| ar == HD_ARCHIVE && n == &file)
+                .unwrap()
+                .2;
+            let lo = Shp::parse(lo_bytes).unwrap();
+            let hi = Shp::parse(hi_bytes).unwrap();
+            assert_eq!(lo.frames.len(), 8);
+            assert_eq!(hi.frames.len(), 8);
+            assert_eq!(
+                (hi.width, hi.height),
+                (lo.width * HD_SCALE as u16, lo.height * HD_SCALE as u16)
+            );
+            for (i, f) in hi.frames.iter().enumerate() {
+                assert_eq!(f.x % HD_SCALE as u16, 0, "{name} HD frame {i} x");
+                assert_eq!(f.y % HD_SCALE as u16, 0, "{name} HD frame {i} y");
+                assert_eq!(f.width % HD_SCALE as u16, 0, "{name} HD frame {i} w");
+                assert_eq!(f.height % HD_SCALE as u16, 0, "{name} HD frame {i} h");
+            }
+            for (label, shp, min_f2, min_f3) in
+                [("1x", &lo, 45usize, 20usize), ("2x", &hi, 180, 80)]
+            {
+                let f0 = shp.decode_on_canvas(0).unwrap();
+                let f2 = shp.decode_on_canvas(2).unwrap();
+                let f3 = shp.decode_on_canvas(3).unwrap();
+                let house_px = |img: &glasnost_fmt::image::IndexedImage| {
+                    img.pixels().iter().filter(|p| paint.contains(p)).count()
+                };
+                assert_eq!(house_px(&f0), 0, "{name} ({label}) frame 0");
+                assert!(house_px(&f2) >= min_f2, "{name} ({label}) frame 2");
+                assert!(house_px(&f3) >= min_f3, "{name} ({label}) frame 3");
+            }
+        }
     }
 }

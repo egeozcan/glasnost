@@ -76,6 +76,9 @@ pub enum Pattern {
     Hull(f32),
     /// Lit windows on upright faces.
     Windows(f32),
+    /// Boarded-up windows on upright faces: weathered timber planks nailed
+    /// across darkened window panes, leaving dark firing slits.
+    BoardedWindows(f32),
     /// Of a lamp: a glass vat between two heights, not quite full.
     Vat(f32, f32),
     /// Ribs along the slope or height.
@@ -687,14 +690,30 @@ impl Model {
         out
     }
 
-    /// With every colour multiplied by `k`, but for its lamps and the first
-    /// part, the paving it stands on.
+    /// With every colour multiplied by `k`, but for its lamps, house-colour
+    /// markings and the first part, the paving it stands on.
     pub fn tinted(&self, k: [f32; 3]) -> Model {
         let mut out = self.clone();
-        for (_, m) in out.parts.iter_mut().skip(1).filter(|p| !p.1.glow) {
+        for (_, m) in out
+            .parts
+            .iter_mut()
+            .skip(1)
+            .filter(|p| !p.1.glow && !p.1.house)
+        {
             m.rgb = [0, 1, 2].map(|i| (m.rgb[i] * k[i]).min(1.0));
         }
         out
+    }
+
+    /// Replaces every windowed wall pattern with nailed timber boards and
+    /// darkened firing slits.
+    pub fn board_windows(&mut self) -> &mut Self {
+        for (_, m) in &mut self.parts {
+            if let Pattern::Windows(s) = m.pattern {
+                m.pattern = Pattern::BoardedWindows(s);
+            }
+        }
+        self
     }
 
     /// With about the share `k` of its lamps gone out.
@@ -1470,7 +1489,10 @@ impl Mat {
     pub fn polish(&self) -> f32 {
         match self.pattern {
             Pattern::Flesh(_) | Pattern::Mottle(_) => 0.5 * self.metal,
-            Pattern::Bricks(_) | Pattern::Leaves(_) | Pattern::Windows(_) => 0.0,
+            Pattern::Bricks(_)
+            | Pattern::Leaves(_)
+            | Pattern::Windows(_)
+            | Pattern::BoardedWindows(_) => 0.0,
             _ => self.metal,
         }
     }
@@ -1567,6 +1589,10 @@ impl Mat {
                 let blind = 0.26 + 0.34 * noise(i, j, 5).powi(2);
                 (if pane { blind } else { 1.0 }, pane && lit)
             }
+            Pattern::BoardedWindows(s) => {
+                let (tone, _) = Self::boarded_window(s, up, u, v, self.rgb);
+                (tone, false)
+            }
             Pattern::Ribs(s) => (if line(u, s, s * 0.35) { 0.74 } else { 1.03 }, false),
             Pattern::Bricks(s) => {
                 let row = (v / s).floor();
@@ -1614,6 +1640,65 @@ impl Mat {
                 )
             }
             Pattern::Mottle(s) => (0.72 + 0.5 * smooth(u / s, v / s, 11), false),
+        }
+    }
+
+    /// Surface albedo at `(p, n)`. Matches `self.rgb` except on boarded
+    /// windows, where nailed timber planks and dark firing slits replace the
+    /// underlying wall colour.
+    pub fn surface_rgb(&self, p: V, n: V) -> Rgb {
+        let Pattern::BoardedWindows(s) = self.pattern else {
+            return self.rgb;
+        };
+        let up = n.2 > 0.8;
+        let u = if up { p.0 } else { p.0 * -n.1 + p.1 * n.0 };
+        let v = if up { p.1 } else { p.2 };
+        Self::boarded_window(s, up, u, v, self.rgb).1
+    }
+
+    /// Evaluates a boarded window cell, returning `(tone, rgb)`.
+    fn boarded_window(s: f32, up: bool, u: f32, v: f32, wall: Rgb) -> (f32, Rgb) {
+        if up {
+            return (1.0, wall);
+        }
+        let h = s * 1.25;
+        let (a, b) = (u.rem_euclid(s) / s, v.rem_euclid(h) / h);
+        let (i, j) = ((u / s).floor() as i32, (v / h).floor() as i32);
+        let pane = (0.22..0.78).contains(&a) && (0.30..0.78).contains(&b);
+        let tilt = (noise(i, j, 31) - 0.5) * 0.16;
+        let bt = b + (a - 0.5) * tilt;
+        let span = (0.10..0.90).contains(&a);
+        let low = span && (0.26..0.44).contains(&bt);
+        let high = span && (0.60..0.79).contains(&bt);
+        let has_diag = noise(i, j, 37) > 0.45;
+        let sign = if noise(i, j, 38) > 0.5 { 1.0 } else { -1.0 };
+        let diag = has_diag
+            && (0.14..0.86).contains(&a)
+            && (0.25..0.82).contains(&b)
+            && ((b - 0.52) - sign * 0.44 * (a - 0.5)).abs() < 0.08;
+        if low || high || diag {
+            let plank_id = if diag && !low && !high {
+                2
+            } else if high {
+                1
+            } else {
+                0
+            };
+            let shade = 0.86 + 0.26 * noise(i + plank_id * 17, j, 41);
+            let grain = 0.92 + 0.16 * noise((a * 8.0) as i32 + i, (b * 18.0) as i32 + j, 43);
+            let edge = if low && (bt - 0.26) < 0.03 || high && (bt - 0.60) < 0.03 {
+                0.55
+            } else {
+                1.0
+            };
+            // Warm weathered pine planks that pop cleanly against brick, stucco and glass.
+            let wood = [0.72 * shade, 0.49 * shade, 0.24 * shade];
+            (grain * edge, wood)
+        } else if pane {
+            // Deep blacked-out firing slit between the nailed boards.
+            (0.08, [0.07, 0.06, 0.06])
+        } else {
+            (1.0, wall)
         }
     }
 }
@@ -2344,8 +2429,9 @@ impl Lens {
                     // Shadows lean blue and lit faces warm.
                     let warm = [l * 1.03, l, l * 0.94 + 0.03];
                     let near = shine(&lamps, p, nn);
+                    let rgb = m.surface_rgb(p, nn);
                     sum = [0, 1, 2]
-                        .map(|k| sum[k] + m.rgb[k] * (warm[k] + near[k]) + 0.10 * near[k] + gloss);
+                        .map(|k| sum[k] + rgb[k] * (warm[k] + near[k]) + 0.10 * near[k] + gloss);
                 }
             }
             if hits * 2 < n * n {
@@ -2842,8 +2928,9 @@ mod tests {
                         house += i32::from(m.house);
                         let warm = [l * 1.03, l, l * 0.94 + 0.03];
                         let near = shine(&lamps, p, nn);
+                        let rgb = m.surface_rgb(p, nn);
                         sum = [0, 1, 2].map(|k| {
-                            sum[k] + m.rgb[k] * (warm[k] + near[k]) + 0.10 * near[k] + gloss
+                            sum[k] + rgb[k] * (warm[k] + near[k]) + 0.10 * near[k] + gloss
                         });
                     }
                 }

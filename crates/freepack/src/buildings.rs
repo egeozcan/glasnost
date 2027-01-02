@@ -2531,6 +2531,14 @@ impl Civil {
         }
     }
 
+    /// Whether infantry can garrison this building (`CanBeOccupied=yes`).
+    pub fn occupiable(self) -> bool {
+        !matches!(
+            self,
+            Civil::Pump | Civil::Infirmary | Civil::Workshop | Civil::Cistern | Civil::Lamp
+        )
+    }
+
     /// Where the occupants fire from, in pixels from the top corner of
     /// the foundation. The barn and warehouse have doors instead of windows.
     // spec: S-0313 claim 6, F3 (garrison muzzle points)
@@ -3189,5 +3197,383 @@ impl Civil {
             }
         }
         m
+    }
+
+    /// The fortified model shown while garrisoned (S-0108 claim 2, body frames
+    /// 2 and 3): civilian lights blacked out, windows planked with timber
+    /// boards and firing slits, sandbag barricades at entrances and terraces,
+    /// and banners/flags in the garrisoning player's house colour.
+    pub fn garrisoned_model(self) -> Model {
+        if let Civil::Twin(k) = self {
+            let (of, tint) = TWINS[usize::from(k)];
+            return of
+                .garrisoned_model()
+                .mirror_y()
+                .yaw(std::f32::consts::FRAC_PI_2)
+                .tinted(tint);
+        }
+        let mut m = self.model(0.0).doused(1.1, 91);
+        if !self.occupiable() {
+            return m;
+        }
+        m.board_windows();
+        match self {
+            Civil::Cottage => {
+                // Boarded doors/windows, front sandbags, trim eave pennants and roof flag.
+                boarded_opening(&mut m, V(0.885, 0.26, 0.12), true, 0.44, 0.32, 101);
+                boarded_opening(&mut m, V(0.28, 0.845, 0.06), false, 0.40, 0.38, 102);
+                sandbags(&mut m, V(0.93, 0.16, 0.0), V(0.93, 0.88, 0.0), 2, 103);
+                sandbags(&mut m, V(0.14, 0.91, 0.0), V(0.90, 0.91, 0.0), 2, 104);
+                drape(&mut m, V(0.895, 0.24, 0.48), false, 0.46, 0.14);
+                drape(&mut m, V(0.22, 0.855, 0.48), true, 0.48, 0.14);
+                flag(&mut m, V(0.42, 0.48, 0.95), 0.38, 0.72, true, 105);
+            }
+            Civil::Flats => {
+                boarded_opening(&mut m, V(1.705, 0.32, 0.08), true, 0.50, 0.36, 201);
+                boarded_opening(&mut m, V(0.30, 1.705, 0.08), false, 0.46, 0.36, 202);
+                sandbags(&mut m, V(0.98, 1.76, 0.04), V(1.78, 1.76, 0.04), 2, 203);
+                sandbags(&mut m, V(1.78, 0.98, 0.04), V(1.78, 1.74, 0.04), 2, 204);
+                sandbags(&mut m, V(0.28, 1.64, 1.09), V(0.84, 1.64, 1.09), 2, 205);
+                // Replace the civilian wall sign with a vertical faction banner,
+                // add a slim balcony pennant and parapet trim so boarded windows stay clear.
+                drape(&mut m, V(0.925, 1.04, 0.52), false, 0.42, 0.42);
+                drape(&mut m, V(1.22, 1.10, 0.82), true, 0.32, 0.42);
+                m.slab(V(1.705, 0.17, 1.54), V(0.035, 0.81, 0.06), TRIM_HOUSE);
+                m.slab(V(0.17, 0.955, 1.54), V(1.56, 0.035, 0.06), TRIM_HOUSE);
+                flag(&mut m, V(0.68, 0.55, 1.60), 0.50, 0.95, true, 206);
+            }
+            Civil::Tower => {
+                boarded_opening(&mut m, V(1.705, 0.64, 0.08), true, 0.64, 0.38, 301);
+                boarded_opening(&mut m, V(0.64, 1.705, 0.08), false, 0.64, 0.38, 302);
+                sandbags(&mut m, V(1.80, 0.34, 0.04), V(1.80, 1.76, 0.04), 2, 303);
+                sandbags(&mut m, V(0.34, 1.80, 0.04), V(1.76, 1.80, 0.04), 2, 304);
+                sandbags(&mut m, V(1.63, 0.36, 0.74), V(1.63, 1.63, 0.74), 2, 305);
+                sandbags(&mut m, V(0.36, 1.63, 0.74), V(1.61, 1.63, 0.74), 2, 306);
+                // Slim tall vertical banners flanking the boarded-up glass facade.
+                drape(&mut m, V(1.515, 0.82, 1.32), false, 0.28, 0.96);
+                drape(&mut m, V(0.82, 1.515, 1.32), true, 0.28, 0.96);
+                m.slab(V(1.69, 0.24, 0.68), V(0.035, 1.47, 0.065), TRIM_HOUSE);
+                m.slab(V(0.24, 1.69, 0.68), V(1.47, 0.035, 0.065), TRIM_HOUSE);
+                flag(&mut m, V(0.95, 0.95, 2.80), 0.54, 1.0, true, 307);
+            }
+            Civil::Terrace => {
+                boarded_opening(&mut m, V(0.66, 1.755, 0.08), false, 0.66, 0.34, 401);
+                boarded_opening(&mut m, V(1.805, 0.26, 0.08), true, 0.42, 0.36, 402);
+                sandbags(&mut m, V(0.24, 1.83, 0.04), V(1.76, 1.83, 0.04), 2, 403);
+                sandbags(&mut m, V(0.28, 1.69, 0.59), V(1.72, 1.69, 0.59), 2, 404);
+                sandbags(&mut m, V(0.28, 1.17, 1.01), V(1.72, 1.17, 1.01), 2, 405);
+                sandbags(&mut m, V(0.28, 0.65, 1.44), V(1.72, 0.65, 1.44), 2, 406);
+                // Compact draped terrace banners and parapet accents leaving windows open to view.
+                drape(&mut m, V(1.24, 1.785, 0.26), true, 0.44, 0.28);
+                drape(&mut m, V(0.38, 1.265, 0.68), true, 0.46, 0.28);
+                drape(&mut m, V(1.815, 0.30, 0.88), false, 0.30, 0.46);
+                m.slab(V(0.17, 0.725, 1.39), V(1.66, 0.035, 0.055), TRIM_HOUSE);
+                flag(&mut m, V(0.75, 0.42, 1.47), 0.48, 0.90, true, 407);
+            }
+            Civil::Rotunda => {
+                // Curved sandbag breastworks at ground level and podium ledge.
+                let arc_bags = |m: &mut Model, r: f32, z: f32, layers: i32, seed: i32| {
+                    let steps = 10;
+                    for i in 0..steps {
+                        let a0 = -0.35 + (i as f32 / steps as f32) * 2.25;
+                        let a1 = -0.35 + ((i + 1) as f32 / steps as f32) * 2.25;
+                        let p0 = V(1.0 + r * a0.cos(), 1.0 + r * a0.sin(), z);
+                        let p1 = V(1.0 + r * a1.cos(), 1.0 + r * a1.sin(), z);
+                        sandbags(m, p0, p1, layers, seed + i * 11);
+                    }
+                };
+                arc_bags(&mut m, 0.88, 0.04, 2, 501);
+                arc_bags(&mut m, 0.74, 0.36, 2, 550);
+                // Timber planks wedged across the front ground entry.
+                let timber = wood(502);
+                for k in 0..3 {
+                    let z = 0.09 + 0.08 * k as f32;
+                    m.rod(
+                        V(1.48, 1.74, z),
+                        V(1.74, 1.48, z + 0.02 * (k % 2) as f32),
+                        0.032,
+                        timber,
+                    );
+                }
+                // Crisp house-colour cornice ring and top drum collar, leaving the
+                // boarded curved windows unobstructed.
+                m.rod(V(1.0, 1.0, 0.29), V(1.0, 1.0, 0.365), 0.875, TRIM_HOUSE);
+                m.rod(V(1.0, 1.0, 2.24), V(1.0, 1.0, 2.34), 0.675, TRIM_HOUSE);
+                drape(&mut m, V(1.62, 0.88, 1.38), false, 0.26, 0.68);
+                drape(&mut m, V(0.88, 1.62, 1.38), true, 0.26, 0.68);
+                flag(&mut m, V(1.0, 1.0, 2.64), 0.52, 0.95, true, 503);
+            }
+            Civil::Farm => {
+                // Board up the wide barn door and cut planked ports on the +X wall.
+                boarded_opening(&mut m, V(0.46, 1.145, 0.04), false, 0.58, 0.50, 601);
+                boarded_opening(&mut m, V(1.405, 0.30, 0.18), true, 0.58, 0.36, 602);
+                sandbags(&mut m, V(0.16, 1.32, 0.0), V(1.38, 1.32, 0.0), 2, 603);
+                sandbags(&mut m, V(1.47, 0.82, 0.0), V(1.47, 1.30, 0.0), 2, 604);
+                // Prominent house-colour band around the tall silo and compact barn banner.
+                m.rod(V(1.70, 0.50, 0.96), V(1.70, 0.50, 1.24), 0.285, TRIM_HOUSE);
+                drape(&mut m, V(0.48, 1.135, 0.54), true, 0.54, 0.18);
+                drape(&mut m, V(1.415, 0.34, 0.52), false, 0.48, 0.20);
+                // Plant the flagpole cleanly on the barn ridge.
+                flag(&mut m, V(0.75, 0.62, 1.18), 0.46, 0.88, true, 605);
+            }
+            Civil::Ruin => {
+                // Nail improvised timber walls and stack sandbags between columns.
+                boarded_opening(&mut m, V(1.56, 0.44, 0.18), true, 1.12, 0.62, 701);
+                boarded_opening(&mut m, V(0.44, 1.56, 0.18), false, 1.12, 0.62, 702);
+                sandbags(&mut m, V(0.32, 1.67, 0.18), V(1.67, 1.67, 0.18), 3, 703);
+                sandbags(&mut m, V(1.67, 0.34, 0.18), V(1.67, 1.65, 0.18), 3, 704);
+                drape(&mut m, V(0.525, 0.36, 0.64), false, 0.38, 0.54);
+                drape(&mut m, V(1.61, 0.78, 0.46), false, 0.40, 0.32);
+                drape(&mut m, V(0.78, 1.61, 0.46), true, 0.40, 0.32);
+                flag(&mut m, V(0.98, 0.98, 0.18), 1.38, 0.95, true, 705);
+            }
+            Civil::Shop => {
+                // Board over all three ground-floor shop windows.
+                for i in 0..3 {
+                    let y = 0.14 + 0.58 * i as f32;
+                    boarded_opening(&mut m, V(1.425, y + 0.04, 0.06), true, 0.49, 0.28, 801 + i);
+                }
+                sandbags(&mut m, V(1.75, 0.16, 0.04), V(1.75, 1.84, 0.04), 2, 810);
+                sandbags(&mut m, V(0.24, 1.86, 0.04), V(1.72, 1.86, 0.04), 2, 811);
+                // Compact banners on the center tall shop and +Y end wall so boarded windows show.
+                drape(&mut m, V(1.44, 0.84, 0.84), false, 0.34, 0.38);
+                drape(&mut m, V(0.56, 1.865, 0.44), true, 0.48, 0.34);
+                m.slab(V(1.43, 0.14, 0.98), V(0.03, 0.56, 0.06), TRIM_HOUSE);
+                m.slab(V(1.43, 1.30, 0.84), V(0.03, 0.56, 0.06), TRIM_HOUSE);
+                flag(&mut m, V(0.84, 0.98, 1.37), 0.48, 0.90, true, 812);
+            }
+            Civil::Hotel => {
+                // Board up the courtyard porch openings and fortify the courtyard.
+                boarded_opening(&mut m, V(1.47, 1.12, 0.04), true, 0.36, 0.26, 901);
+                boarded_opening(&mut m, V(1.12, 1.47, 0.04), false, 0.36, 0.26, 902);
+                sandbags(&mut m, V(1.08, 1.56, 0.04), V(1.58, 1.56, 0.04), 2, 903);
+                sandbags(&mut m, V(1.56, 1.08, 0.04), V(1.56, 1.54, 0.04), 2, 904);
+                // Narrow classic vertical banners flanking the wings + dome collar.
+                drape(&mut m, V(1.645, 0.46, 0.56), false, 0.26, 0.68);
+                drape(&mut m, V(0.46, 1.645, 0.56), true, 0.26, 0.68);
+                m.rod(V(0.96, 0.96, 1.36), V(0.96, 0.96, 1.48), 0.315, TRIM_HOUSE);
+                flag(&mut m, V(0.96, 0.96, 1.76), 0.48, 0.90, true, 905);
+            }
+            Civil::Cinema => {
+                // Plank the ticket windows and add a brick-wall firing port.
+                boarded_opening(&mut m, V(1.445, 0.58, 0.06), true, 0.84, 0.32, 1001);
+                boarded_opening(&mut m, V(0.42, 1.705, 0.14), false, 0.66, 0.36, 1002);
+                // Sidewalk barricade plus a sandbag nest atop the marquee canopy.
+                sandbags(&mut m, V(1.78, 0.36, 0.04), V(1.78, 1.64, 0.04), 2, 1003);
+                sandbags(&mut m, V(1.68, 0.42, 0.49), V(1.68, 1.58, 0.49), 2, 1004);
+                // House-colour banner across the marquee fascia, neon tower and side wall.
+                m.slab(V(1.755, 0.35, 0.39), V(0.035, 1.30, 0.11), BANNER);
+                drape(&mut m, V(1.465, 0.88, 0.72), false, 0.24, 0.82);
+                drape(&mut m, V(0.48, 1.715, 0.48), true, 0.48, 0.30);
+                flag(&mut m, V(1.36, 1.00, 1.84), 0.46, 0.88, true, 1005);
+            }
+            Civil::Store => {
+                // Board all three loading-bay doors and cut a +Y firing port.
+                for (i, y) in [0.30, 0.82, 1.34].into_iter().enumerate() {
+                    boarded_opening(&mut m, V(1.555, y, 0.08), true, 0.30, 0.44, 1101 + i as i32);
+                }
+                boarded_opening(&mut m, V(0.46, 1.745, 0.16), false, 0.78, 0.36, 1105);
+                sandbags(&mut m, V(1.78, 0.22, 0.04), V(1.78, 1.66, 0.04), 2, 1106);
+                sandbags(&mut m, V(0.24, 1.82, 0.04), V(1.68, 1.82, 0.04), 2, 1107);
+                drape(&mut m, V(1.565, 0.46, 0.64), false, 0.96, 0.20);
+                drape(&mut m, V(0.56, 1.755, 0.54), true, 0.56, 0.30);
+                flag(&mut m, V(0.86, 0.96, 1.18), 0.48, 0.90, true, 1108);
+            }
+            _ => {}
+        }
+        m
+    }
+}
+
+/// Matte faction cloth in the garrisoning player's house colour.
+const BANNER: Mat = PAINT.metal(0.0).with(Pattern::Ribs(0.07));
+/// Painted house-colour trim band for parapets, cornices and silos.
+const TRIM_HOUSE: Mat = PAINT.metal(0.15);
+
+fn wood(seed: i32) -> Mat {
+    let k = 0.86 + 0.26 * crate::solid::noise(seed, 3, 71);
+    soft(0.64 * k, 0.43 * k, 0.21 * k).with(Pattern::Ribs(0.05))
+}
+
+/// A steel pole with a waving house-colour pennant oriented broadside to the
+/// isometric camera (`eye = (1, 1, _)`).
+fn flag(m: &mut Model, foot: V, height: f32, scale: f32, right: bool, seed: i32) {
+    let iron = mat(0.22, 0.24, 0.27).metal(0.6);
+    let top = foot + V(0.0, 0.0, height);
+    m.rod(foot, top, 0.020, iron);
+    m.ball(top + V(0.0, 0.0, 0.014), V(0.028, 0.028, 0.028), iron);
+    // Stream perpendicular to `(1, 1, 0)` so the flag's broad face meets the camera.
+    let dir = if right {
+        V(0.707, -0.707, 0.0)
+    } else {
+        V(-0.707, 0.707, 0.0)
+    };
+    let out = V(-dir.1, dir.0, 0.0);
+    let flag_h = 0.175 * scale;
+    let panels = 4;
+    let step = 0.082 * scale;
+    for i in 0..panels {
+        let u0 = i as f32 * step;
+        let u1 = (i + 1) as f32 * step;
+        let ripple = 0.020 * ((i as f32 * 1.4 + seed as f32).sin());
+        let droop = -0.014 * i as f32 * scale;
+        let center = top
+            + V(0.0, 0.0, -flag_h * 0.5 + droop - 0.015)
+            + dir.times((u0 + u1) * 0.5)
+            + out.times(ripple);
+        // Gentle pennant taper toward the flying end.
+        let h_here = flag_h * (1.0 - 0.14 * i as f32);
+        m.block(
+            (center - out.times(0.013), center + out.times(0.013)),
+            (dir, V(0.0, 0.0, 1.0)),
+            (step * 1.08, h_here),
+            (step * 1.08, h_here),
+            BANNER,
+        );
+    }
+}
+
+/// A hanging house-colour banner mounted on a dark iron bar proud of a wall.
+/// When `along_x` is true it spans `+X` on a `+Y` wall; otherwise it spans `+Y`
+/// on a `+X` wall.
+fn drape(m: &mut Model, corner: V, along_x: bool, width: f32, height: f32) {
+    let iron = mat(0.18, 0.19, 0.21);
+    if along_x {
+        m.slab(corner, V(width, 0.026, height), BANNER);
+        m.slab(
+            corner + V(-0.02, -0.005, height),
+            V(width + 0.04, 0.036, 0.026),
+            iron,
+        );
+    } else {
+        m.slab(corner, V(0.026, width, height), BANNER);
+        m.slab(
+            corner + V(-0.005, -0.02, height),
+            V(0.036, width + 0.04, 0.026),
+            iron,
+        );
+    }
+}
+
+/// A brick-staggered wall of burlap sandbags from `from` to `to`.
+fn sandbags(m: &mut Model, from: V, to: V, layers: i32, seed: i32) {
+    let span = to - from;
+    let len = (span.0 * span.0 + span.1 * span.1).sqrt();
+    if len < 0.05 {
+        return;
+    }
+    let along = V(span.0 / len, span.1 / len, 0.0);
+    let bag_len = 0.135;
+    let count = ((len / bag_len).round() as i32).max(1);
+    for layer in 0..layers {
+        let stagger = if layer % 2 == 1 { 0.5 } else { 0.0 };
+        let z = from.2 + 0.034 + layer as f32 * 0.056;
+        let n = if layer % 2 == 1 && count > 1 {
+            count - 1
+        } else {
+            count
+        };
+        for i in 0..n {
+            let t = (i as f32 + 0.5 + stagger) / count as f32;
+            let q = crate::solid::noise(i + layer * 19, seed, 83);
+            let tone = 0.88 + 0.22 * q;
+            let bag = soft(0.67 * tone, 0.59 * tone, 0.43 * tone).with(Pattern::Mottle(0.05));
+            let pos = V(from.0 + span.0 * t, from.1 + span.1 * t, z);
+            // Orient bag slightly longer along the wall direction.
+            let rx = 0.056 + 0.028 * along.0.abs();
+            let ry = 0.056 + 0.028 * along.1.abs();
+            m.ball(pos, V(rx, ry, 0.038), bag);
+        }
+    }
+}
+
+/// Nailed timber planks over a doorway, shopfront or colonnade bay, with a
+/// blacked-out interior firing slit between the boards.
+fn boarded_opening(m: &mut Model, at: V, normal_x: bool, width: f32, height: f32, seed: i32) {
+    let dark = soft(0.05, 0.05, 0.06);
+    // Darkened interior behind the boards.
+    if normal_x {
+        m.slab(at, V(0.022, width, height), dark);
+    } else {
+        m.slab(at, V(width, 0.022, height), dark);
+    }
+    // Horizontal nailed planks leaving a clear dark firing slit near the middle.
+    let bands = [(0.05, 0.16), (0.25, 0.16), (0.64, 0.16), (0.83, 0.15)];
+    for (idx, &(f0, fh)) in bands.iter().enumerate() {
+        let plank = wood(seed + idx as i32 * 7);
+        let z = at.2 + height * f0;
+        let bh = (height * fh).max(0.035);
+        let over = 0.04;
+        if normal_x {
+            m.slab(
+                V(at.0 + 0.016, at.1 - over, z),
+                V(0.026, width + 2.0 * over, bh),
+                plank,
+            );
+        } else {
+            m.slab(
+                V(at.0 - over, at.1 + 0.016, z),
+                V(width + 2.0 * over, 0.026, bh),
+                plank,
+            );
+        }
+    }
+    // Diagonal cross-brace timber nailed over the horizontal boards.
+    let brace = wood(seed + 41);
+    let (p0, p1) = if normal_x {
+        (
+            V(at.0 + 0.034, at.1 + 0.03, at.2 + height * 0.12),
+            V(at.0 + 0.034, at.1 + width - 0.03, at.2 + height * 0.88),
+        )
+    } else {
+        (
+            V(at.0 + 0.03, at.1 + 0.034, at.2 + height * 0.12),
+            V(at.0 + width - 0.03, at.1 + 0.034, at.2 + height * 0.88),
+        )
+    };
+    m.rod(p0, p1, 0.024, brace);
+}
+
+#[cfg(test)]
+mod garrison_tests {
+    use super::*;
+    use crate::palette;
+    use crate::solid::Lens;
+
+    #[test]
+    fn garrisoned_civil_buildings_have_house_colour_and_visual_changes() {
+        let mut occupiable_count = 0;
+        let house_range = palette::HOUSE..palette::HOUSE + 16;
+        for c in Civil::ALL {
+            if !c.occupiable() {
+                continue;
+            }
+            occupiable_count += 1;
+            let (w, h) = c.size();
+            let n = w + h;
+            let mut lens = Lens::centred(n * 30 + 260, n * 30 + 220);
+            lens.oy = (lens.h / 2) as f32;
+            lens.samples = 1;
+            let empty = lens.body(&c.model(0.0));
+            let occ = lens.body(&c.garrisoned_model());
+
+            let empty_house = empty.px.iter().filter(|p| house_range.contains(p)).count();
+            let occ_house = occ.px.iter().filter(|p| house_range.contains(p)).count();
+            let changed = empty.px.iter().zip(&occ.px).filter(|(a, b)| a != b).count();
+
+            assert_eq!(
+                empty_house, 0,
+                "{c:?} unoccupied frame should not carry house colour"
+            );
+            assert!(
+                occ_house >= 45,
+                "{c:?} garrisoned frame has too few house-colour pixels: {occ_house}"
+            );
+            assert!(
+                changed >= 150,
+                "{c:?} garrisoned frame differs by only {changed} pixels"
+            );
+        }
+        assert_eq!(occupiable_count, 17);
     }
 }

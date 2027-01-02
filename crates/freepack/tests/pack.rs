@@ -611,3 +611,72 @@ fn flying_sprites_keep_their_heads_and_tails() {
         );
     }
 }
+
+/// Every occupiable civilian building provides distinct fortified occupied
+/// frames (frames 2 and 3) with visible garrisoning player colour.
+// spec: S-0103 Constants (player colour), S-0108 claim 2 (occupiable body frames 2·[occupied] + [hurt])
+#[test]
+fn garrisoned_buildings_show_player_colour_and_fortifications() {
+    let rules = ini("rulesmd.ini");
+    let paint = palette::HOUSE..palette::HOUSE + 16;
+
+    for (c, id) in rules::CIVILS {
+        let can_occupy = rules[id]
+            .iter()
+            .any(|(k, v)| k == "CanBeOccupied" && v.eq_ignore_ascii_case("yes"));
+        assert_eq!(
+            c.occupiable(),
+            can_occupy,
+            "{id}: Civil::occupiable() disagrees with rulesmd.ini"
+        );
+        if !can_occupy {
+            continue;
+        }
+        let file = format!("{}.shp", id.to_lowercase());
+        let shp = Shp::parse(&files()[&file]).unwrap();
+        assert_eq!(shp.frames.len(), 8, "{id}");
+        let f0 = shp.decode_on_canvas(0).unwrap();
+        let f1 = shp.decode_on_canvas(1).unwrap();
+        let f2 = shp.decode_on_canvas(2).unwrap();
+        let f3 = shp.decode_on_canvas(3).unwrap();
+
+        let house_px = |img: &glasnost_fmt::image::IndexedImage| {
+            img.pixels().iter().filter(|p| paint.contains(p)).count()
+        };
+        let diff_px = |a: &glasnost_fmt::image::IndexedImage,
+                       b: &glasnost_fmt::image::IndexedImage| {
+            a.pixels()
+                .iter()
+                .zip(b.pixels())
+                .filter(|(x, y)| x != y)
+                .count()
+        };
+
+        assert_eq!(house_px(&f0), 0, "{id} frame 0 should be neutral");
+        assert!(
+            house_px(&f2) >= 45,
+            "{id} frame 2 has only {} house-colour pixels",
+            house_px(&f2)
+        );
+        assert!(
+            house_px(&f3) >= 20,
+            "{id} frame 3 has only {} house-colour pixels",
+            house_px(&f3)
+        );
+        assert!(
+            diff_px(&f0, &f2) >= 150,
+            "{id} frame 2 differs from frame 0 by only {} pixels",
+            diff_px(&f0, &f2)
+        );
+        assert!(
+            diff_px(&f1, &f3) >= 75,
+            "{id} frame 3 differs from frame 1 by only {} pixels",
+            diff_px(&f1, &f3)
+        );
+        assert!(
+            diff_px(&f2, &f3) >= 75,
+            "{id} frame 3 differs from frame 2 by only {} pixels",
+            diff_px(&f2, &f3)
+        );
+    }
+}
