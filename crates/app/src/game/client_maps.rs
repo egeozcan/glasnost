@@ -314,16 +314,22 @@ impl Client {
         }
     }
 
+    pub(super) fn pinned_setup_hit(hit: SetupHit, saved: bool) -> bool {
+        // Invite sits above the settings in a new room, but in the footer
+        // when reclaiming seats in a saved room.
+        matches!(
+            hit,
+            SetupHit::Back | SetupHit::Start_ | SetupHit::OptionsDone
+        ) || (saved && hit == SetupHit::Invite)
+    }
+
     pub(super) fn setup_scroll_to_focus(&mut self) {
         let target = self.setup_focus.target(&self.setup_targets);
         // Off-screen controls keep logical stops but no pointer targets.
         // The footer is pinned, and the picker scrolls its list separately.
         let rect = match target {
-            Some(
-                SetupHit::Back
-                | SetupHit::Start_
-                | SetupHit::Generate(GenHit::Preview | GenHit::Use | GenHit::Back),
-            ) => None,
+            Some(h) if Self::pinned_setup_hit(h, self.resumed_game().is_some()) => None,
+            Some(SetupHit::Generate(GenHit::Preview | GenHit::Use | GenHit::Back)) => None,
             Some(h) if self.picker_scrolls() => self.setup_targets.rect_of(&h),
             Some(_) => self.setup_focus.rect(&self.setup_targets),
             None => None,

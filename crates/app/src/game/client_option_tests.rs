@@ -53,19 +53,69 @@ impl crate::settings::Store for Full {
     }
 }
 
+fn two_maps() -> Client {
+    use crate::game::client::generation_tests::files_with_titles;
+    let mut c = scripted_client("Host");
+    c.mount(files_with_titles("", false, "North", Some("South")));
+    finish(&mut c);
+    c.shell.screen = Screen::Menu;
+    c.select_mod(ModChoice::Loaded(Arc::new(
+        ModPackage::parse(&package()).unwrap(),
+    )));
+    run_start(&mut c);
+    c
+}
+
+#[test]
+fn room_reveals_the_map_after_options_before_sending_an_edit() {
+    on_stack(|| {
+        let mut host = two_maps();
+        host.resize((1024, 768));
+        let (mut room, w) = create(&mut host, false);
+        host.resize((320, 162));
+        let _ = host.frame();
+        let map = SetupHit::Map(1);
+        assert!(host.setup_targets.rect_of(&map).is_none());
+        host.key(Key::Tab, true);
+        host.key(Key::Tab, false);
+        let _ = host.frame();
+        assert_eq!(host.setup_focus.at, Some(SetupHit::ModOptions));
+        let leave = host.setup_targets.rect_of(&SetupHit::Back).unwrap();
+        host.key(Key::Tab, true);
+        host.key(Key::Tab, false);
+        assert_eq!(host.setup_focus.at, Some(map));
+        let scroll = host.screen_scroll;
+        host.key(Key::Right, true);
+        host.key(Key::Right, false);
+        assert!(take_sent(&w).0.is_empty());
+        assert_eq!(host.screen_scroll, scroll);
+        assert_eq!(host.setup_targets.hit(leave.centre()), Some(SetupHit::Back));
+
+        let _ = host.frame();
+        let visible = host.setup_targets.rect_of(&map).unwrap();
+        let logical = host.setup_focus.rect(&host.setup_targets).unwrap();
+        assert_eq!((visible.y, visible.h), (logical.y, logical.h));
+        assert_eq!(host.setup_targets.hit(visible.centre()), Some(map));
+        host.key(Key::Right, true);
+        host.key(Key::Right, false);
+        let sent = take_sent(&w).0;
+        let [ToRelay::Edit(edit @ Edit::Map(_))] = sent.as_slice() else {
+            panic!("{sent:?}");
+        };
+        room.edit(member(0), edit).unwrap();
+        tell(&w, &FromRelay::Room(room.view(member(0))));
+        host.update(host.clock + 1);
+        assert!(host.frame().0.texts().join(" ").contains("South"));
+        send_edit(&mut host, &w, &mut room, SetupHit::Map(-1));
+        assert!(host.frame().0.texts().join(" ").contains("North"));
+    });
+}
+
 #[test]
 fn skirmish_reveals_the_map_after_options_before_keyboard_edits() {
-    use crate::game::client::generation_tests::files_with_titles;
     on_stack(|| {
         for size in [(320, 162), (1024, 768)] {
-            let mut c = scripted_client("Host");
-            c.mount(files_with_titles("", false, "North", Some("South")));
-            finish(&mut c);
-            c.shell.screen = Screen::Menu;
-            c.select_mod(ModChoice::Loaded(Arc::new(
-                ModPackage::parse(&package()).unwrap(),
-            )));
-            run_start(&mut c);
+            let mut c = two_maps();
             c.resize(size);
             c.menu_press(MenuHit::Skirmish);
             let _ = c.frame();
@@ -120,9 +170,22 @@ fn minimum_height_options_accept_keyboard_input_and_discard_held_arrows() {
         let _ = c.frame();
         assert_eq!(c.scroll_metrics.viewport.h, 44);
         let before = preferences(&c);
+        let done = c.setup_targets.rect_of(&SetupHit::OptionsDone).unwrap();
         c.key(Key::Tab, true);
+        c.key(Key::Tab, false);
+        let scroll = c.screen_scroll;
+        c.key(Key::Enter, true);
+        c.key(Key::Enter, false);
+        assert_eq!(preferences(&c), before);
+        assert_eq!(c.screen_scroll, scroll);
+        assert_eq!(
+            c.setup_targets.hit(done.centre()),
+            Some(SetupHit::OptionsDone)
+        );
         let _ = c.frame();
         assert_eq!(c.setup_focus.at, Some(SetupHit::OptionEdit(0, 1)));
+        let toggle = c.setup_focus.rect(&c.setup_targets).unwrap();
+        assert_eq!(toggle.intersect(&c.scroll_metrics.viewport), toggle);
         c.key(Key::Enter, true);
         assert_ne!(preferences(&c), before);
     });

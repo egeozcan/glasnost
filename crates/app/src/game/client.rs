@@ -2393,17 +2393,19 @@ impl Client {
             if self.screen_scroll != before {
                 // Input can arrive before the next frame. Invalidate the
                 // moving targets now, keeping the focus order for Tab.
-                if self.options_open {
+                if self.options_open
+                    || self.shell.screen == Screen::Room
+                    || (self.shell.screen == Screen::Setup && !self.shell.picker.open)
+                {
+                    let saved = self.resumed_game().is_some();
+                    self.chat_field = None;
                     self.setup_targets
                         .list
-                        .retain(|(_, hit)| *hit == SetupHit::OptionsDone);
-                } else if self.shell.screen == Screen::Setup && !self.shell.picker.open {
-                    let pinned = |hit| matches!(hit, SetupHit::Back | SetupHit::Start_);
-                    self.setup_targets.list.retain(|(_, hit)| pinned(*hit));
+                        .retain(|(_, hit)| Self::pinned_setup_hit(*hit, saved));
                     // Repeated Tab events use the new logical coordinates
                     // even before the next frame rebuilds pointer targets.
                     for stop in &mut self.setup_targets.stops {
-                        if !pinned(stop.main) {
+                        if !Self::pinned_setup_hit(stop.main, saved) {
                             stop.rect.y += before - self.screen_scroll;
                         }
                     }
@@ -3699,8 +3701,10 @@ impl Client {
                     n.typing = false;
                 }
                 let hit = self.setup_focus.nav(&self.setup_targets, nav);
-                self.scroll_focus_into_view(self.setup_focus.rect(&self.setup_targets));
-                if let Some(hit) = hit {
+                self.setup_scroll_to_focus();
+                if let Some(hit) = hit
+                    && self.setup_targets.rect_of(&hit).is_some()
+                {
                     self.room_press(hit);
                 }
             }
