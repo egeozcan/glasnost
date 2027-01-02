@@ -17,6 +17,10 @@ fn custom() -> Settings {
     let mut b = Bindings::default();
     b.rebind(Action::Stop, 'q').unwrap();
     b.rebind(Action::Cheer, '7').unwrap();
+    let mut campaign_progress = CampaignProgress::default();
+    let progress_key = ProgressKey::new("harbor-ops", "1.0.0", [0x42; 32]).unwrap();
+    campaign_progress.set_locale(progress_key.clone(), Some("es".into()));
+    campaign_progress.record_completion(progress_key, "bay");
     Settings {
         sound: 30,
         voices: 0,
@@ -57,6 +61,22 @@ fn custom() -> Settings {
         ],
         catalog_active: "https://mods.example/catalog.json".into(),
         mod_options: Settings::from_text(&preference_line("weather")).mod_options,
+        campaign_progress,
+        rejoin_mission: Some(Box::new(MissionInterruption {
+            room_code: "ABCD2345".into(),
+            instance: [0x11; 16],
+            start_info_digest: [0x22; 32],
+            slot: 3,
+            interruption_gen: 7,
+            h: 45,
+            checkpoint_count: 1,
+            checkpoint_chain: [0x33; 32],
+            surrender_mask: 0,
+            surrender_digest: [0x44; 32],
+            state_hash_at_h: Some([0x55; 32]),
+            final_report: None,
+            veto: false,
+        })),
     }
 }
 

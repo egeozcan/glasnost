@@ -12,7 +12,11 @@ use std::path::PathBuf;
 pub use glasnost_ui::geom::{AUTO_SCALE, SCALES};
 use glasnost_ui::mappick::MapQuery;
 
+pub mod campaign;
 mod options;
+pub use campaign::{
+    CampaignProgress, FinalReportRecord, MissionInterruption, ProgressKey, ProgressRow,
+};
 pub(crate) use options::OptionPreferences;
 
 /// Version 2 distinguishes a deliberate 100% interface from the default
@@ -386,6 +390,12 @@ pub struct Settings {
     pub catalog_active: String,
     /// Choices for locally configured games, scoped to exact mod archives.
     pub(crate) mod_options: OptionPreferences,
+    /// Local campaign completion and locale preferences, scoped to exact
+    /// campaign archives (`campaign.progress=`).
+    pub(crate) campaign_progress: CampaignProgress,
+    /// Detached co-op mission interruption evidence persisted beside `rejoin=`
+    /// for cold reconnect reconciliation (`rejoin.mission=`).
+    pub(crate) rejoin_mission: Option<Box<MissionInterruption>>,
 }
 
 /// A network game a client can rejoin after its link or its process went
@@ -504,6 +514,8 @@ impl Default for Settings {
             catalog_feeds: Vec::new(),
             catalog_active: String::new(),
             mod_options: OptionPreferences::default(),
+            campaign_progress: CampaignProgress::default(),
+            rejoin_mission: None,
         }
     }
 }
@@ -559,6 +571,9 @@ impl Settings {
         if let Some(ticket) = self.rejoin.as_ref().and_then(Rejoin::to_text) {
             s += &format!("rejoin={ticket}\n");
         }
+        if let Some(mission) = &self.rejoin_mission {
+            mission.write_to(&mut s);
+        }
         if !self.direct {
             s += "direct=0\n";
         }
@@ -594,6 +609,7 @@ impl Settings {
             s += &format!("catalog.active={}\n", valid.as_str());
         }
         self.mod_options.write_to(&mut s);
+        self.campaign_progress.write_to(&mut s);
         s
     }
 
@@ -605,6 +621,8 @@ impl Settings {
         let mut keys = Bindings::default();
         let mut taken: Vec<(Action, char)> = Vec::new();
         let mut preferences = options::Reader::default();
+        let mut campaign_progress = campaign::Reader::default();
+        let mut interruption = campaign::InterruptionReader::default();
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -663,7 +681,9 @@ impl Settings {
                         .collect();
                 }
                 "rejoin" => s.rejoin = Rejoin::from_text(v),
+                "rejoin.mission" => interruption.read(line.len(), v),
                 "mod.options" => preferences.read(line.len(), v),
+                "campaign.progress" => campaign_progress.read(line.len(), v),
                 "direct" => s.direct = flag().unwrap_or(s.direct),
                 // design: touch and touchpad scrolling (lead's request 2026-11-10): `touch` is the setting's first name, read as `touchpad`
                 "touchpad" | "touch" => s.touchpad_scroll = flag().unwrap_or(s.touchpad_scroll),
@@ -704,6 +724,8 @@ impl Settings {
             }
         }
         s.mod_options = preferences.finish();
+        s.campaign_progress = campaign_progress.finish();
+        s.rejoin_mission = interruption.finish().map(Box::new);
         if version == Some(1) && s.ui_scale == 100 {
             s.ui_scale = AUTO_SCALE;
         }

@@ -18,8 +18,8 @@ use super::pack::{
     pack_bytes_with_manifest, pack_bytes_with_reserved, publish_new, source::Source,
 };
 use super::{
-    MAX_EFFECTS, ModPackage, TargetGame, archive, mod_audio, mod_tileset, mod_vfx, object, present,
-    strings, valid_slug,
+    MAX_EFFECTS, ModPackage, TargetGame, archive, campaign, mod_audio, mod_tileset, mod_vfx,
+    object, present, strings, valid_slug,
 };
 
 #[derive(Deserialize)]
@@ -326,7 +326,10 @@ fn validate_pairwise_compatibility(
 
     let effect_pixels = base_pkg
         .unique_effect_pixels()
-        .saturating_add(sidecar_pkg.unique_effect_pixels());
+        .checked_add(sidecar_pkg.unique_effect_pixels())
+        .ok_or_else(|| {
+            "Base and visuals sidecar combined effect sheets overflow pixel budget".to_owned()
+        })?;
     if effect_pixels > MAX_EFFECT_PIXELS {
         return Err(
             "Base and visuals sidecar combined effect sheets exceed 16M pixel budget".into(),
@@ -340,9 +343,32 @@ fn validate_pairwise_compatibility(
     }
     let audio_bytes = base_pkg
         .unique_audio_bytes()
-        .saturating_add(sidecar_pkg.unique_audio_bytes());
+        .checked_add(sidecar_pkg.unique_audio_bytes())
+        .ok_or_else(|| {
+            "Base and visuals sidecar combined audio overflows byte budget".to_owned()
+        })?;
     if audio_bytes > mod_audio::MAX_AUDIO_BYTES {
         return Err("Base and visuals sidecar combined audio exceeds 32 MiB budget".into());
+    }
+    let campaign_art_pixels = base_pkg
+        .campaign_art_pixels()
+        .checked_add(sidecar_pkg.campaign_art_pixels())
+        .ok_or_else(|| {
+            "Base and visuals sidecar combined campaign art overflows pixel budget".to_owned()
+        })?;
+    if campaign_art_pixels > campaign::ACTIVE_CAMPAIGN_ART_PIXELS {
+        return Err(
+            "Base and visuals sidecar combined campaign art exceeds 4M pixel budget".into(),
+        );
+    }
+    let campaign_text_bytes = base_pkg
+        .campaign_text_bytes()
+        .checked_add(sidecar_pkg.campaign_text_bytes())
+        .ok_or_else(|| {
+            "Base and visuals sidecar combined campaign text overflows byte budget".to_owned()
+        })?;
+    if campaign_text_bytes > campaign::ACTIVE_CAMPAIGN_TEXT_BYTES {
+        return Err("Base and visuals sidecar combined campaign text exceeds 2 MiB budget".into());
     }
     if let (Some(a), Some(b)) = (&base_pkg.audio, &sidecar_pkg.audio) {
         let mut combined = a.clone();

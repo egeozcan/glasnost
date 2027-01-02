@@ -17,7 +17,7 @@ use glasnost_convert::user_rules;
 use serde_json::{Value, json};
 use zip::{CompressionMethod, DateTime, ZipWriter, write::SimpleFileOptions};
 
-use super::{Manifest, ModPackage, Script, archive, layout, object, parse_named_entries};
+use super::{Manifest, ModPackage, archive, campaign, layout, parse_named_entries};
 use crate::art;
 use source::Source;
 
@@ -137,9 +137,7 @@ impl Builder {
         for map in parse_named_entries(m.maps, "map", 0)? {
             maps -= self.input(&map.file, ".map", layout::MAX_MAP.min(maps))?;
         }
-        for (i, value) in m.scripts.iter().enumerate() {
-            let script: Script = object(value.get().as_bytes())
-                .map_err(|why| format!("mod.json script {}: {why}", i + 1))?;
+        for script in m.parsed_scripts {
             self.input(&script.file, ".lua", lua)?;
         }
         // Only local modules name files. Imports are resolved from the
@@ -195,6 +193,7 @@ impl Builder {
         if let Some(path) = m.strings {
             self.input(&path, ".json", super::strings::MAX_BYTES)?;
         }
+        let mut audio_budget = super::mod_audio::MAX_AUDIO_BYTES;
         if let Some(path) = m.audio {
             if !path.to_ascii_lowercase().ends_with(".json") {
                 return Err("Expected a .json file".into());
@@ -202,7 +201,6 @@ impl Builder {
             let manifest_bytes = self.add(&path, super::mod_audio::MAX_MANIFEST_BYTES as u64)?;
             let refs = super::mod_audio::referenced_files(&manifest_bytes)
                 .map_err(|why| format!("Audio: {why}"))?;
-            let mut audio_budget = super::mod_audio::MAX_AUDIO_BYTES;
             for (file_path, requires_wav) in refs {
                 let lower = file_path.to_ascii_lowercase();
                 if requires_wav {
@@ -215,6 +213,36 @@ impl Builder {
                 let limit = super::mod_audio::MAX_FILE_BYTES.min(audio_budget);
                 let data = self.add(&file_path, limit as u64)?;
                 audio_budget -= data.len();
+            }
+        }
+        if let Some(camp) = m.campaign {
+            let mut text_budget = campaign::MAX_CAMPAIGN_TEXT_BYTES;
+            for loc in &camp.locales {
+                let len = self.input(
+                    &loc.file,
+                    ".json",
+                    campaign::MAX_LOCALE_BYTES.min(text_budget),
+                )?;
+                text_budget -= len;
+            }
+            for art_entry in &camp.art {
+                self.input(&art_entry.file, ".png", campaign::MAX_ART_FILE_BYTES)?;
+            }
+            for cue in &camp.cues {
+                let len = self.input(
+                    &cue.file,
+                    ".wav",
+                    campaign::MAX_CUE_FILE_BYTES.min(audio_budget),
+                )?;
+                audio_budget -= len;
+            }
+            for mission in &camp.missions {
+                let len = self.input(
+                    &mission.scenario,
+                    ".json",
+                    campaign::MAX_SCENARIO_BYTES.min(text_budget),
+                )?;
+                text_budget -= len;
             }
         }
         if let Some(path) = m.vfx {

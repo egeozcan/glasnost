@@ -60,6 +60,13 @@ pub struct Inputs {
     /// Our own rules patch layers the rules carry (M8 step C7): the ones
     /// whose rules hash is the report's.
     pub layers: Layers,
+    /// Multiplayer offered countries for the loaded ruleset (S-0412 claim 15),
+    /// used when validating mission scenarios in headless tools (`#631`).
+    pub offered_countries: Vec<String>,
+    /// Setup screen defaults derived from the loaded ruleset, used to rebuild
+    /// canonical pinned campaign [`glasnost_sim::world::GameSetup`] values
+    /// without trusting recorded replay flags or AI seats (`#631`).
+    pub setup_rules: glasnost_ui::setup::SetupRules,
 }
 
 impl Inputs {
@@ -67,10 +74,25 @@ impl Inputs {
     /// the ones the report names.
     pub fn synthetic(rules_hash: &str) -> Option<Self> {
         let rules = glasnost_ai::fixture::rules();
-        (rules.hash == rules_hash).then(|| Self {
+        if rules.hash != rules_hash {
+            return None;
+        }
+        let offered_countries: Vec<String> = rules
+            .country_names
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| rules.countries.get(*i).is_some_and(|c| !c.passive))
+            .map(|(_, n)| n.clone())
+            .collect();
+        let mut setup_rules =
+            glasnost_app::game::install::setup_rules(&glasnost_ai::fixture::ruleset(), &rules);
+        setup_rules.countries = offered_countries.clone();
+        Some(Self {
             rules,
             catalogue: glasnost_ai::fixture::catalogue(),
             layers: Layers::REFERENCE,
+            offered_countries,
+            setup_rules,
         })
     }
 
@@ -87,6 +109,83 @@ impl Inputs {
             &glasnost_convert::user_rules::RuleFiles::default(),
             &[],
         )
+    }
+
+    /// Load rules and tile catalogue strictly for one exact verified map byte
+    /// slice (e.g. a campaign mission's owner-packaged map) under fixed
+    /// [`Layers::PLAY_FIXES`] without searching installed maps or falling back
+    /// to hash aliases or alternate rule layers (`#631`).
+    pub fn install_for_exact_map(
+        dir: &Path,
+        map_bytes: &[u8],
+        map_origin: &str,
+        rules_hash: &str,
+        mods: &glasnost_app::game::mod_package::ModSet,
+    ) -> Result<Self, String> {
+        pollster::block_on(async {
+            let mut vfs = crate::local_lane::mount(dir)
+                .await
+                .map_err(|e| format!("the install could not be read ({:?})", e.kind()))?;
+            let base = glasnost_convert::import(
+                &mut vfs,
+                &glasnost_convert::ImportOptions {
+                    diagnostics: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let base_resolved = glasnost_app::game::RuleFiles::default()
+                .resolve_menu(
+                    (base.tree, base.provenance),
+                    Layers::REFERENCE,
+                    glasnost_rules::ResolveOptions {
+                        render_rules_hash: false,
+                    },
+                )
+                .map_err(|e| format!("the base rules did not resolve: {e}"))?;
+            let base_sim = SimRules::new(&base_resolved.ruleset, &base_resolved.sim_rules_hash);
+            let base_countries =
+                glasnost_app::game::install::offered_countries(&base_resolved.ruleset, &base_sim);
+            mods.check_target(glasnost_mapgen::Pack::from_countries(&base_countries))?;
+
+            let layers = Layers::PLAY_FIXES;
+            let loaded = glasnost_convert::game::load_with_rules(
+                &mut vfs,
+                map_bytes.to_vec(),
+                map_origin.to_owned(),
+                layers,
+                glasnost_convert::game::LoadOptions::default(),
+                mods.rules(),
+            )
+            .await;
+            let inputs = loaded.inputs;
+            let resolved = inputs
+                .resolved
+                .map_err(|e| format!("the map's rules could not be resolved: {e}"))?;
+            let tiles = inputs
+                .tiles
+                .ok_or("the map's theater has no tile catalogue in the install")?;
+            let rules = SimRules::new(&resolved.ruleset, &resolved.sim_rules_hash);
+            if rules.hash != rules_hash {
+                return Err(format!(
+                    "the install's rules for that map hash to {} ({}), the report's to {rules_hash}",
+                    rules.hash,
+                    layers.describe()
+                ));
+            }
+            let offered_countries =
+                glasnost_app::game::install::offered_countries(&resolved.ruleset, &rules);
+            let mut setup_rules =
+                glasnost_app::game::install::setup_rules(&resolved.ruleset, &rules);
+            setup_rules.mod_ais = mods.ais().into_iter().map(|(n, _)| n.to_owned()).collect();
+            Ok(Self {
+                rules: Arc::new(rules),
+                catalogue: Arc::new(tiles),
+                layers,
+                offered_countries,
+                setup_rules,
+            })
+        })
     }
 
     /// Like [`Self::install`], also searching `extra_maps` (e.g. maps packaged
@@ -126,10 +225,18 @@ impl Inputs {
                             .ok_or("the map's theater has no tile catalogue in the install")?;
                         let rules = SimRules::new(&resolved.ruleset, &resolved.sim_rules_hash);
                         if rules.hash == rules_hash {
+                            let offered_countries = glasnost_app::game::install::offered_countries(
+                                &resolved.ruleset,
+                                &rules,
+                            );
+                            let setup_rules =
+                                glasnost_app::game::install::setup_rules(&resolved.ruleset, &rules);
                             return Ok(Self {
                                 rules: Arc::new(rules),
                                 catalogue: Arc::new(tiles),
                                 layers,
+                                offered_countries,
+                                setup_rules,
                             });
                         }
                         hashes.push(format!("{} ({})", rules.hash, layers.describe()));
@@ -159,6 +266,115 @@ impl Inputs {
             ))
         })
     }
+}
+
+/// Reconstruct the complete canonical [`glasnost_sim::world::GameSetup`] for a
+/// verified campaign mission from its scenario, resolved [`SetupRules`],
+/// recorded `seed`, and validated `mod_options` — without copying any untrusted
+/// AI, flag, or speed fields from a recorded replay or snapshot (`#631`).
+pub(crate) fn build_canonical_mission_setup(
+    mods: &glasnost_app::game::mod_package::ModSet,
+    mission: &glasnost_app::game::mod_package::campaign::CampaignMission,
+    map_starts: u32,
+    setup_rules: &glasnost_ui::setup::SetupRules,
+    sim_rules: &SimRules,
+    seed: u32,
+    mod_options: glasnost_sim::mod_options::ModOptions,
+) -> Result<glasnost_sim::world::GameSetup, String> {
+    use glasnost_app::game::mod_package::campaign::CampaignMode;
+    use glasnost_sim::mission::MissionHouseRole;
+    use glasnost_sim::world::{AiDifficulty, AiSeat};
+    use glasnost_ui::setup::{MAX_SLOTS, MapEntry, Setup, Slot, SlotKind, game_setup};
+
+    mods.option_constraints()
+        .validate(&mod_options)
+        .map_err(|why| format!("invalid campaign mod options: {why}"))?;
+
+    let named_ais: Vec<String> = mods.ais().into_iter().map(|(n, _)| n.to_owned()).collect();
+    let mut rules = setup_rules.clone();
+    rules.mod_ais = named_ais.clone();
+
+    let mut slots = [Slot::closed(); MAX_SLOTS];
+    if mission.scenario.houses.len() > MAX_SLOTS {
+        return Err(format!(
+            "mission '{}' exceeds {MAX_SLOTS} player slots",
+            mission.id
+        ));
+    }
+    for (row, house) in mission.scenario.houses.iter().enumerate() {
+        let mut matches = rules
+            .countries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, id)| (id == &house.country).then_some(idx));
+        let country_idx = matches.next().ok_or_else(|| {
+            format!(
+                "mission '{}' house '{}': country '{}' is not offered",
+                mission.id, house.id, house.country
+            )
+        })?;
+        if matches.next().is_some() {
+            return Err(format!(
+                "mission '{}' house '{}': country '{}' is ambiguous in offered countries",
+                mission.id, house.id, house.country
+            ));
+        }
+        let (kind, ai) = match house.role {
+            MissionHouseRole::Human => (SlotKind::Human, AiSeat::DEFAULT),
+            MissionHouseRole::Ai => {
+                let ai = match &house.ai {
+                    None => AiSeat::DEFAULT,
+                    Some(ai_name) => {
+                        let ai_matches: Vec<usize> = named_ais
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(idx, n)| n.eq_ignore_ascii_case(ai_name).then_some(idx))
+                            .collect();
+                        if ai_matches.len() != 1 {
+                            return Err(format!(
+                                "mission '{}' house '{}': named AI '{}' is unavailable or ambiguous",
+                                mission.id, house.id, ai_name
+                            ));
+                        }
+                        let idx = ai_matches[0];
+                        if idx >= glasnost_ai::scripts::MAX_MOD_AIS {
+                            return Err(format!(
+                                "mission '{}' house '{}': named AI '{}' index out of range",
+                                mission.id, house.id, ai_name
+                            ));
+                        }
+                        AiSeat {
+                            script: glasnost_ai::scripts::MOD_ID_BASE + idx as u8,
+                            difficulty: AiDifficulty::Normal,
+                        }
+                    }
+                };
+                (SlotKind::Ai, ai)
+            }
+        };
+        slots[row] = Slot {
+            kind,
+            country: Some(country_idx),
+            colour: Some(row as u8),
+            team: Some(house.team),
+            start: Some(house.start),
+            ai,
+        };
+    }
+
+    let is_coop = mission.mode == CampaignMode::Coop;
+    let pinned = Setup::mission_pinned(&rules, slots, mod_options);
+    let entries = [MapEntry {
+        label: format!("Mod {}", mission.map),
+        starts: map_starts,
+    }];
+    let mut lobby = pinned.mission_lobby(&rules, &entries)?;
+    lobby.settings.network = is_coop;
+    let mut rebuilt =
+        game_setup(&lobby, sim_rules, &rules.countries, seed, seed).map_err(|e| e.to_string())?;
+    rebuilt.bases = false;
+    rebuilt.skirmish.network = is_coop;
+    Ok(rebuilt)
 }
 
 /// Which bundle.

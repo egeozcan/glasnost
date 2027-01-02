@@ -27,17 +27,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use glasnost_ai::game::Game;
+use glasnost_ai::game::{Game, MissionOutcome};
+use glasnost_ai::scripts::Seat;
 use glasnost_app::game::capture::{self, Bundle};
 use glasnost_app::game::mod_package::{ModInput, ModSet, load_mod_set};
 use glasnost_map::CellXY;
+use glasnost_sim::econ::victory::Verdict;
+use glasnost_sim::mission::MissionKey;
 use glasnost_sim::occupancy::Outcome;
 use glasnost_sim::orders::Order;
 use glasnost_sim::passability::category;
 use glasnost_sim::path::Search;
 use glasnost_sim::rules::Kind;
+use glasnost_sim::save::Replay;
 use glasnost_sim::trace::{self, Event, What};
-use glasnost_sim::world::{Object, ObjectId, Target, World};
+use glasnost_sim::world::{HouseRole, Object, ObjectId, Target, World};
+use sha2::{Digest, Sha256};
 
 use crate::desync::Inputs;
 use crate::inspect;
@@ -169,6 +174,143 @@ pub fn inputs_for(b: &Bundle, game_dir: Option<&Path>) -> Result<Inputs, Refused
     inputs_for_with_mods(b, game_dir, None)
 }
 
+// nocite: design #631 mirror of Game save mission marker and compact checkpoint magic
+const MISSION_BIT: u32 = 1 << 27;
+const MISSION_CHECKPOINT_MAGIC: [u8; 4] = *b"GMCP";
+
+#[derive(serde::Deserialize)]
+struct SnapshotHeader<'a> {
+    version: u32,
+    #[serde(borrow)]
+    _world: &'a [u8],
+    _seats: Vec<Seat>,
+    replay: Replay,
+}
+
+fn snapshot_mission_replay(bytes: &[u8]) -> Result<Option<(MissionKey, Replay)>, Refused> {
+    if bytes.starts_with(&MISSION_CHECKPOINT_MAGIC) {
+        return Err(Refused(
+            "compact mission checkpoint cannot be loaded as a path report snapshot".into(),
+        ));
+    }
+    let (header, _tail): (SnapshotHeader<'_>, _) = postcard::take_from_bytes(bytes)
+        .map_err(|e| Refused(format!("the report's snapshot does not load: {e}")))?;
+    if (header.version & MISSION_BIT == 0) != header.replay.mission.is_none() {
+        return Err(Refused(
+            "the report's snapshot has disagreeing mission markers".into(),
+        ));
+    }
+    if let Some(key) = header.replay.mission.clone() {
+        key.validate()
+            .map_err(|e| Refused(format!("the report's mission key is invalid: {e}")))?;
+        return Ok(Some((key, header.replay)));
+    }
+    Ok(None)
+}
+
+fn snapshot_mission_key(bytes: &[u8]) -> Result<Option<MissionKey>, Refused> {
+    Ok(snapshot_mission_replay(bytes)?.map(|(key, _)| key))
+}
+
+fn verify_mission_mods<'a>(
+    key: &MissionKey,
+    mods: Option<&'a ModSet>,
+) -> Result<&'a ModSet, Refused> {
+    let Some(mods) = mods else {
+        return Err(Refused(
+            "This report is a campaign mission. Supply the exact ordered mod ZIPs with --mod ZIP or --mod-dir DIR."
+                .into(),
+        ));
+    };
+    if mods.shared_inputs_digest() != key.shared_inputs_digest {
+        return Err(Refused(
+            "The supplied mods do not match the mission report's exact ordered shared ZIP digest."
+                .into(),
+        ));
+    }
+    let Some(active) = mods.campaign_by_owner(&key.owner_id) else {
+        return Err(Refused(format!(
+            "Campaign owner '{}' required by this mission report is not in the supplied mods.",
+            key.owner_id
+        )));
+    };
+    if active.campaign.owner_version() != key.owner_version
+        || active.package.zip_sha256() != key.owner_zip_sha256
+    {
+        return Err(Refused(format!(
+            "Campaign owner '{}' version or ZIP digest does not match this mission report.",
+            key.owner_id
+        )));
+    }
+    let Some(mission) = active.campaign.mission(&key.mission_id) else {
+        return Err(Refused(format!(
+            "Campaign '{}' does not declare mission '{}'.",
+            key.owner_id, key.mission_id
+        )));
+    };
+    if mission.map != key.map_name {
+        return Err(Refused(format!(
+            "Campaign '{}' mission '{}' map '{}' disagrees with report map '{}'.",
+            key.owner_id, key.mission_id, mission.map, key.map_name
+        )));
+    }
+    let Some((_, map_meta)) = mods.mission_map_meta(&key.owner_id, &key.map_name) else {
+        return Err(Refused(format!(
+            "Campaign '{}' map '{}' is missing from the owner ZIP.",
+            key.owner_id, key.map_name
+        )));
+    };
+    if map_meta.sha256() != key.map_sha256 {
+        return Err(Refused(format!(
+            "Campaign '{}' map '{}' SHA-256 does not match this mission report.",
+            key.owner_id, key.map_name
+        )));
+    }
+    Ok(mods)
+}
+
+fn mission_map_bytes<'a>(mods: &'a ModSet, key: &MissionKey) -> Result<&'a [u8], Refused> {
+    let bytes = mods
+        .mission_map_bytes(&key.owner_id, &key.map_name)
+        .ok_or_else(|| {
+            Refused(format!(
+                "Campaign '{}' map '{}' is missing from the owner ZIP.",
+                key.owner_id, key.map_name
+            ))
+        })?;
+    if Sha256::digest(bytes).as_slice() != key.map_sha256.as_slice() {
+        return Err(Refused(format!(
+            "Campaign '{}' map '{}' SHA-256 does not match this mission report.",
+            key.owner_id, key.map_name
+        )));
+    }
+    Ok(bytes)
+}
+
+fn format_verdicts(g: &Game) -> String {
+    match g.outcome() {
+        Some(outcome) => {
+            if outcome.results.is_empty() {
+                "no houses".into()
+            } else {
+                outcome
+                    .results
+                    .iter()
+                    .map(|(h, v)| {
+                        let label = match v {
+                            Verdict::Win => "Win",
+                            Verdict::Loss => "Loss",
+                        };
+                        format!("house {}: {label}", h.0)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        }
+        None => "unfinished".into(),
+    }
+}
+
 /// Like [`inputs_for`], applying any active mod set's rules and searching its
 /// packaged maps when resolving the report's snapshot.
 pub fn inputs_for_with_mods(
@@ -176,6 +318,30 @@ pub fn inputs_for_with_mods(
     game_dir: Option<&Path>,
     mods: Option<&ModSet>,
 ) -> Result<Inputs, Refused> {
+    if let Some(key) = snapshot_mission_key(&b.snapshot)? {
+        let mods = verify_mission_mods(&key, mods)?;
+        if let Some(i) = Inputs::synthetic(&b.rules_hash) {
+            return Ok(i);
+        }
+        let Some(dir) = game_dir else {
+            return Err(Refused(format!(
+                "the report's rules ({}) are not the synthetic fixture's: set {} to the install it was played with",
+                b.rules_hash,
+                crate::local_lane::GAME_DIR_VAR
+            )));
+        };
+        let map_bytes = mission_map_bytes(mods, &key)?;
+        let actual_map_hash = glasnost_net::start::content_hash(map_bytes);
+        if actual_map_hash != b.map_hash {
+            return Err(Refused(format!(
+                "mission map '{}' hashes to {actual_map_hash}, the report names {}",
+                key.map_name, b.map_hash
+            )));
+        }
+        let origin = format!("Mod {}", key.map_name);
+        return Inputs::install_for_exact_map(dir, map_bytes, &origin, &b.rules_hash, mods)
+            .map_err(Refused);
+    }
     if Game::save_requires_gameplay(&b.snapshot) && mods.is_none_or(|m| m.scripts().is_empty()) {
         return Err(Refused(
             "This report requires the original mod's gameplay scripts. Pass --mod ZIP or --mod-dir DIR."
@@ -475,37 +641,138 @@ pub fn analyse_with_mods(
             inputs.rules.hash, b.rules_hash
         )));
     }
-    let explicit_program = o
-        .lua_ai
-        .as_deref()
-        .map(glasnost_app::game::load_lua_ai)
-        .transpose()
-        .map_err(Refused)?;
+    let mission_snapshot = snapshot_mission_replay(&b.snapshot)?;
     let (has_default_lua, has_named_lua) = Game::save_lua_seat_usage(&b.snapshot)
         .map_err(|e| Refused(format!("the report's snapshot does not load: {e}")))?;
-    let default_ai = explicit_program
-        .as_ref()
-        .or_else(|| mods.and_then(ModSet::ai).filter(|_| has_default_lua));
-    let named_ais = if has_named_lua {
-        mods.map(ModSet::ai_programs).unwrap_or_default()
+    let (mut g, is_mission) = if let Some((ref key, ref snap_replay)) = mission_snapshot {
+        if o.lua_ai.is_some() {
+            return Err(Refused(
+                "Campaign mission reports do not allow a loose --lua-ai override.".into(),
+            ));
+        }
+        let mods = verify_mission_mods(key, mods)?;
+        let active = mods.campaign_by_owner(&key.owner_id).ok_or_else(|| {
+            Refused(format!(
+                "Campaign owner '{}' required by this mission report is not in the supplied mods.",
+                key.owner_id
+            ))
+        })?;
+        let mission = active.campaign.mission(&key.mission_id).ok_or_else(|| {
+            Refused(format!(
+                "Campaign '{}' does not declare mission '{}'.",
+                key.owner_id, key.mission_id
+            ))
+        })?;
+        let (_, map_meta) = mods
+            .mission_map_meta(&key.owner_id, &key.map_name)
+            .ok_or_else(|| {
+                Refused(format!(
+                    "Campaign '{}' map '{}' is missing from the owner ZIP.",
+                    key.owner_id, key.map_name
+                ))
+            })?;
+        let is_coop = mission.mode == glasnost_app::game::mod_package::campaign::CampaignMode::Coop;
+        if b.network != is_coop || snap_replay.setup.skirmish.network != is_coop {
+            return Err(Refused(
+                "Campaign mission report network mode disagrees with the mission's solo/co-op mode."
+                    .into(),
+            ));
+        }
+        let (_opening, meta, built_key) = mods
+            .build_mission_opening(
+                &key.owner_id,
+                &key.mission_id,
+                &inputs.rules,
+                &inputs.offered_countries,
+            )
+            .map_err(Refused)?;
+        if built_key != *key {
+            return Err(Refused(
+                "Verified mission opening key disagrees with the mission report's key.".into(),
+            ));
+        }
+        let rebuilt = crate::desync::build_canonical_mission_setup(
+            mods,
+            mission,
+            map_meta.starts(),
+            &inputs.setup_rules,
+            &inputs.rules,
+            snap_replay.setup.seed,
+            snap_replay.mod_options.clone(),
+        )
+        .map_err(Refused)?;
+        if rebuilt != snap_replay.setup {
+            return Err(Refused(
+                "Mission report setup disagrees with the canonical mission setup.".into(),
+            ));
+        }
+        let launch = mods
+            .launch_programs_for_mission(&key.owner_id, &key.mission_id, &meta)
+            .map_err(Refused)?;
+        if launch.scripts.len() != 1 {
+            return Err(Refused(
+                "Campaign mission launch did not resolve to a single mission controller.".into(),
+            ));
+        }
+        let default_ai = mods.ai().filter(|_| has_default_lua);
+        let named_ais = if has_named_lua {
+            mods.ai_programs()
+        } else {
+            Vec::new()
+        };
+        let g = Game::load_with_all_scripts_for_mode(
+            &b.snapshot,
+            inputs.rules.clone(),
+            inputs.catalogue.clone(),
+            default_ai,
+            &named_ais,
+            &launch.scripts,
+            b.network,
+        )
+        .map_err(|e| Refused(format!("the report's snapshot does not load: {e}")))?;
+        if g.mission_key() != Some(key) {
+            return Err(Refused(
+                "Loaded mission snapshot key disagrees with verified launch mission.".into(),
+            ));
+        }
+        if g.replay().setup != rebuilt {
+            return Err(Refused(
+                "Loaded mission snapshot setup disagrees with the canonical mission setup.".into(),
+            ));
+        }
+        (g, true)
     } else {
-        Vec::new()
+        let explicit_program = o
+            .lua_ai
+            .as_deref()
+            .map(glasnost_app::game::load_lua_ai)
+            .transpose()
+            .map_err(Refused)?;
+        let default_ai = explicit_program
+            .as_ref()
+            .or_else(|| mods.and_then(ModSet::ai).filter(|_| has_default_lua));
+        let named_ais = if has_named_lua {
+            mods.map(ModSet::ai_programs).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let scripts = if Game::save_requires_gameplay(&b.snapshot) {
+            mods.map(ModSet::scripts).unwrap_or(&[])
+        } else {
+            &[]
+        };
+        let g = Game::load_with_all_scripts_for_mode(
+            &b.snapshot,
+            inputs.rules.clone(),
+            inputs.catalogue.clone(),
+            default_ai,
+            &named_ais,
+            scripts,
+            b.network,
+        )
+        .map_err(|e| Refused(format!("the report's snapshot does not load: {e}")))?;
+        (g, false)
     };
-    let scripts = if Game::save_requires_gameplay(&b.snapshot) {
-        mods.map(ModSet::scripts).unwrap_or(&[])
-    } else {
-        &[]
-    };
-    let mut g = Game::load_with_all_scripts_for_mode(
-        &b.snapshot,
-        inputs.rules.clone(),
-        inputs.catalogue.clone(),
-        default_ai,
-        &named_ais,
-        scripts,
-        b.network,
-    )
-    .map_err(|e| Refused(format!("the report's snapshot does not load: {e}")))?;
     if g.replay().map != b.map_hash {
         return Err(Refused(format!(
             "the snapshot's map is {}, the report names {}",
@@ -522,7 +789,7 @@ pub fn analyse_with_mods(
     // Loading checked both option markers and the replay identity. A report
     // has no roster, so an unmarked network game can have a private rules
     // ZIP with inactive declarations. Never add its defaults to the game.
-    if !b.network || !g.replay().mod_options.is_empty() {
+    if is_mission || !b.network || !g.replay().mod_options.is_empty() {
         crate::headless::check_replay_options(g.replay(), mods).map_err(Refused)?;
     }
     let setup = glasnost_net::start::replay_setup_hash(g.replay());
@@ -589,25 +856,112 @@ pub fn analyse_with_mods(
     }
     trace::switch_on(&mut g.world);
     let mut next = 0;
-    loop {
-        dump_at(&g, &mut dump);
-        let t = g.world.tick;
-        while next < b.orders.len() && b.orders[next].0 <= t {
-            let (ot, house, order) = &b.orders[next];
-            if *ot == t && !g.issue(*house, order.clone()) {
-                refused_orders += 1;
+    if is_mission {
+        if b.capture_ticks_run < b.snapshot_ticks_run {
+            return Err(Refused(
+                "mission path report has capture tick count before snapshot tick count".into(),
+            ));
+        }
+        if !b.orders.is_sorted_by_key(|o| o.0)
+            || b.orders.first().is_some_and(|o| o.0 < g.world.tick)
+            || b.orders.last().is_some_and(|o| o.0 > b.capture_ticks_run)
+            || b.orders.iter().any(|o| matches!(o.2, Order::Routed(_)))
+        {
+            return Err(Refused(
+                "mission path report order timeline is malformed".into(),
+            ));
+        }
+        if b.orders.iter().any(|(_, h, _)| {
+            !g.world
+                .houses
+                .get(usize::from(h.0))
+                .is_some_and(|house| house.role == HouseRole::Player)
+        }) {
+            return Err(Refused(
+                "mission path report contains order for non-player house".into(),
+            ));
+        }
+        while glasnost_sim::tick::ticks_run(&g.world) < b.capture_ticks_run {
+            dump_at(&g, &mut dump);
+            if g.outcome().is_some() {
+                return Err(Refused(
+                    "mission path report ended before capture tick count".into(),
+                ));
             }
-            next += 1;
+            let t = g.world.tick;
+            let before = glasnost_sim::tick::ticks_run(&g.world);
+            while let Some((ot, house, order)) = b.orders.get(next) {
+                if *ot < t {
+                    return Err(Refused(
+                        "mission path report skipped a recorded order".into(),
+                    ));
+                }
+                if *ot > t {
+                    break;
+                }
+                if !g.issue(*house, order.clone()) {
+                    return Err(Refused(format!(
+                        "mission path report order #{next} at tick {t} was refused"
+                    )));
+                }
+                next += 1;
+            }
+            note_events(&g.world, &namer, &mut noted);
+            g.step();
+            if glasnost_sim::tick::ticks_run(&g.world) <= before {
+                return Err(Refused(
+                    "mission path report failed to advance simulation tick".into(),
+                ));
+            }
+            note_events(&g.world, &namer, &mut noted);
+            for &id in &ids {
+                if let Some(s) = sample(&g.world, id) {
+                    samples.entry(id.0).or_default().push(s);
+                }
+            }
         }
-        note_events(&g.world, &namer, &mut noted);
-        if glasnost_sim::tick::ticks_run(&g.world) >= b.capture_ticks_run {
-            break;
+        dump_at(&g, &mut dump);
+        if !g.world.econ.end.finished && g.world.tick == b.capture_ticks_run {
+            while let Some((ot, house, order)) = b.orders.get(next) {
+                if *ot != g.world.tick {
+                    break;
+                }
+                if !g.issue(*house, order.clone()) {
+                    return Err(Refused(format!(
+                        "mission path report boundary order #{next} at tick {} was refused",
+                        g.world.tick
+                    )));
+                }
+                next += 1;
+            }
+            note_events(&g.world, &namer, &mut noted);
         }
-        g.step();
-        note_events(&g.world, &namer, &mut noted);
-        for &id in &ids {
-            if let Some(s) = sample(&g.world, id) {
-                samples.entry(id.0).or_default().push(s);
+        if next != b.orders.len() {
+            return Err(Refused(
+                "mission path report has unconsumed trailing orders".into(),
+            ));
+        }
+    } else {
+        loop {
+            dump_at(&g, &mut dump);
+            let t = g.world.tick;
+            while next < b.orders.len() && b.orders[next].0 <= t {
+                let (ot, house, order) = &b.orders[next];
+                if *ot == t && !g.issue(*house, order.clone()) {
+                    refused_orders += 1;
+                }
+                next += 1;
+            }
+            note_events(&g.world, &namer, &mut noted);
+            if glasnost_sim::tick::ticks_run(&g.world) >= b.capture_ticks_run {
+                break;
+            }
+            g.step();
+            note_events(&g.world, &namer, &mut noted);
+            for &id in &ids {
+                if let Some(s) = sample(&g.world, id) {
+                    samples.entry(id.0).or_default().push(s);
+                }
             }
         }
     }
@@ -635,6 +989,16 @@ pub fn analyse_with_mods(
             .map_or_else(|| "none (a watch game)".to_string(), |h| h.to_string())
     );
     let _ = writeln!(text, "Rules: {}", b.layers.describe());
+    if let Some(key) = g.mission_key() {
+        let _ = writeln!(text, "Mission: {} / {}", key.owner_id, key.mission_id);
+        let summary = match g.mission_outcome_summary() {
+            Some(MissionOutcome::Success) => "success",
+            Some(MissionOutcome::Failure) => "failure",
+            Some(MissionOutcome::Draw) => "draw",
+            None => "in-progress",
+        };
+        let _ = writeln!(text, "Mission outcome: {summary} ({})", format_verdicts(&g));
+    }
     let _ = writeln!(
         text,
         "Window: the snapshot at tick {} to the capture at tick {}: {} ticks, {} orders of persons",

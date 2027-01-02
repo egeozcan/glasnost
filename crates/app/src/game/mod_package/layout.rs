@@ -14,6 +14,7 @@ use glasnost_map::{
 use glasnost_sim::objects::behaviour_by_name;
 use glasnost_ui::setup::MapEntry;
 use glasnost_vfs::theater::Theater;
+use sha2::{Digest, Sha256};
 
 use crate::game::install::{LocalMap, MapInfo, map_info_of, start_count_of};
 
@@ -27,6 +28,62 @@ const MAX_STRUCTURES: usize = 256;
 const MAX_UNITS: usize = 256;
 const MAX_INFANTRY: usize = 256;
 const MAX_OBJECT_ENTRY_LEN: usize = 127;
+
+/// Checked layout metadata retained per packaged map so mission scenario
+/// validation reuses footprint bounds, usable cells, start count, SHA-256,
+/// and pre-placed object presence without re-expanding `IsoMapPack5` per
+/// mission (`#631`).
+#[derive(Clone, Debug)]
+pub struct LayoutMeta {
+    footprint: Footprint,
+    side: usize,
+    usable_bits: Vec<u8>,
+    starts: u32,
+    has_preplaced_objects: bool,
+    sha256: [u8; 32],
+}
+
+impl LayoutMeta {
+    /// Map footprint (`Size` and `LocalSize`).
+    pub fn footprint(&self) -> Footprint {
+        self.footprint
+    }
+
+    /// Number of consecutive start waypoints (`0..starts`).
+    pub fn starts(&self) -> u32 {
+        self.starts
+    }
+
+    /// Whether the map declared any `[Structures]`, `[Units]`, or `[Infantry]`
+    /// section (disallowed for campaign mission maps).
+    pub fn has_preplaced_objects(&self) -> bool {
+        self.has_preplaced_objects
+    }
+
+    /// Full SHA-256 digest of the validated `.map` bytes.
+    pub fn sha256(&self) -> [u8; 32] {
+        self.sha256
+    }
+
+    /// Whether `cell` is inside the map's legal footprint.
+    pub fn is_legal(&self, cell: CellXY) -> bool {
+        self.footprint.is_legal(cell)
+    }
+
+    /// Whether `cell` is usable under the map's `[LocalSize]` and checked
+    /// `IsoMapPack5` elevation levels.
+    pub fn is_usable(&self, cell: CellXY) -> bool {
+        if cell.x < 0 || cell.y < 0 {
+            return false;
+        }
+        let (x, y) = (cell.x as usize, cell.y as usize);
+        if x >= self.side || y >= self.side {
+            return false;
+        }
+        let bit = y * self.side + x;
+        (self.usable_bits[bit >> 3] & (1u8 << (bit & 7))) != 0
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Budget {
@@ -60,20 +117,41 @@ impl Budget {
         name: &str,
         bytes: Vec<u8>,
     ) -> std::result::Result<LocalMap, String> {
-        let (info, starts) = self.check(&bytes)?;
-        Ok(LocalMap {
-            hash: glasnost_net::start::content_hash(&bytes),
-            bytes,
-            info,
-            entry: MapEntry {
-                label: format!("Mod {name}"),
-                starts,
+        let (map, _meta) = self.map_with_meta(name, bytes)?;
+        Ok(map)
+    }
+
+    pub(super) fn map_with_meta(
+        &mut self,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> std::result::Result<(LocalMap, LayoutMeta), String> {
+        let (info, meta) = self.check_detailed(&bytes)?;
+        let starts = meta.starts;
+        Ok((
+            LocalMap {
+                hash: glasnost_net::start::content_hash(&bytes),
+                bytes,
+                info,
+                entry: MapEntry {
+                    label: format!("Mod {name}"),
+                    starts,
+                },
+                biome: None,
             },
-            biome: None,
-        })
+            meta,
+        ))
     }
 
     pub(super) fn check(&mut self, bytes: &[u8]) -> std::result::Result<(MapInfo, u32), String> {
+        let (info, meta) = self.check_detailed(bytes)?;
+        Ok((info, meta.starts))
+    }
+
+    pub(super) fn check_detailed(
+        &mut self,
+        bytes: &[u8],
+    ) -> std::result::Result<(MapInfo, LayoutMeta), String> {
         self.text += bytes.len();
         if bytes.len() > MAX_MAP || self.text > MAP_BUDGET {
             return Err("Use at most 4 MiB per map and 32 MiB of maps".into());
@@ -83,7 +161,8 @@ impl Budget {
         let homes = waypoints(&doc, &fp).map_err(|e| format!("[Waypoints] {e}"))?;
         let starts = homes.len() as u32;
         markers(&doc, starts).map_err(|e| format!("[Header] {e}"))?;
-        self.terrain(&doc, &fp, &homes)
+        let (side, usable_bits) = self
+            .terrain(&doc, &fp, &homes)
             .map_err(|e| format!("IsoMapPack5: {e}"))?;
         // spec: S-0009 claims 12, 13 and 24. Require complete, paired
         // overlay streams and exactly three bytes per preview pixel.
@@ -111,9 +190,10 @@ impl Budget {
             self.unpack(&doc, b"PreviewPack", PackCodec::Lzo, (w * h * 3) as usize)
                 .map_err(|e| format!("PreviewPack: {e}"))?;
         }
-        let has_objects = [b"Terrain".as_slice(), b"Structures", b"Units", b"Infantry"]
+        let has_preplaced_objects = [b"Structures".as_slice(), b"Units", b"Infantry"]
             .into_iter()
             .any(|s| doc.section(s).is_some());
+        let has_objects = has_preplaced_objects || doc.section(b"Terrain").is_some();
         if has_objects
             && !matches!(numbers(doc.value(b"Basic", b"NewINIFormat")), Ok([version]) if version >= 4)
         {
@@ -123,7 +203,16 @@ impl Budget {
         structures(&doc, &fp).map_err(|e| format!("[Structures] {e}"))?;
         units(&doc, &fp).map_err(|e| format!("[Units] {e}"))?;
         infantry(&doc, &fp).map_err(|e| format!("[Infantry] {e}"))?;
-        Ok((map_info_of(&doc), starts))
+        let sha256: [u8; 32] = Sha256::digest(bytes).into();
+        let meta = LayoutMeta {
+            footprint: fp,
+            side,
+            usable_bits,
+            starts,
+            has_preplaced_objects,
+            sha256,
+        };
+        Ok((map_info_of(&doc), meta))
     }
 
     fn unpack(
@@ -160,7 +249,12 @@ impl Budget {
         Ok(data)
     }
 
-    fn terrain(&mut self, doc: &Document, fp: &Footprint, homes: &BTreeSet<CellXY>) -> Result<()> {
+    fn terrain(
+        &mut self,
+        doc: &Document,
+        fp: &Footprint,
+        homes: &BTreeSet<CellXY>,
+    ) -> Result<(usize, Vec<u8>)> {
         // spec: S-0009 claims 1, 2 and 7. Exactly one record per legal
         // cell, optionally followed by the writer's zero end record.
         let count = fp.legal_count() as usize;
@@ -173,6 +267,8 @@ impl Budget {
         if bytes[count * ISO_TILE_LEN..].iter().any(|b| *b != 0) {
             return Err("Invalid terrain end record");
         }
+        let side = usize::from(fp.coordinate_side());
+        let mut usable_bits = vec![0u8; (side * side).div_ceil(8)];
         let mut seen = BTreeSet::new();
         for tile in iso_tiles(&bytes[..count * ISO_TILE_LEN]).map_err(|_| "Bad terrain")? {
             let cell = CellXY::new(tile.x.into(), tile.y.into());
@@ -183,13 +279,18 @@ impl Budget {
             if !(0..=MAX_ELEVATION).contains(&level) {
                 return Err("Use terrain height levels from 0 to 14");
             }
+            let usable = fp.is_usable_with(cell, i32::from(level));
             // spec: S-0009 claims 4 and 7. A legal start can project above
             // the playable area at the signed level stored in its record.
-            if homes.contains(&cell) && !fp.is_usable_with(cell, i32::from(level)) {
+            if homes.contains(&cell) && !usable {
                 return Err("Check terrain height at the start positions");
             }
+            if usable && (cell.x as usize) < side && (cell.y as usize) < side {
+                let bit = (cell.y as usize) * side + (cell.x as usize);
+                usable_bits[bit >> 3] |= 1u8 << (bit & 7);
+            }
         }
-        Ok(())
+        Ok((side, usable_bits))
     }
 }
 

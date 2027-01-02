@@ -402,7 +402,7 @@ impl Client {
             Pack::from_countries(&install.setup.countries)
         };
         let custom = self.lua_map.is_some() || package.is_some_and(|p| !p.generators.is_empty());
-        self.generation = State {
+        *self.generation = State {
             maps: package.map(|m| m.maps.clone()).unwrap_or_default(),
             designs: package.map(|m| m.generators.clone()).unwrap_or_default(),
             pack,

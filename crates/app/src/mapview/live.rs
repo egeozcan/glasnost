@@ -1600,6 +1600,36 @@ pub fn start_with(
     Ok((world, rules, setup, substituted))
 }
 
+/// Like [`start_with`], starting a deterministic campaign mission opening via
+/// [`glasnost_sim::load::new_mission_game`] (`#631`).
+pub fn start_mission_with(
+    map: &glasnost_map::Map,
+    resolved: &glasnost_rules::Resolved,
+    tiles: glasnost_map::terrain::TileCatalogue,
+    make: MakeSetup<'_>,
+    opening: &glasnost_sim::mission::MissionOpening,
+    override_victory: bool,
+) -> Result<(World, Arc<SimRules>, GameSetup, Vec<String>), String> {
+    let rules = Arc::new(SimRules::new(&resolved.ruleset, &resolved.sim_rules_hash));
+    let setup = make(&rules)?;
+    if setup.houses.is_empty() {
+        return Err("the mission setup has no house".into());
+    }
+    let world = guarded(|| {
+        glasnost_sim::load::new_mission_game(
+            rules.clone(),
+            map,
+            Arc::new(tiles),
+            &setup,
+            opening,
+            override_victory,
+        )
+        .map_err(|e| e.to_string())
+    })
+    .map_err(|p| format!("the simulation failed while setting up the mission: {p}"))??;
+    Ok((world, rules, setup, Vec::new()))
+}
+
 /// The viewer's skirmish setup (our own viewer choice).
 fn skirmish_setup(rules: &SimRules) -> Result<GameSetup, String> {
     use glasnost_sim::econ::setup::{self, Player, Settings};

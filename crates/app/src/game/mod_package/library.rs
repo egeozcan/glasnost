@@ -3,21 +3,23 @@
 //! sharing. Reordering or previewing a choice never reopens a file.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use glasnost_ai::{gameplay, lua::Program};
 use glasnost_mapgen::Pack;
 use glasnost_net::lobby::content::{FileInfo, MAX_MODS, ModInfo, valid_label};
+use glasnost_sim::mission::{MissionKey, MissionOpening, MissionRuntimeMeta};
 use glasnost_sim::mod_options::{Constraints, ModOptions};
+use glasnost_sim::rules::SimRules;
 use glasnost_ui::setup::ModOption;
 use serde::{Deserialize, Serialize};
 
 use super::{
     ArtLayers, Contents, Design, EffectTrigger, LocalMap, MAX_EFFECTS, ModEffects, ModPackage,
-    NamedAi, PresentationContent, ProviderId, RuleFiles, Work, archive, layout, mod_audio,
-    mod_tileset, mod_vfx, options, strings,
+    NamedAi, PresentationContent, ProviderId, RuleFiles, Work, archive, campaign, layout,
+    mod_audio, mod_tileset, mod_vfx, options, strings,
 };
 
 /// Maximum number of installed mods retained in a local [`ModLibrary`]
@@ -70,6 +72,8 @@ pub(super) struct Budget {
     pub(super) audio_byte_limit: usize,
     pub(super) vfx_pixel_limit: u64,
     pub(super) tileset_pixel_limit: u64,
+    pub(super) campaign_art_pixel_limit: u64,
+    pub(super) campaign_text_byte_limit: usize,
     pub(super) check_rules_aggregate: bool,
     pub(super) zip: archive::Usage,
     lua: super::linking::Usage,
@@ -84,6 +88,8 @@ pub(super) struct Budget {
     pub(super) audio_bytes: usize,
     pub(super) vfx_pixels: u64,
     pub(super) tileset_pixels: u64,
+    pub(super) campaign_art_pixels: u64,
+    pub(super) campaign_text_bytes: usize,
 }
 
 impl Default for Budget {
@@ -93,7 +99,7 @@ impl Default for Budget {
 }
 
 impl Budget {
-    /// Strict active-match / room transfer budget (64 MiB, 512 entries, 16M px, 32 MiB audio, 4M VFX px, 8M tileset px).
+    /// Strict active-match / room transfer budget (64 MiB, 512 entries, 16M px, 32 MiB audio, 4M VFX px, 8M tileset px, 4M campaign art px, 2 MiB campaign text).
     pub(super) fn active() -> Self {
         Self {
             archive_limits: archive::Limits::ACTIVE,
@@ -101,6 +107,8 @@ impl Budget {
             audio_byte_limit: mod_audio::MAX_AUDIO_BYTES,
             vfx_pixel_limit: mod_vfx::MAX_VFX_PIXELS,
             tileset_pixel_limit: mod_tileset::MAX_TILESET_PIXELS,
+            campaign_art_pixel_limit: campaign::ACTIVE_CAMPAIGN_ART_PIXELS,
+            campaign_text_byte_limit: campaign::ACTIVE_CAMPAIGN_TEXT_BYTES,
             check_rules_aggregate: true,
             zip: archive::Usage::default(),
             lua: super::linking::Usage::default(),
@@ -113,10 +121,12 @@ impl Budget {
             audio_bytes: 0,
             vfx_pixels: 0,
             tileset_pixels: 0,
+            campaign_art_pixels: 0,
+            campaign_text_bytes: 0,
         }
     }
 
-    /// Wider local installed library budget (256 MiB, 2048 entries, 64M px, 128 MiB audio, 16M VFX px, 32M tileset px).
+    /// Wider local installed library budget (256 MiB, 2048 entries, 64M px, 128 MiB audio, 16M VFX px, 32M tileset px, 8M campaign art px, 8 MiB campaign text).
     pub(super) fn local() -> Self {
         Self {
             archive_limits: archive::Limits::LOCAL,
@@ -124,6 +134,8 @@ impl Budget {
             audio_byte_limit: LOCAL_MAX_AUDIO_BYTES,
             vfx_pixel_limit: mod_vfx::LOCAL_MAX_VFX_PIXELS,
             tileset_pixel_limit: mod_tileset::LOCAL_MAX_TILESET_PIXELS,
+            campaign_art_pixel_limit: campaign::LOCAL_CAMPAIGN_ART_PIXELS,
+            campaign_text_byte_limit: campaign::LOCAL_CAMPAIGN_TEXT_BYTES,
             check_rules_aggregate: false,
             zip: archive::Usage::default(),
             lua: super::linking::Usage::default(),
@@ -136,6 +148,8 @@ impl Budget {
             audio_bytes: 0,
             vfx_pixels: 0,
             tileset_pixels: 0,
+            campaign_art_pixels: 0,
+            campaign_text_bytes: 0,
         }
     }
 
@@ -150,7 +164,8 @@ impl Budget {
         self.zip.add_within(package.usage, self.archive_limits)?;
         let total = self
             .effect_pixels
-            .saturating_add(package.unique_effect_pixels());
+            .checked_add(package.unique_effect_pixels())
+            .ok_or_else(|| "combined effect sheet pixel budget overflow".to_owned())?;
         if total > self.effect_pixel_limit {
             let m = self.effect_pixel_limit / (1024 * 1024);
             return Err(format!("combined effect sheets exceed {m}M pixel budget"));
@@ -158,13 +173,17 @@ impl Budget {
         self.effect_pixels = total;
         let total_audio = self
             .audio_bytes
-            .saturating_add(package.unique_audio_bytes());
+            .checked_add(package.unique_audio_bytes())
+            .ok_or_else(|| "combined mod audio byte budget overflow".to_owned())?;
         if total_audio > self.audio_byte_limit {
             let mib = self.audio_byte_limit / (1024 * 1024);
             return Err(format!("combined mod audio exceeds {mib} MiB budget"));
         }
         self.audio_bytes = total_audio;
-        let total_vfx = self.vfx_pixels.saturating_add(package.unique_vfx_pixels());
+        let total_vfx = self
+            .vfx_pixels
+            .checked_add(package.unique_vfx_pixels())
+            .ok_or_else(|| "combined VFX texture pixel budget overflow".to_owned())?;
         if total_vfx > self.vfx_pixel_limit {
             let m = self.vfx_pixel_limit / (1024 * 1024);
             return Err(format!("combined VFX textures exceed {m}M pixel budget"));
@@ -172,7 +191,8 @@ impl Budget {
         self.vfx_pixels = total_vfx;
         let total_tilesets = self
             .tileset_pixels
-            .saturating_add(package.unique_tileset_pixels());
+            .checked_add(package.unique_tileset_pixels())
+            .ok_or_else(|| "combined tileset texture pixel budget overflow".to_owned())?;
         if total_tilesets > self.tileset_pixel_limit {
             let m = self.tileset_pixel_limit / (1024 * 1024);
             return Err(format!(
@@ -180,6 +200,24 @@ impl Budget {
             ));
         }
         self.tileset_pixels = total_tilesets;
+        let total_campaign_art = self
+            .campaign_art_pixels
+            .checked_add(package.campaign_art_pixels())
+            .ok_or_else(|| "combined campaign art pixel budget overflow".to_owned())?;
+        if total_campaign_art > self.campaign_art_pixel_limit {
+            let m = self.campaign_art_pixel_limit / 1_000_000;
+            return Err(format!("combined campaign art exceeds {m}M pixel budget"));
+        }
+        self.campaign_art_pixels = total_campaign_art;
+        let total_campaign_text = self
+            .campaign_text_bytes
+            .checked_add(package.campaign_text_bytes())
+            .ok_or_else(|| "combined campaign text byte budget overflow".to_owned())?;
+        if total_campaign_text > self.campaign_text_byte_limit {
+            let mib = self.campaign_text_byte_limit / (1024 * 1024);
+            return Err(format!("combined campaign text exceeds {mib} MiB budget"));
+        }
+        self.campaign_text_bytes = total_campaign_text;
         if self.check_rules_aggregate {
             package.charge_rules(&mut self.rules)?;
         }
@@ -1027,6 +1065,58 @@ fn dependency_order(packages: &[Arc<ModPackage>]) -> Result<Option<Vec<usize>>, 
     }
 }
 
+/// Resolved mission controller metadata carried on [`LaunchPrograms`] for a
+/// campaign mission launch (`#631` R2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedMissionLaunch {
+    /// Index of the owning campaign package in [`ModSet::packages`].
+    pub owner_zip_index: usize,
+    /// Explicit manifest ID of the owning campaign package.
+    pub owner_id: String,
+    /// Display name of the owning campaign package.
+    pub owner_label: String,
+    /// Zero-based declaration index of the `mission: true` script in the owning
+    /// package's `scripts` array.
+    pub script_decl_index: usize,
+    /// Selected mission ID within the owning campaign.
+    pub mission_id: String,
+    /// Exact [`MissionKey`] bound onto the mission controller.
+    pub key: MissionKey,
+}
+
+/// Explicit, mutually exclusive gameplay program selection for a match launch,
+/// room, save/restore, or checker sample (`#631` R2).
+///
+/// Ordinary launches carry only ordinary (`mission: false`) scripts; mission
+/// launches carry strictly the selected campaign ZIP's mission-bound controller.
+#[derive(Clone, Debug)]
+pub struct LaunchPrograms {
+    /// Ordered executable gameplay programs.
+    pub scripts: Vec<gameplay::Program>,
+    /// Parallel `(owner_label, 1-based declaration number)` attribution matching
+    /// `Play::script_sources`.
+    pub script_sources: Vec<(String, usize)>,
+    /// Present iff this selection targets a campaign mission.
+    pub mission: Option<ResolvedMissionLaunch>,
+}
+
+/// Read-only view of one active campaign in a [`ModSet`], in load order.
+#[derive(Clone, Copy, Debug)]
+pub struct ActiveCampaign<'a> {
+    /// Index of the owning package in [`ModSet::packages`].
+    pub owner_zip_index: usize,
+    /// Owning validated package.
+    pub package: &'a ModPackage,
+    /// Validated campaign manifest.
+    pub campaign: &'a campaign::CampaignManifest,
+}
+
+struct CompiledMissionController {
+    owner_id: String,
+    owner_label: String,
+    program: gameplay::Program,
+}
+
 /// Immutable effective inputs. The game, previews and rooms all use this
 /// result. Disabled archives cannot be reached through this type.
 pub struct ModSet {
@@ -1038,7 +1128,12 @@ pub struct ModSet {
     pub(in crate::game) rules: RuleFiles,
     pub(in crate::game) ai: Option<Program>,
     pub(in crate::game) ais: Arc<[Arc<NamedAi>]>,
+    /// Ordinary (non-mission) gameplay scripts only. Campaign `mission: true`
+    /// controllers are isolated in `mission_controllers` and selected via
+    /// [`ModSet::launch_programs_for_mission`].
     pub(in crate::game) scripts: Vec<gameplay::Program>,
+    ordinary_script_sources: Vec<(String, usize)>,
+    mission_controllers: BTreeMap<(usize, usize), CompiledMissionController>,
     pub(in crate::game) duplicate_scripts: bool,
     pub(in crate::game) generators: Arc<[Arc<Design>]>,
     pub(in crate::game) maps: Arc<[Arc<LocalMap>]>,
@@ -1136,9 +1231,247 @@ impl ModSet {
         self.ais.iter().map(|a| a.program.clone()).collect()
     }
 
-    /// Ordered gameplay Lua scripts across all enabled mods.
+    /// Ordered ordinary (non-mission) gameplay Lua scripts across enabled mods.
+    ///
+    /// Campaign `mission: true` controllers are excluded here and selected
+    /// explicitly via [`Self::launch_programs_for_mission`].
     pub fn scripts(&self) -> &[gameplay::Program] {
         &self.scripts
+    }
+
+    /// Explicit executable program selection for ordinary (non-mission) games.
+    pub fn launch_programs_ordinary(&self) -> LaunchPrograms {
+        LaunchPrograms {
+            scripts: self.scripts.clone(),
+            script_sources: self.ordinary_script_sources.clone(),
+            mission: None,
+        }
+    }
+
+    /// Explicit executable program selection for one campaign mission.
+    ///
+    /// Returns strictly the selected campaign ZIP's mission-bound controller
+    /// (zero ordinary gameplay scripts and zero other campaign controllers)
+    /// along with exact `(owner_label, 1-based declaration index)` attribution.
+    pub fn launch_programs_for_mission(
+        &self,
+        owner_id: &str,
+        mission_id: &str,
+        meta: &MissionRuntimeMeta,
+    ) -> Result<LaunchPrograms, String> {
+        let Some(active) = self.campaign_by_owner(owner_id) else {
+            return Err(format!("campaign owner '{owner_id}' is not active"));
+        };
+        let Some(mission) = active.campaign.mission(mission_id) else {
+            return Err(format!(
+                "campaign '{owner_id}' does not declare mission '{mission_id}'"
+            ));
+        };
+        let Some((_map_idx, _map, map_meta)) = active.package.find_mission_map(&mission.map) else {
+            return Err(format!(
+                "campaign '{owner_id}' mission '{mission_id}' map '{}' not found in owner ZIP",
+                mission.map
+            ));
+        };
+        let expected_shared = self.shared_inputs_digest();
+        if meta.key.owner_id != owner_id
+            || meta.key.owner_version != active.campaign.owner_version()
+            || meta.key.owner_zip_sha256 != active.package.zip_sha256()
+            || meta.key.mission_id != mission_id
+            || meta.key.map_name != mission.map
+            || meta.key.map_sha256 != map_meta.sha256()
+            || meta.key.shared_inputs_digest != expected_shared
+        {
+            return Err(format!(
+                "mission runtime metadata does not match active campaign '{owner_id}' mission '{mission_id}'"
+            ));
+        }
+        let Some(decl_idx) = active.package.mission_script_index() else {
+            return Err(format!(
+                "campaign '{owner_id}' has no compiled mission controller"
+            ));
+        };
+        let Some(controller) = self
+            .mission_controllers
+            .get(&(active.owner_zip_index, decl_idx))
+        else {
+            return Err(format!(
+                "campaign '{owner_id}' mission controller not found in resolved set"
+            ));
+        };
+        debug_assert_eq!(controller.owner_id, owner_id);
+        let bound = controller.program.bind_mission(meta)?;
+        Ok(LaunchPrograms {
+            scripts: vec![bound],
+            script_sources: vec![(controller.owner_label.clone(), decl_idx + 1)],
+            mission: Some(ResolvedMissionLaunch {
+                owner_zip_index: active.owner_zip_index,
+                owner_id: owner_id.to_owned(),
+                owner_label: controller.owner_label.clone(),
+                script_decl_index: decl_idx,
+                mission_id: mission_id.to_owned(),
+                key: meta.key.clone(),
+            }),
+        })
+    }
+
+    /// Whether any ordinary gameplay script OR any campaign `mission: true`
+    /// controller in this set subscribes to `mod_action` (`#631` R7 P1.1).
+    pub fn has_any_action_listener(&self) -> bool {
+        self.scripts
+            .iter()
+            .any(gameplay::Program::subscribes_mod_action)
+            || self
+                .mission_controllers
+                .values()
+                .any(|c| c.program.subscribes_mod_action())
+    }
+
+    /// Whether `mod_action` is listened to ONLY by a campaign `mission: true`
+    /// controller and by NO ordinary gameplay script (`#631` R7 P1.1).
+    pub fn has_campaign_only_action_listener(&self) -> bool {
+        !self
+            .scripts
+            .iter()
+            .any(gameplay::Program::subscribes_mod_action)
+            && self
+                .mission_controllers
+                .values()
+                .any(|c| c.program.subscribes_mod_action())
+    }
+
+    /// All active campaigns in enabled package load order.
+    pub fn campaigns(&self) -> Vec<ActiveCampaign<'_>> {
+        self.packages
+            .iter()
+            .enumerate()
+            .filter_map(|(owner_zip_index, package)| {
+                package.campaign.as_ref().map(|campaign| ActiveCampaign {
+                    owner_zip_index,
+                    package: package.as_ref(),
+                    campaign,
+                })
+            })
+            .collect()
+    }
+
+    /// Whether this active set contains at least one campaign package.
+    pub fn has_campaigns(&self) -> bool {
+        self.packages.iter().any(|p| p.campaign.is_some())
+    }
+
+    /// Look up an active campaign directly by its explicit manifest `id`.
+    pub fn campaign_by_owner(&self, owner_id: &str) -> Option<ActiveCampaign<'_>> {
+        self.packages
+            .iter()
+            .enumerate()
+            .find_map(|(owner_zip_index, package)| {
+                if package.id() == Some(owner_id) {
+                    package.campaign.as_ref().map(|campaign| ActiveCampaign {
+                        owner_zip_index,
+                        package: package.as_ref(),
+                        campaign,
+                    })
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// Domain-separated canonical digest over ordered shared-eligible ZIP
+    /// SHA-256 digests (including providers, excluding local cosmetics).
+    pub fn shared_inputs_digest(&self) -> [u8; 32] {
+        let digests: Vec<[u8; 32]> = self
+            .packages
+            .iter()
+            .filter(|p| p.is_shared_eligible())
+            .map(|p| p.file.digest)
+            .collect();
+        glasnost_sim::mission::shared_inputs_digest(&digests)
+    }
+
+    /// Direct same-ZIP lookup for a mission map owned by `owner_id` using its
+    /// exact manifest `maps[].name`. Never consults merged `ModSet::maps` or
+    /// installed base maps.
+    pub(in crate::game) fn mission_map(
+        &self,
+        owner_id: &str,
+        raw_map_name: &str,
+    ) -> Option<(usize, &Arc<LocalMap>)> {
+        let active = self.campaign_by_owner(owner_id)?;
+        active
+            .package
+            .find_mission_map(raw_map_name)
+            .map(|(idx, map, _meta)| (idx, map))
+    }
+
+    /// Direct same-ZIP lookup returning `(map_index, &Arc<LocalMap>, &LayoutMeta)`.
+    pub(in crate::game) fn mission_map_with_meta(
+        &self,
+        owner_id: &str,
+        raw_map_name: &str,
+    ) -> Option<(usize, &Arc<LocalMap>, &layout::LayoutMeta)> {
+        let active = self.campaign_by_owner(owner_id)?;
+        active.package.find_mission_map(raw_map_name)
+    }
+
+    /// Direct same-ZIP lookup returning `(map_index, &LayoutMeta)` for a mission map.
+    pub fn mission_map_meta(
+        &self,
+        owner_id: &str,
+        raw_map_name: &str,
+    ) -> Option<(usize, &layout::LayoutMeta)> {
+        let active = self.campaign_by_owner(owner_id)?;
+        active
+            .package
+            .find_mission_map(raw_map_name)
+            .map(|(idx, _map, meta)| (idx, meta))
+    }
+
+    /// Direct same-ZIP lookup returning raw validated `.map` bytes for a
+    /// mission map owned by `owner_id`. Never consults merged [`Self::maps`].
+    pub fn mission_map_bytes(&self, owner_id: &str, raw_map_name: &str) -> Option<&[u8]> {
+        let active = self.campaign_by_owner(owner_id)?;
+        active
+            .package
+            .find_mission_map(raw_map_name)
+            .map(|(_idx, map, _meta)| map.bytes.as_slice())
+    }
+
+    /// Convenience wrapper validating and constructing the deterministic
+    /// `(MissionOpening, MissionRuntimeMeta, MissionKey)` triple directly from
+    /// this active [`ModSet`].
+    pub fn build_mission_opening(
+        &self,
+        owner_id: &str,
+        mission_id: &str,
+        rules: &SimRules,
+        offered_countries: &[String],
+    ) -> Result<(MissionOpening, MissionRuntimeMeta, MissionKey), String> {
+        let active = self
+            .campaign_by_owner(owner_id)
+            .ok_or_else(|| format!("campaign owner '{owner_id}' is not active"))?;
+        let mission = active
+            .campaign
+            .mission(mission_id)
+            .ok_or_else(|| format!("campaign '{owner_id}' has no mission '{mission_id}'"))?;
+        let (_map_idx, _map, map_meta) = active.package.find_mission_map(&mission.map).ok_or_else(
+            || {
+                format!(
+                    "campaign '{owner_id}' mission '{mission_id}' map '{}' missing in owner ZIP",
+                    mission.map
+                )
+            },
+        )?;
+        let named_ais: Vec<&str> = self.ais.iter().map(|a| a.name.as_str()).collect();
+        active.campaign.build_mission_opening(
+            mission,
+            rules,
+            offered_countries,
+            map_meta,
+            &named_ais,
+            self.shared_inputs_digest(),
+        )
     }
 
     /// Settings need the verified archive identities of the option owners.
@@ -1423,36 +1756,113 @@ impl ModSet {
         let mut active_audio_bytes = 0usize;
         let mut active_vfx_pixels = 0u64;
         let mut active_tileset_pixels = 0u64;
+        let mut active_campaign_art_pixels = 0u64;
+        let mut active_campaign_text_bytes = 0usize;
         for package in &packages {
             active_zip.add_active(package.usage)?;
-            active_effect_pixels =
-                active_effect_pixels.saturating_add(package.unique_effect_pixels());
+            active_effect_pixels = active_effect_pixels
+                .checked_add(package.unique_effect_pixels())
+                .ok_or_else(|| {
+                    format!(
+                        "{} overflows enabled effect sheet pixel budget. Disable a mod.",
+                        package.name
+                    )
+                })?;
             if active_effect_pixels > MAX_EFFECT_PIXELS {
                 return Err(format!(
                     "{} brings enabled effect sheets above the 16M pixel budget. Disable a mod.",
                     package.name
                 ));
             }
-            active_audio_bytes = active_audio_bytes.saturating_add(package.unique_audio_bytes());
+            active_audio_bytes = active_audio_bytes
+                .checked_add(package.unique_audio_bytes())
+                .ok_or_else(|| {
+                    format!(
+                        "{} overflows enabled mod audio byte budget. Disable a mod.",
+                        package.name
+                    )
+                })?;
             if active_audio_bytes > mod_audio::MAX_AUDIO_BYTES {
                 return Err(format!(
                     "{} brings enabled mod audio above the 32 MiB budget. Disable a mod.",
                     package.name
                 ));
             }
-            active_vfx_pixels = active_vfx_pixels.saturating_add(package.unique_vfx_pixels());
+            active_vfx_pixels = active_vfx_pixels
+                .checked_add(package.unique_vfx_pixels())
+                .ok_or_else(|| {
+                    format!(
+                        "{} overflows enabled VFX pixel budget. Disable a mod.",
+                        package.name
+                    )
+                })?;
             if active_vfx_pixels > mod_vfx::MAX_VFX_PIXELS {
                 return Err(format!(
                     "{} brings enabled VFX textures above the 4M pixel budget. Disable a mod.",
                     package.name
                 ));
             }
-            active_tileset_pixels =
-                active_tileset_pixels.saturating_add(package.unique_tileset_pixels());
+            active_tileset_pixels = active_tileset_pixels
+                .checked_add(package.unique_tileset_pixels())
+                .ok_or_else(|| {
+                    format!(
+                        "{} overflows enabled tileset pixel budget. Disable a mod.",
+                        package.name
+                    )
+                })?;
             if active_tileset_pixels > mod_tileset::MAX_TILESET_PIXELS {
                 return Err(format!(
                     "{} brings enabled tileset textures above the 8M pixel budget. Disable a mod.",
                     package.name
+                ));
+            }
+            active_campaign_art_pixels = active_campaign_art_pixels
+                .checked_add(package.campaign_art_pixels())
+                .ok_or_else(|| {
+                    format!(
+                        "{} overflows enabled campaign art pixel budget. Disable a mod.",
+                        package.name
+                    )
+                })?;
+            if active_campaign_art_pixels > campaign::ACTIVE_CAMPAIGN_ART_PIXELS {
+                return Err(format!(
+                    "{} brings enabled campaign art above the 4M pixel budget. Disable a mod.",
+                    package.name
+                ));
+            }
+            active_campaign_text_bytes = active_campaign_text_bytes
+                .checked_add(package.campaign_text_bytes())
+                .ok_or_else(|| {
+                    format!(
+                        "{} overflows enabled campaign text byte budget. Disable a mod.",
+                        package.name
+                    )
+                })?;
+            if active_campaign_text_bytes > campaign::ACTIVE_CAMPAIGN_TEXT_BYTES {
+                return Err(format!(
+                    "{} brings enabled campaign text above the 2 MiB budget. Disable a mod.",
+                    package.name
+                ));
+            }
+        }
+        // Require every active campaign package to have a unique explicit owner
+        // among all enabled shared-eligible effective IDs.
+        for (i, package) in packages.iter().enumerate() {
+            if package.campaign.is_none() {
+                continue;
+            }
+            let Some(owner) = package.id() else {
+                return Err(format!(
+                    "{} campaign requires an explicit mod id.",
+                    package.name
+                ));
+            };
+            if let Some((_, other)) = packages.iter().enumerate().find(|(j, p)| {
+                *j != i && p.is_shared_eligible() && p.effective_id().eq_ignore_ascii_case(owner)
+            }) {
+                return Err(format!(
+                    "{} and {} share campaign owner id '{owner}'. Give each a unique id.",
+                    package.name, other.name
                 ));
             }
         }
@@ -1461,6 +1871,8 @@ impl ModSet {
         let resolved = super::linking::resolve(&packages)?;
         let mut rules = RuleFiles::default();
         let mut scripts = Vec::new();
+        let mut ordinary_script_sources = Vec::new();
+        let mut mission_controllers = BTreeMap::new();
         let mut first_script = std::collections::BTreeMap::new();
         let mut layouts = layout::Budget::default();
         let mut overrides = Vec::new();
@@ -1479,7 +1891,7 @@ impl ModSet {
         let mut effects = ModEffects::default();
         let mut effect_count = 0usize;
         let mut contents = Contents::default();
-        for (package, inputs) in packages.iter().zip(&resolved) {
+        for (pkg_idx, (package, inputs)) in packages.iter().zip(&resolved).enumerate() {
             contents.include(package.contents());
             if inputs.rules.replaces_base() && !rules.is_empty() {
                 overrides.push(format!("{} replaces all earlier rules.", package.name));
@@ -1487,7 +1899,26 @@ impl ModSet {
             rules.append(&inputs.rules)?;
             // Copies have independent memory and still count toward the
             // budget. Point each duplicate at the first active instance.
-            for script in &inputs.programs.scripts {
+            // Campaign `mission: true` controllers stay isolated from the
+            // ordinary script list and are bound only when launching a mission.
+            for (decl_idx, script) in inputs.programs.scripts.iter().enumerate() {
+                if package.programs.mission_script_index == Some(decl_idx) {
+                    let owner_id = package
+                        .id()
+                        .ok_or_else(|| {
+                            format!("{} campaign requires an explicit mod id.", package.name)
+                        })?
+                        .to_owned();
+                    mission_controllers.insert(
+                        (pkg_idx, decl_idx),
+                        CompiledMissionController {
+                            owner_id,
+                            owner_label: package.name.clone(),
+                            program: script.clone(),
+                        },
+                    );
+                    continue;
+                }
                 let number = scripts.len() + 1;
                 let (first, name) = *first_script
                     .entry(script.digest())
@@ -1499,6 +1930,7 @@ impl ModSet {
                     ));
                 }
                 scripts.push(script.clone());
+                ordinary_script_sources.push((package.name.clone(), decl_idx + 1));
             }
             layouts
                 .include(package.layouts)
@@ -1652,6 +2084,8 @@ impl ModSet {
             ai,
             ais,
             scripts,
+            ordinary_script_sources,
+            mission_controllers,
             duplicate_scripts,
             generators,
             maps,
@@ -1672,6 +2106,8 @@ type LocalCosmeticTrial = (
     archive::Usage,
     u64,
     usize,
+    usize,
+    u64,
     usize,
     Option<strings::ModStrings>,
     Option<mod_audio::ModAudio>,
@@ -1699,6 +2135,8 @@ pub(crate) fn layer_presentation_content(
         let mut trial_effect_pixels = 0u64;
         let mut trial_effect_count = 0usize;
         let mut trial_audio_bytes = 0usize;
+        let mut trial_campaign_art_pixels = 0u64;
+        let mut trial_campaign_text_bytes = 0usize;
         let mut trial_strings: Option<strings::ModStrings> = None;
         let mut trial_audio: Option<mod_audio::ModAudio> = None;
         let mut trial_vfx_layers: Vec<(ProviderId, Arc<mod_vfx::VfxLayer>)> = Vec::new();
@@ -1710,6 +2148,10 @@ pub(crate) fn layer_presentation_content(
             trial_effect_pixels = trial_effect_pixels.saturating_add(p.unique_effect_pixels());
             trial_effect_count += layers[idx].len();
             trial_audio_bytes = trial_audio_bytes.saturating_add(p.unique_audio_bytes());
+            trial_campaign_art_pixels =
+                trial_campaign_art_pixels.saturating_add(p.campaign_art_pixels());
+            trial_campaign_text_bytes =
+                trial_campaign_text_bytes.saturating_add(p.campaign_text_bytes());
             if let Some(s) = &p.strings {
                 match &mut trial_strings {
                     Some(existing) => existing.merge_from(s),
@@ -1826,8 +2268,14 @@ pub(crate) fn layer_presentation_content(
                 }
 
                 // 5. Legacy effect pixel & count caps.
-                let next_effect_pixels =
-                    trial_effect_pixels.saturating_add(candidate.unique_effect_pixels());
+                let next_effect_pixels = trial_effect_pixels
+                    .checked_add(candidate.unique_effect_pixels())
+                    .ok_or_else(|| {
+                        format!(
+                            "{}: skipped local cosmetic (effect pixel budget overflow).",
+                            candidate.name
+                        )
+                    })?;
                 if next_effect_pixels > MAX_EFFECT_PIXELS {
                     return Err(format!(
                         "{}: skipped local cosmetic (combined effect sheets exceed 16M pixel budget).",
@@ -1842,12 +2290,46 @@ pub(crate) fn layer_presentation_content(
                     ));
                 }
 
-                // 6. Combined audio bytes & entry limits.
-                let next_audio_bytes =
-                    trial_audio_bytes.saturating_add(candidate.unique_audio_bytes());
+                // 6. Combined audio bytes & entry limits (including campaign WAV cues).
+                let next_audio_bytes = trial_audio_bytes
+                    .checked_add(candidate.unique_audio_bytes())
+                    .ok_or_else(|| {
+                        format!(
+                            "{}: skipped local cosmetic (audio byte budget overflow).",
+                            candidate.name
+                        )
+                    })?;
                 if next_audio_bytes > mod_audio::MAX_AUDIO_BYTES {
                     return Err(format!(
                         "{}: skipped local cosmetic (combined audio exceeds 32 MiB budget).",
+                        candidate.name
+                    ));
+                }
+                let next_campaign_art_pixels = trial_campaign_art_pixels
+                    .checked_add(candidate.campaign_art_pixels())
+                    .ok_or_else(|| {
+                        format!(
+                            "{}: skipped local cosmetic (campaign art pixel budget overflow).",
+                            candidate.name
+                        )
+                    })?;
+                if next_campaign_art_pixels > campaign::ACTIVE_CAMPAIGN_ART_PIXELS {
+                    return Err(format!(
+                        "{}: skipped local cosmetic (combined campaign art exceeds 4M pixel budget).",
+                        candidate.name
+                    ));
+                }
+                let next_campaign_text_bytes = trial_campaign_text_bytes
+                    .checked_add(candidate.campaign_text_bytes())
+                    .ok_or_else(|| {
+                        format!(
+                            "{}: skipped local cosmetic (campaign text byte budget overflow).",
+                            candidate.name
+                        )
+                    })?;
+                if next_campaign_text_bytes > campaign::ACTIVE_CAMPAIGN_TEXT_BYTES {
+                    return Err(format!(
+                        "{}: skipped local cosmetic (combined campaign text exceeds 2 MiB budget).",
                         candidate.name
                     ));
                 }
@@ -1910,6 +2392,8 @@ pub(crate) fn layer_presentation_content(
                     next_effect_pixels,
                     next_effect_count,
                     next_audio_bytes,
+                    next_campaign_art_pixels,
+                    next_campaign_text_bytes,
                     next_strings,
                     next_audio,
                 ))
@@ -1921,6 +2405,8 @@ pub(crate) fn layer_presentation_content(
                     next_effect_pixels,
                     next_effect_count,
                     next_audio_bytes,
+                    next_campaign_art_pixels,
+                    next_campaign_text_bytes,
                     next_strings,
                     next_audio,
                 )) => {
@@ -1935,6 +2421,8 @@ pub(crate) fn layer_presentation_content(
                     trial_effect_pixels = next_effect_pixels;
                     trial_effect_count = next_effect_count;
                     trial_audio_bytes = next_audio_bytes;
+                    trial_campaign_art_pixels = next_campaign_art_pixels;
+                    trial_campaign_text_bytes = next_campaign_text_bytes;
                     trial_strings = next_strings;
                     trial_audio = next_audio;
                     admitted.push(candidate.clone());
@@ -2166,5 +2654,127 @@ mod stage_remote_tests {
         let extra = make_pkg("Overflow", None, 20000);
         assert!(full.stage_remote(extra, false).is_err());
         assert_eq!(full.entries.len(), LOCAL_MAX_MODS);
+    }
+
+    #[test]
+    fn mission_map_bytes_resolves_owner_zip_even_when_later_mod_shadows_label() {
+        use glasnost_convert::map::synth::{MapText, Record, record_bytes};
+        use glasnost_map::Footprint;
+
+        let make_map = |preview_byte: u8| {
+            let cells = Footprint::new(12, 12, [0, 0, 12, 12]).visiting_order(false);
+            let records: Vec<_> = cells
+                .iter()
+                .map(|p| Record {
+                    x: p.x as u16,
+                    y: p.y as u16,
+                    tile: 0,
+                    sub_tile: 0,
+                    level: 0,
+                    ice: 0,
+                })
+                .collect();
+            MapText {
+                ini: "[Basic]\nNewINIFormat=4\n[Map]\nSize=0,0,12,12\nLocalSize=0,0,12,12\nTheater=TEMPERATE\n\
+                    [Waypoints]\n0=9010\n1=12012\n2=14015\n\
+                    [Header]\nNumberStartingPoints=3\nStartX=0\nStartY=0\nWidth=24\nHeight=24\n\
+                    Waypoint1=13,7\nWaypoint2=13,12\nWaypoint3=13,17\n\
+                    [Preview]\nSize=0,0,2,2\n"
+                    .into(),
+                terrain: Some(record_bytes(&records)),
+                preview: Some(vec![preview_byte; 12]),
+                ..Default::default()
+            }
+            .text()
+        };
+
+        let owner_map = make_map(111);
+        let shadow_map = make_map(222);
+        assert_ne!(owner_map, shadow_map);
+
+        let owner_manifest = json!({
+            "schema": 1,
+            "id": "owner-camp",
+            "version": "1.0.0",
+            "name": "Owner Camp",
+            "maps": [{"name": "Harbor", "file": "harbor.map"}],
+            "scripts": [{
+                "file": "mission.lua",
+                "api_version": 2,
+                "hud": true,
+                "events": ["start"],
+                "mission": true
+            }],
+            "campaign": {
+                "title": "story",
+                "default_locale": "en",
+                "locales": [{"id": "en", "file": "en.json"}],
+                "missions": [{
+                    "id": "bay",
+                    "mode": "solo",
+                    "map": "Harbor",
+                    "scenario": "bay.json",
+                    "title": "m1_title",
+                    "intel": "m1_intel",
+                    "objectives": [{"id": "hold", "text": "obj_hold"}]
+                }]
+            }
+        });
+        let en = json!({
+            "story": "Owner Story",
+            "m1_title": "Harbor Dawn",
+            "m1_intel": "Hold the harbor.",
+            "obj_hold": "Hold Harbor"
+        });
+        let scenario = json!({
+            "houses": [
+                {"id": "crew", "role": "human", "country": "West", "team": 1, "start": 0, "credits": 500},
+                {"id": "guard", "role": "ai", "country": "East", "team": 2, "start": 1, "credits": 300}
+            ],
+            "forces": [
+                {"kind": "unit", "type": "Cart", "owner": "crew", "x": 10, "y": 9},
+                {"kind": "unit", "type": "Cart", "owner": "guard", "x": 15, "y": 14}
+            ],
+            "waypoints": [],
+            "zones": []
+        });
+        let owner_zip = zip(&[
+            ("mod.json", owner_manifest.to_string().as_bytes()),
+            ("harbor.map", owner_map.as_bytes()),
+            ("mission.lua", b"memory.ok = true"),
+            ("en.json", en.to_string().as_bytes()),
+            ("bay.json", scenario.to_string().as_bytes()),
+        ]);
+        let owner_pkg = Arc::new(ModPackage::parse(&owner_zip).unwrap());
+
+        let shadow_manifest = json!({
+            "schema": 1,
+            "id": "shadow-mod",
+            "name": "Shadow Mod",
+            "maps": [{"name": "Harbor", "file": "harbor.map"}]
+        });
+        let shadow_zip = zip(&[
+            ("mod.json", shadow_manifest.to_string().as_bytes()),
+            ("harbor.map", shadow_map.as_bytes()),
+        ]);
+        let shadow_pkg = Arc::new(ModPackage::parse(&shadow_zip).unwrap());
+
+        let mut lib = ModLibrary::default();
+        lib.add(owner_pkg).unwrap();
+        lib.add(shadow_pkg).unwrap();
+        let mods = lib.resolve().unwrap().unwrap();
+
+        // Merged maps list is shadowed by the later mod's "Mod Harbor".
+        assert_eq!(mods.maps().len(), 1);
+        assert_eq!(mods.maps()[0].name(), "Mod Harbor");
+        assert_eq!(mods.maps()[0].bytes(), shadow_map.as_bytes());
+
+        // Direct owner lookup still resolves the campaign owner ZIP's original bytes.
+        assert_eq!(
+            mods.mission_map_bytes("owner-camp", "Harbor"),
+            Some(owner_map.as_bytes())
+        );
+        assert!(mods.mission_map_bytes("shadow-mod", "Harbor").is_none());
+        assert!(mods.mission_map_bytes("owner-camp", "Missing").is_none());
     }
 }

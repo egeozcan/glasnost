@@ -432,6 +432,59 @@ pub(crate) async fn load_with_content(
     layers: Layers,
     content: crate::game::mod_package::Content<'_>,
 ) -> Loaded {
+    load_with_content_inner(
+        vfs, bytes, origin, options, play, canvas, kept, make, layers, content, None,
+    )
+    .await
+}
+
+/// Like [`load_with_content`], starting a deterministic campaign mission via
+/// [`live::start_mission_with`] before cell/scene snapshots and art loading (`#631`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn load_mission_with_content(
+    vfs: &mut Vfs,
+    bytes: Vec<u8>,
+    origin: String,
+    options: &Options,
+    play: bool,
+    canvas: VoxelCanvas,
+    kept: Option<PaletteState>,
+    make: live::MakeSetup<'_>,
+    layers: Layers,
+    content: crate::game::mod_package::Content<'_>,
+    opening: &glasnost_sim::mission::MissionOpening,
+    override_victory: bool,
+) -> Loaded {
+    load_with_content_inner(
+        vfs,
+        bytes,
+        origin,
+        options,
+        play,
+        canvas,
+        kept,
+        Some(make),
+        layers,
+        content,
+        Some((opening, override_victory)),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load_with_content_inner(
+    vfs: &mut Vfs,
+    bytes: Vec<u8>,
+    origin: String,
+    options: &Options,
+    play: bool,
+    canvas: VoxelCanvas,
+    kept: Option<PaletteState>,
+    make: Option<live::MakeSetup<'_>>,
+    layers: Layers,
+    content: crate::game::mod_package::Content<'_>,
+    mission: Option<(&glasnost_sim::mission::MissionOpening, bool)>,
+) -> Loaded {
     let rule_files = content.rules;
     let map_id = origin.clone();
     let diagnostics = make.is_none();
@@ -475,7 +528,13 @@ pub(crate) async fn load_with_content(
                 "cannot load the {} tile catalogue",
                 theater.identifier()
             )),
-            (Ok(r), Some(t)) => live::start_with(&map, r, t, options.game, make),
+            (Ok(r), Some(t)) => match (mission, make) {
+                (Some((opening, override_victory)), Some(make_fn)) => {
+                    live::start_mission_with(&map, r, t, make_fn, opening, override_victory)
+                }
+                (Some(_), None) => Err("mission opening requires an explicit setup".into()),
+                (None, _) => live::start_with(&map, r, t, options.game, make),
+            },
         }
     } else {
         Err("the game was not started".into())

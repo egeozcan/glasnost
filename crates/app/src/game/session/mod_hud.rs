@@ -48,6 +48,14 @@ const MAX_STACK_PER_UNIT: usize = 3;
 // nocite: design: #634 radar overlay entry cap
 const MAX_RADAR_OVERLAY_MARKS: usize = 32;
 
+/// Identity of the last observed public campaign transmission posting (`#631`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ObservedTransmission {
+    publisher: u8,
+    posted_tick: i32,
+    id: String,
+}
+
 /// Local presentation state owned by [`Session`] for declarative mod HUD widgets.
 #[derive(Default)]
 pub(super) struct ModHud {
@@ -60,6 +68,9 @@ pub(super) struct ModHud {
     pub(super) drawn: u64,
     last_viewer: Option<(Option<HouseId>, bool)>,
     last_watching: bool,
+    last_transmission: Option<ObservedTransmission>,
+    pending_transmission_cue: Option<String>,
+    suppress_transmission_backfill: bool,
 }
 
 impl ModHud {
@@ -182,22 +193,88 @@ impl Session {
         self.mod_hud.panel
     }
 
-    /// Build a fresh per-frame HUD model from canonical [`World`] state.
+    /// Build a fresh per-frame HUD model from canonical [`World`] state,
+    /// including verified campaign mission objective & transmission localization (`#631`).
     pub(super) fn build_mod_hud_model(&self) -> Model {
         let (viewer, read_only) = self.mod_hud_viewer_scope();
-        glasnost_ui::mod_hud::build_model(
+        glasnost_ui::mod_hud::build_model_with_mission(
             self.play.world(),
             viewer,
             read_only,
             self.pending_choice(),
             self.mod_hud.choice_refused,
+            self.mission_hud.as_ref(),
         )
+    }
+
+    fn current_transmission(&self) -> Option<ObservedTransmission> {
+        let w = self.play.world();
+        let hud = w.mod_hud.as_deref()?;
+        let mission_pub = self.mission_hud.as_ref().map(|m| m.publisher);
+        for (key, record) in mod_hud::records(w) {
+            if record.scope != Scope::Public || key.id != glasnost_sim::mission::COMMS_KEY {
+                continue;
+            }
+            if let Some(pub_idx) = mission_pub
+                && key.publisher != pub_idx
+            {
+                continue;
+            }
+            if let RecordKind::Transmission(tx) = &record.kind
+                && mod_hud::publisher_bit(key.publisher)
+                    .is_some_and(|bit| hud.active_mask & bit != 0)
+            {
+                return Some(ObservedTransmission {
+                    publisher: key.publisher,
+                    posted_tick: tx.posted_tick,
+                    id: tx.id.clone(),
+                });
+            }
+        }
+        None
+    }
+
+    /// Snapshot the current world's active transmission without queuing a cue,
+    /// suppressing historical audio backfill across snapshot restore, rejoin,
+    /// replay switch, or seek (`#631`).
+    pub(in crate::game) fn suppress_transmission_backfill(&mut self) {
+        self.mod_hud.last_transmission = self.current_transmission();
+        self.mod_hud.pending_transmission_cue = None;
+        self.mod_hud.suppress_transmission_backfill = false;
+    }
+
+    fn observe_transmission(&mut self) {
+        let current = self.current_transmission();
+        if self.put_off_frames || self.mod_hud.suppress_transmission_backfill {
+            self.mod_hud.last_transmission = current;
+            if !self.put_off_frames {
+                self.mod_hud.suppress_transmission_backfill = false;
+            }
+            return;
+        }
+        if current != self.mod_hud.last_transmission {
+            if let Some(ref obs) = current {
+                self.mod_hud.pending_transmission_cue = Some(obs.id.clone());
+            }
+            self.mod_hud.last_transmission = current;
+        }
+    }
+
+    /// Return the transmission definition ID ONCE per newly observed live
+    /// campaign transmission posting `(publisher, posted_tick, id)`, suppressing
+    /// repeats on redraw/pause/seek and suppressing backlog during catch-up (`#631`).
+    pub fn take_new_transmission_cue(&mut self) -> Option<String> {
+        self.observe_transmission();
+        self.mod_hud.pending_transmission_cue.take()
     }
 
     /// Full reset of transient mod HUD UI state (called on session swap,
     /// restore, catch-up, replay switch, and replay frame seek).
     pub(in crate::game) fn reset_mod_hud(&mut self) {
-        self.mod_hud = ModHud::default();
+        self.mod_hud = ModHud {
+            suppress_transmission_backfill: true,
+            ..ModHud::default()
+        };
         self.mod_hud.changed();
         self.targets
             .list
@@ -251,6 +328,7 @@ impl Session {
 
     /// Synchronize transient mod HUD state with current viewer scope and live choices.
     pub(super) fn sync_mod_hud(&mut self) {
+        self.observe_transmission();
         let viewer = self.mod_hud_viewer_scope();
         let watching = self.play.watching();
         if self.mod_hud.last_viewer != Some(viewer) || self.mod_hud.last_watching != watching {
@@ -451,7 +529,7 @@ impl Session {
             return;
         }
         match control {
-            Control::Panel | Control::ModalBackdrop => {}
+            Control::Panel | Control::Comms | Control::ModalBackdrop => {}
             Control::ToggleTracker => {
                 let safe = self.compact.safe.clamp_to(self.ui.ui).inset_rect(Rect::new(
                     0,
@@ -536,11 +614,14 @@ impl Session {
             || self.paused
             || self.choice_modal_open()
             || self.play.world().mod_hud.is_none()
-            || !self
-                .pointer
-                .is_some_and(|p| self.mod_hud_control(p).is_some())
         {
             return false;
+        }
+        let Some(control) = self.pointer.and_then(|p| self.mod_hud_control(p)) else {
+            return false;
+        };
+        if control == Control::Comms {
+            return true;
         }
         let page = self.targets.list.iter().find_map(|(_, hit)| match hit {
             HudHit::ModHud(c @ Control::TrackerPrev(_)) if delta > 0 => Some(*c),

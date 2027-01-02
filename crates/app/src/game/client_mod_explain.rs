@@ -1,7 +1,10 @@
 //! Inspect an explicitly requested gameplay field on the actual map layers.
 //! No simulation, AI or gameplay programs need to run to explain a value.
 
-use super::{Client, Selection, SetupHit, Target, content_hash, mount};
+use super::{
+    CheckOptions, Client, Selection, SetupHit, Target, VisitStep, build_mission_lobby,
+    content_hash, mount,
+};
 use glasnost_convert::game::{LoadOptions, load_with_rules};
 use glasnost_rules::{
     Resolved,
@@ -33,15 +36,34 @@ struct Write {
 }
 
 impl Selection {
-    /// Resolve every layout using the checker’s normal map and generator choices.
+    /// Resolve every layout using the checker’s normal mission, map and generator choices.
     pub fn explain(&self, folder: PathBuf, query: &str) -> Result<Vec<Explanation>, String> {
         self.explain_with(&mut mount(folder)?, query)
+    }
+
+    /// Resolve layouts using explicit [`CheckOptions`] (e.g. `missions_only`).
+    pub fn explain_with_options(
+        &self,
+        folder: PathBuf,
+        query: &str,
+        check_options: CheckOptions,
+    ) -> Result<Vec<Explanation>, String> {
+        self.explain_with_options_client(&mut mount(folder)?, query, check_options)
     }
 
     pub(super) fn explain_with(
         &self,
         c: &mut Client,
         query: &str,
+    ) -> Result<Vec<Explanation>, String> {
+        self.explain_with_options_client(c, query, CheckOptions::default())
+    }
+
+    pub(super) fn explain_with_options_client(
+        &self,
+        c: &mut Client,
+        query: &str,
+        check_options: CheckOptions,
     ) -> Result<Vec<Explanation>, String> {
         if query.is_empty()
             || query.len() > 512
@@ -50,33 +72,87 @@ impl Selection {
         {
             return Err("Supply a dotted gameplay field, e.g. sim.weapons.IceNeedle.damage".into());
         }
-        self.visit(c, |c, target| {
-            let setup = c.shell.setup.as_ref().ok_or("Cannot open setup")?;
-            let install = c.install.as_ref().ok_or("Missing base game")?;
-            let lobby = setup
-                .lobby(&install.setup, c.map_list.entries())
-                .map_err(|why| why.to_string())?;
-            let file = c.map_source(lobby.map).ok_or("Cannot select the map")?;
-            let mut vfs = c.vfs.clone().ok_or("Missing game files")?;
-            let bytes =
-                pollster::block_on(file.read(&vfs)).map_err(|_| "Cannot read the selected map")?;
-            if content_hash(&bytes) != target.map {
-                return Err("The selected layout changed while loading".into());
-            }
-            // Match the regular game's resolver. It retains patch origins while
-            // omitting private import history and the installed file paths.
-            let loaded = pollster::block_on(Box::pin(load_with_rules(
-                &mut vfs,
-                bytes,
-                target.map.clone(),
-                lobby.layers,
-                LoadOptions::for_play(),
-                &self.0.rules,
-            )));
-            let resolved = loaded.inputs.resolved?;
-            c.setup_press(SetupHit::Back);
-            describe(target, &resolved, query)
-        })
+        let mut sampled_meta = Vec::new();
+        let mut unsampled = Vec::new();
+        let mut warnings = Vec::new();
+        self.visit_with_options(
+            c,
+            check_options,
+            &mut sampled_meta,
+            &mut unsampled,
+            &mut warnings,
+            |c, target, _trace_out, _warnings| {
+                if let Some(mission_ref) = target.mission_ref.clone() {
+                    let active =
+                        self.0
+                            .campaign_by_owner(&mission_ref.owner_id)
+                            .ok_or_else(|| {
+                                format!("campaign owner '{}' is not active", mission_ref.owner_id)
+                            })?;
+                    let mission = active
+                        .campaign
+                        .mission(&mission_ref.mission_id)
+                        .ok_or_else(|| {
+                            format!(
+                                "campaign '{}' does not declare mission '{}'",
+                                mission_ref.owner_id, mission_ref.mission_id
+                            )
+                        })?;
+                    let (_map_idx, local_map) = self
+                        .0
+                        .mission_map(&mission_ref.owner_id, &mission_ref.map_name)
+                        .ok_or_else(|| {
+                            format!(
+                                "map '{}' not found in owner ZIP '{}'",
+                                mission_ref.map_name, mission_ref.owner_id
+                            )
+                        })?;
+                    let install = c.install.as_ref().ok_or("Missing base game")?;
+                    let (lobby, _) =
+                        build_mission_lobby(&self.0, &install.setup, mission, &local_map.entry)?;
+                    let mut vfs = c.vfs.clone().ok_or("Missing game files")?;
+                    let bytes = local_map.bytes.clone();
+                    if content_hash(&bytes) != target.map {
+                        return Err("The selected mission layout changed while loading".into());
+                    }
+                    let loaded = pollster::block_on(Box::pin(load_with_rules(
+                        &mut vfs,
+                        bytes,
+                        target.map.clone(),
+                        lobby.layers,
+                        LoadOptions::for_play(),
+                        &self.0.rules,
+                    )));
+                    let resolved = loaded.inputs.resolved?;
+                    return describe(target, &resolved, query).map(VisitStep::Keep);
+                }
+                let setup = c.shell.setup.as_ref().ok_or("Cannot open setup")?;
+                let install = c.install.as_ref().ok_or("Missing base game")?;
+                let lobby = setup
+                    .lobby(&install.setup, c.map_list.entries())
+                    .map_err(|why| why.to_string())?;
+                let file = c.map_source(lobby.map).ok_or("Cannot select the map")?;
+                let mut vfs = c.vfs.clone().ok_or("Missing game files")?;
+                let bytes = pollster::block_on(file.read(&vfs))
+                    .map_err(|_| "Cannot read the selected map")?;
+                if content_hash(&bytes) != target.map {
+                    return Err("The selected layout changed while loading".into());
+                }
+                // Match the regular game's resolver. It retains patch origins while
+                // omitting private import history and the installed file paths.
+                let loaded = pollster::block_on(Box::pin(load_with_rules(
+                    &mut vfs,
+                    bytes,
+                    target.map.clone(),
+                    lobby.layers,
+                    LoadOptions::for_play(),
+                    &self.0.rules,
+                )));
+                let resolved = loaded.inputs.resolved?;
+                c.setup_press(SetupHit::Back);
+                describe(target, &resolved, query).map(VisitStep::Keep)
+            },
+        )
     }
 }
 

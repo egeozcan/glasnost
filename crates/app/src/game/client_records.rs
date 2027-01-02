@@ -29,11 +29,12 @@ use crate::game::{
     recording::{Dependencies, Inputs, Kind, MatchFile, Origin, Playback, Roster, View, map_label},
     session::{MapOrigin, SessionEvent},
 };
-use jobs::{Finished, Open, Staged, Task};
+pub(in crate::game::client) use jobs::{Finished, MissionStartJob, MissionStarted};
 pub use jobs::{MatchJob, MatchResult};
+use jobs::{Open, Staged, Task};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum OpenAs {
+pub(in crate::game::client) enum OpenAs {
     Load,
     Watch,
     Host,
@@ -144,13 +145,13 @@ pub(super) struct Files {
     review: Option<Review>,
     staged: Option<Box<Staged>>,
     include: bool,
-    note: String,
-    error: bool,
-    ticket: Option<Arc<()>>,
+    pub(super) note: String,
+    pub(super) error: bool,
+    pub(super) ticket: Option<Arc<()>>,
     pick: Option<Pick>,
     chosen: bool,
-    request: Option<FileRequest>,
-    writing: Option<(Kind, i32)>,
+    pub(super) request: Option<FileRequest>,
+    pub(super) writing: Option<(Kind, i32)>,
     targets: Targets<Hit>,
     focus: Focus<Hit>,
     return_to: Option<(Focus<Hit>, i32)>,
@@ -327,22 +328,32 @@ impl Client {
         }
         .filter(|m| m.hash == *hash)
         .cloned();
-        let entry = layout
-            .as_ref()
-            .map(|m| &m.entry)
-            .or_else(|| {
-                package
-                    .as_ref()?
-                    .maps
-                    .iter()
-                    .find(|m| m.hash == *hash)
-                    .map(|p| &p.entry)
-            })
-            .or_else(|| {
-                let i = self.install.as_ref()?;
-                let row = i.map_hashes.iter().position(|h| h == hash)?;
-                Some(&i.maps[row].1)
-            });
+        let entry = match s.selected_map_origin {
+            Some(MapOrigin::MissionPackaged {
+                owner_index,
+                map_index,
+            }) => package
+                .as_ref()
+                .and_then(|p| p.packages.get(owner_index))
+                .and_then(|pkg| pkg.maps.get(map_index))
+                .map(|m| &m.entry),
+            _ => layout
+                .as_ref()
+                .map(|m| &m.entry)
+                .or_else(|| {
+                    package
+                        .as_ref()?
+                        .maps
+                        .iter()
+                        .find(|m| m.hash == *hash)
+                        .map(|p| &p.entry)
+                })
+                .or_else(|| {
+                    let i = self.install.as_ref()?;
+                    let row = i.map_hashes.iter().position(|h| h == hash)?;
+                    Some(&i.maps[row].1)
+                }),
+        };
         let mut map = begin.map(|b| b.map.clone()).unwrap_or_else(|| MapChoice {
             hash: hash.clone(),
             label: s
@@ -539,6 +550,16 @@ impl Client {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn match_job_failed(&mut self) -> bool {
+        if let Some(ticket) = self.campaign.pending_mission_ticket.take() {
+            let net_start = std::mem::take(&mut self.campaign.pending_mission_net);
+            self.campaign.pending_mission_ticket = Some(ticket);
+            self.campaign_mission_start_failed(
+                ticket,
+                net_start,
+                "The mission loader failed.".into(),
+            );
+            return true;
+        }
         if self.files.ticket.is_none() || self.files.pick.is_some() {
             return false;
         }
@@ -549,96 +570,150 @@ impl Client {
         true
     }
 
-    pub(super) fn match_done(&mut self, done: MatchResult) {
-        if !self.files.consume(&done.ticket) {
+    /// Cancel any pending or in-flight save write immediately when a co-op
+    /// campaign veto latches (`#631` R2 P2.3).
+    pub(in crate::game::client) fn cancel_pending_disputed_save(&mut self) {
+        if !matches!(self.files.writing, Some((Kind::Save, _))) {
             return;
         }
-        self.busy = false;
+        self.files.writing = None;
+        if self.files.ticket.take().is_some() && self.files.pick.is_none() {
+            self.busy = false;
+            if matches!(self.job, Some(Job::Match(..))) {
+                self.job = None;
+            }
+        }
+        self.files.pick = None;
+        self.files.request = None;
+        self.files
+            .fail("Save cancelled: this co-op campaign run is disputed and cannot be saved.");
+    }
+
+    pub(super) fn match_done(&mut self, done: MatchResult) {
         match done.result {
-            Err(why) => self.files.fail(why),
-            Ok(Finished::Read(file, legacy_map)) => {
-                let (label_provenance, display_map_label) =
-                    if legacy_map.is_some() || file.core.map.label != file.core.map.hash {
-                        (
-                            LabelProvenance::Explicit(map_label(file.core.map.label.clone())),
-                            None,
-                        )
-                    } else {
-                        // FingerprintOnly: preserve `file.core.map.label == file.core.map.hash`
-                        // verbatim in `file.core.map`, `inputs.map`, `viewer.file`, and exports;
-                        // resolve any human-readable title strictly in UI view state.
-                        let display = self.install.as_ref().and_then(|i| {
-                            let row = i.map_hashes.iter().position(|h| *h == file.core.map.hash)?;
-                            Some(map_label(i.maps[row].1.label.clone()))
-                        });
-                        (LabelProvenance::FingerprintOnly, display)
-                    };
-                let active = self
-                    .files
-                    .active
-                    .as_ref()
-                    .and_then(|i| i.package.as_deref());
-                let deps = Dependencies::new(&file, &self.library, active);
-                self.files.review = Some(Review {
-                    file,
-                    deps,
-                    legacy_map,
-                    label_provenance,
-                    display_map_label,
-                });
-                self.files.set(Some(Page::Review));
+            Ok(Finished::MissionStarted(started)) => {
+                if done.ticket.upgrade().is_some() {
+                    self.campaign_mission_started(*started);
+                }
             }
-            Ok(Finished::Located(package, extra)) => {
-                let Some(review) = self.files.review.as_mut() else {
+            Ok(Finished::MissionStartFailed(ticket, net_start, why)) => {
+                if done.ticket.upgrade().is_some() {
+                    self.campaign_mission_start_failed(ticket, net_start, why);
+                }
+            }
+            other => {
+                if !self.files.consume(&done.ticket) {
                     return;
-                };
-                match review.deps.accept(&review.file, package, extra) {
-                    Ok(()) => self
-                        .files
-                        .note("ZIP checked. Review the list before continuing."),
+                }
+                self.busy = false;
+                match other {
                     Err(why) => self.files.fail(why),
-                }
-            }
-            Ok(Finished::SkipIncluded(i, why)) => {
-                let Some(review) = self.files.review.as_mut() else {
-                    return;
-                };
-                review.deps.skip_included(&review.file, &self.library, i);
-                let name = &review.file.core.mods[i].name;
-                let message =
-                    format!("Skipped {name}. Locate a compatible ZIP or try without it. {why}");
-                self.files.fail(message);
-            }
-            Ok(Finished::Encoded(name, data)) => {
-                if let Some((kind, tick)) = self.files.writing.take() {
-                    self.files
-                        .dialog(Pick::Write(kind, tick), FileDialog::Write { name, data });
-                }
-            }
-            Ok(Finished::Hosted(host)) => {
-                self.held = [false; 4];
-                self.cancel_game_gesture();
-                self.files = Files {
-                    host: Some(host),
-                    ..Files::default()
-                };
-                self.net_status = (String::new(), false);
-                self.shell.screen = Screen::Multiplayer;
-                self.reset_net_controls();
-            }
-            Ok(Finished::Opened(staged)) => {
-                let ready = staged.rebuild.is_none();
-                self.files.staged = Some(staged);
-                if ready {
-                    self.confirm_match();
-                } else {
-                    self.files.suspend_controls();
+                    Ok(Finished::Read(file, legacy_map)) => {
+                        let (label_provenance, display_map_label) = if legacy_map.is_some()
+                            || file.core.map.label != file.core.map.hash
+                        {
+                            (
+                                LabelProvenance::Explicit(map_label(file.core.map.label.clone())),
+                                None,
+                            )
+                        } else {
+                            // FingerprintOnly: preserve `file.core.map.label == file.core.map.hash`
+                            // verbatim in `file.core.map`, `inputs.map`, `viewer.file`, and exports;
+                            // resolve any human-readable title strictly in UI view state.
+                            let display = self.install.as_ref().and_then(|i| {
+                                let row =
+                                    i.map_hashes.iter().position(|h| *h == file.core.map.hash)?;
+                                Some(map_label(i.maps[row].1.label.clone()))
+                            });
+                            (LabelProvenance::FingerprintOnly, display)
+                        };
+                        let active = self
+                            .files
+                            .active
+                            .as_ref()
+                            .and_then(|i| i.package.as_deref())
+                            .or_else(|| self.active_mod());
+                        let deps = Dependencies::new(&file, &self.library, active);
+                        self.files.review = Some(Review {
+                            file,
+                            deps,
+                            legacy_map,
+                            label_provenance,
+                            display_map_label,
+                        });
+                        self.files.set(Some(Page::Review));
+                    }
+                    Ok(Finished::Located(package, extra)) => {
+                        let Some(review) = self.files.review.as_mut() else {
+                            return;
+                        };
+                        match review.deps.accept(&review.file, package, extra) {
+                            Ok(()) => self
+                                .files
+                                .note("ZIP checked. Review the list before continuing."),
+                            Err(why) => self.files.fail(why),
+                        }
+                    }
+                    Ok(Finished::SkipIncluded(i, why)) => {
+                        let Some(review) = self.files.review.as_mut() else {
+                            return;
+                        };
+                        review.deps.skip_included(&review.file, &self.library, i);
+                        let name = &review.file.core.mods[i].name;
+                        let message = format!(
+                            "Skipped {name}. Locate a compatible ZIP or try without it. {why}"
+                        );
+                        self.files.fail(message);
+                    }
+                    Ok(Finished::Encoded(name, data)) => {
+                        if let Some((kind, tick)) = self.files.writing.take() {
+                            // design: #631 R2 P2.3: re-enforce disputed save veto on async completion.
+                            if kind == Kind::Save && self.is_mission_disputed() {
+                                self.files.fail(
+                                    "Save cancelled: this co-op campaign run is disputed and cannot be saved.",
+                                );
+                                return;
+                            }
+                            self.files
+                                .dialog(Pick::Write(kind, tick), FileDialog::Write { name, data });
+                        }
+                    }
+                    Ok(Finished::Hosted(host)) => {
+                        self.held = [false; 4];
+                        self.cancel_game_gesture();
+                        self.files = Files {
+                            host: Some(host),
+                            ..Files::default()
+                        };
+                        self.net_status = (String::new(), false);
+                        self.shell.screen = Screen::Multiplayer;
+                        self.reset_net_controls();
+                    }
+                    Ok(Finished::Opened(staged)) => {
+                        let ready = staged.rebuild.is_none();
+                        self.files.staged = Some(staged);
+                        if ready {
+                            self.confirm_match();
+                        } else {
+                            self.files.suspend_controls();
+                        }
+                    }
+                    Ok(Finished::MissionStarted(_) | Finished::MissionStartFailed(..)) => {
+                        unreachable!()
+                    }
                 }
             }
         }
     }
 
-    fn write_match(&mut self, kind: Kind) {
+    pub(super) fn write_match(&mut self, kind: Kind) {
+        // design: #631 R2 P2.3: reject resumable co-op campaign saves on any disputed/unconfirmed run.
+        if kind == Kind::Save && self.is_mission_disputed() {
+            self.files.fail(
+                "This co-op campaign run is disputed or unconfirmed and cannot be saved. Export a diagnostic replay instead.",
+            );
+            return;
+        }
         let Some(s) = &self.session else { return };
         let Some(inputs) = &self.files.active else {
             return;
@@ -659,6 +734,12 @@ impl Client {
         }
         let file = if let Some(viewer) = &self.files.viewer {
             if kind != Kind::Replay {
+                return;
+            }
+            if viewer.file.core.raw_source && viewer.file.core.requires_campaign() {
+                self.files.fail(
+                    "Raw campaign replays lack original framing metadata and cannot be re-exported.",
+                );
                 return;
             }
             let mut file = viewer.file.clone();
@@ -688,7 +769,23 @@ impl Client {
             } else {
                 View::clock_only(s.play.clock_units)
             };
-            MatchFile::capture(&s.play.game, &s.play.capture, inputs, kind, view, s.speed)
+            if kind == Kind::Replay && self.is_mission_disputed() {
+                match MatchFile::capture_disputed_replay(
+                    &s.play.game,
+                    &s.play.capture,
+                    inputs,
+                    view,
+                    s.speed,
+                ) {
+                    Ok(f) => f,
+                    Err(why) => {
+                        self.files.fail(why);
+                        return;
+                    }
+                }
+            } else {
+                MatchFile::capture(&s.play.game, &s.play.capture, inputs, kind, view, s.speed)
+            }
         };
         self.files.writing = Some((kind, file.core.journal.ticks));
         self.file_job(Task::Encode(Box::new(file), self.files.include));
@@ -746,7 +843,8 @@ impl Client {
         }
         let seek = staged.rebuild.take().expect("rebuilding");
         let verified = core.verify(&seek.game);
-        if verified == Origin::Unverified
+        // design: #631 R6 P1.1: positive loadability check keeps Origin::Disputed read-only.
+        if !verified.is_loadable()
             || seek.game.outcome().is_some()
             || verified != Origin::Exact && staged.opening == OpenAs::Host
         {
@@ -789,6 +887,7 @@ impl Client {
             inputs,
             voices,
             opening,
+            mission_plan,
             ..
         } = *staged;
         self.held = [false; 4];
@@ -815,6 +914,31 @@ impl Client {
             viewer,
             ..Files::default()
         };
+        if let Some(plan) = mission_plan {
+            let (launch_ticket, _) = self.campaign.alloc_ticket();
+            let base_orders_len = session.play.game.replay().orders.len();
+            self.campaign.active = Some(super::campaign::ActiveMission {
+                plan,
+                launch_ticket,
+                credited: false,
+                agreement: super::campaign::MissionAgreement::Solo,
+                disputed_reason: None,
+                interruption: None,
+                base_ticks: 0,
+                base_orders_len,
+                match_digest: None,
+                instance: None,
+                start_info_digest: None,
+                slot: None,
+                interruption_gen: 0,
+                report_sent: false,
+                abort_sent: false,
+                early_decision: None,
+                result_cue: None,
+            });
+        } else {
+            self.clear_active_mission();
+        }
         self.enter_game(*session, voices, true);
         if let Some(s) = self.session.as_mut()
             && opening == OpenAs::Load
@@ -841,8 +965,6 @@ impl Client {
                 .dialog(Pick::Zip(hit == Hit::Add), FileDialog::Zip),
             Hit::Enabled => {
                 if let Some(r) = self.files.review.as_mut()
-                    && r.file.core.mods.is_empty()
-                    && r.deps.extra.is_empty()
                     && let Some(mounted) = self.package.as_ref()
                 {
                     let shared: Vec<_> = mounted
@@ -851,15 +973,26 @@ impl Client {
                         .filter(|p| p.is_shared_eligible())
                         .cloned()
                         .collect();
-                    if shared.is_empty() {
-                        self.files.note(
-                            "Enabled mods are client-only visuals and already apply locally.",
-                        );
-                    } else {
-                        r.deps.extra.extend(shared.into_iter().map(Into::into));
-                        self.files.reset_controls();
-                        self.files
-                            .note("Review the enabled mods before continuing.");
+                    if r.file.core.raw_source && r.file.core.requires_campaign() {
+                        match r.deps.reset_raw_candidates(&r.file, shared) {
+                            Ok(()) => {
+                                self.files.reset_controls();
+                                self.files
+                                    .note("Review the enabled campaign mods before continuing.");
+                            }
+                            Err(why) => self.files.fail(why),
+                        }
+                    } else if r.file.core.mods.is_empty() && r.deps.extra.is_empty() {
+                        if shared.is_empty() {
+                            self.files.note(
+                                "Enabled mods are client-only visuals and already apply locally.",
+                            );
+                        } else {
+                            r.deps.extra.extend(shared.into_iter().map(Into::into));
+                            self.files.reset_controls();
+                            self.files
+                                .note("Review the enabled mods before continuing.");
+                        }
                     }
                 }
             }
@@ -905,7 +1038,11 @@ impl Client {
             }
             Hit::Undo => {
                 if let Some(r) = self.files.review.as_mut() {
-                    r.deps.extra.pop();
+                    if r.file.core.raw_source && r.file.core.requires_campaign() {
+                        r.deps.remove_last_raw_candidate();
+                    } else {
+                        r.deps.extra.pop();
+                    }
                 }
                 self.files.reset_controls();
                 self.files.note.clear();

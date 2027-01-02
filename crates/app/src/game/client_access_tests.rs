@@ -521,6 +521,7 @@ fn keyboard_reaches_every_control_of_the_screens() {
             losses: 0,
             score: 0,
         }],
+        campaign: None,
     });
     let _ = c.frame();
     key(&mut c, Key::Enter);

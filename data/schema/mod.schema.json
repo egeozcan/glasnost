@@ -284,6 +284,10 @@
           "hud": {
             "description": "Enable declarative mod HUD widgets and world indicators (v2).",
             "type": "boolean", "default": false
+          },
+          "mission": {
+            "description": "Mark the single shared v2 campaign mission controller script (requires campaign, hud: true, and the start event).",
+            "type": "boolean", "default": false
           }
         },
         "if": {
@@ -298,7 +302,8 @@
             "buildings": { "const": false },
             "houses": { "const": false },
             "override_victory": { "const": false },
-            "hud": { "const": false }
+            "hud": { "const": false },
+            "mission": { "const": false }
           }
         },
         "anyOf": [
@@ -411,9 +416,137 @@
           "required": ["target"]
         }
       }
+    },
+    "campaign": {
+      "description": "Optional scripted solo/co-op campaign (1-16 missions) sharing one mission: true v2 gameplay controller in this package. Requires explicit id, version, maps, and scripts; incompatible with client_only.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title", "default_locale", "locales", "missions"],
+      "properties": {
+        "title": { "$ref": "#/$defs/campaignKey" },
+        "default_locale": { "$ref": "#/$defs/localeTag" },
+        "locales": {
+          "description": "1-8 locale string tables keyed by unique lowercase locale tags, including default_locale.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "file"],
+            "properties": {
+              "id": { "$ref": "#/$defs/localeTag" },
+              "file": { "$ref": "#/$defs/path", "pattern": "\\.[jJ][sS][oO][nN]$" }
+            }
+          }
+        },
+        "art": {
+          "description": "Optional briefing art PNGs (up to 8 per package, max 2 MiB and 1024x768 each).",
+          "type": "array",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "file"],
+            "properties": {
+              "id": { "$ref": "#/$defs/campaignKey" },
+              "file": { "$ref": "#/$defs/path", "pattern": "\\.[pP][nN][gG]$" }
+            }
+          }
+        },
+        "cues": {
+          "description": "Optional campaign WAV audio cues (up to 16 per package, max 120s each) routed on voice or music bus.",
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "file", "bus"],
+            "properties": {
+              "id": { "$ref": "#/$defs/campaignKey" },
+              "file": { "$ref": "#/$defs/path", "pattern": "\\.[wW][aA][vV]$" },
+              "bus": { "type": "string", "enum": ["voice", "music"] }
+            }
+          }
+        },
+        "missions": {
+          "description": "Ordered 1-16 missions in this campaign.",
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "mode", "map", "scenario", "title", "intel", "objectives"],
+            "properties": {
+              "id": { "$ref": "#/$defs/campaignKey" },
+              "mode": { "type": "string", "enum": ["solo", "coop"] },
+              "map": { "$ref": "#/$defs/label", "maxLength": 24 },
+              "scenario": { "$ref": "#/$defs/path", "pattern": "\\.[jJ][sS][oO][nN]$" },
+              "title": { "$ref": "#/$defs/campaignKey" },
+              "intel": { "$ref": "#/$defs/campaignKey" },
+              "requires": {
+                "description": "Optional prerequisite earlier mission IDs. Omit to require the previous mission; use [] to start a branch.",
+                "type": "array",
+                "maxItems": 15,
+                "uniqueItems": true,
+                "items": { "$ref": "#/$defs/campaignKey" }
+              },
+              "art": { "$ref": "#/$defs/campaignKey" },
+              "cue": { "$ref": "#/$defs/campaignKey" },
+              "objectives": {
+                "description": "1-8 public objectives in declared order. Objective ID mission_comms is reserved.",
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 8,
+                "uniqueItems": true,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["id", "text"],
+                  "properties": {
+                    "id": {
+                      "$ref": "#/$defs/campaignKey",
+                      "not": { "const": "mission_comms" }
+                    },
+                    "text": { "$ref": "#/$defs/campaignKey" }
+                  }
+                }
+              },
+              "transmissions": {
+                "description": "Optional 0-16 transmission definitions triggerable by the mission controller.",
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": true,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["id", "text"],
+                  "properties": {
+                    "id": { "$ref": "#/$defs/campaignKey" },
+                    "text": { "$ref": "#/$defs/campaignKey" },
+                    "cue": { "$ref": "#/$defs/campaignKey" }
+                  }
+                }
+              },
+              "win_text": { "$ref": "#/$defs/campaignKey" },
+              "loss_text": { "$ref": "#/$defs/campaignKey" },
+              "win_cue": { "$ref": "#/$defs/campaignKey" },
+              "loss_cue": { "$ref": "#/$defs/campaignKey" }
+            }
+          }
+        }
+      }
     }
   },
-  "dependentRequired": { "exports": ["id"] },
+  "dependentRequired": {
+    "exports": ["id"],
+    "campaign": ["id", "version", "maps", "scripts"]
+  },
   "allOf": [
     {
       "if": { "required": ["vehicle_destroyed"] },
@@ -458,7 +591,7 @@
         ]
       },
       "then": {
-        "not": { "anyOf": [ { "required": ["ai"] }, { "required": ["exports"] }, { "required": ["imports"] } ] },
+        "not": { "anyOf": [ { "required": ["ai"] }, { "required": ["exports"] }, { "required": ["imports"] }, { "required": ["campaign"] } ] },
         "properties": {
           "modules": { "maxItems": 0 },
           "dependencies": { "maxItems": 0 },
@@ -468,6 +601,48 @@
           "options": { "maxItems": 0 },
           "generators": { "maxItems": 0 },
           "maps": { "maxItems": 0 }
+        }
+      }
+    },
+    {
+      "if": { "not": { "required": ["campaign"] } },
+      "then": {
+        "properties": {
+          "scripts": {
+            "items": {
+              "properties": { "mission": { "const": false } }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "required": ["campaign"] },
+      "then": {
+        "properties": {
+          "maps": { "minItems": 1 },
+          "scripts": {
+            "minItems": 1,
+            "contains": {
+              "required": ["mission"],
+              "properties": { "mission": { "const": true } }
+            },
+            "minContains": 1,
+            "maxContains": 1,
+            "items": {
+              "if": {
+                "required": ["mission"],
+                "properties": { "mission": { "const": true } }
+              },
+              "then": {
+                "required": ["hud", "events"],
+                "properties": {
+                  "hud": { "const": true },
+                  "events": { "contains": { "const": "start" } }
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -499,7 +674,8 @@
     { "required": ["vfx"] },
     { "required": ["tilesets"] },
     { "required": ["vehicle_destroyed"] },
-    { "required": ["effects"], "properties": { "effects": { "minItems": 1 } } }
+    { "required": ["effects"], "properties": { "effects": { "minItems": 1 } } },
+    { "required": ["campaign"] }
   ],
   "$defs": {
     "optionLabel": {
@@ -648,6 +824,22 @@
       "maxItems": 8,
       "uniqueItems": true,
       "items": { "$ref": "#/$defs/slug" }
+    },
+    "campaignKey": {
+      "description": "Campaign identifier or localization key (1-24 chars: lowercase ASCII letter followed by lowercase letters, digits, '_' or '-').",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 24,
+      "pattern": "^[a-z][a-z0-9_-]{0,23}$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "localeTag": {
+      "description": "Lowercase locale tag (e.g. 'en', 'es', 'en-us', 'es-419').",
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 12,
+      "pattern": "^[a-z]{2,3}(-[a-z0-9]{2,8})?$",
+      "not": { "pattern": "[\\r\\n]" }
     }
   }
 }

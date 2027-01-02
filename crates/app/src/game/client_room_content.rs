@@ -39,12 +39,26 @@ fn shared_descriptions(set: Option<&ModSet>) -> impl Iterator<Item = ModInfo> {
 pub(in crate::game::client) struct Shared {
     pub(in crate::game::client) offer: Offer,
     pub(super) saved: Option<Arc<SavedRoom>>,
-    pub(super) package: Option<Arc<ModSet>>,
+    pub(in crate::game::client) package: Option<Arc<ModSet>>,
     generated: Option<Arc<LocalMap>>,
     maps: Vec<MapChoice>,
+    /// Direct owner-ZIP mission map `(owner_zip_index, map_index, local_map)`
+    /// resolved without consulting merged `ModSet::maps` or installed maps (`#631`).
+    mission_map: Option<(usize, usize, Arc<LocalMap>)>,
 }
 
 impl Shared {
+    /// Construct a verified shared room package for a fresh co-op campaign mission (`#631`).
+    pub(in crate::game::client) fn for_mission(
+        offer: Offer,
+        package: Arc<ModSet>,
+    ) -> Result<Arc<Self>, String> {
+        if offer.mission.is_none() || offer.layout.is_some() || offer.resume.is_some() {
+            return Err("Invalid campaign mission room offer.".into());
+        }
+        Self::new(offer, Some(package), None, None)
+    }
+
     pub(in crate::game::client) async fn host(
         file: MatchFile,
         inputs: Inputs,
@@ -102,6 +116,50 @@ impl Shared {
             }))
             .collect();
         let package_ref = package.as_deref();
+        let mission_map = if let Some(mission) = &offer.mission {
+            if generated.is_some() || offer.layout.is_some() || offer.layout_binding.is_some() {
+                return Err(CHANGED.into());
+            }
+            let p = package_ref.ok_or_else(|| CHANGED.to_owned())?;
+            if p.shared_inputs_digest() != mission.key.shared_inputs_digest {
+                return Err(CHANGED.into());
+            }
+            let active = p
+                .campaign_by_owner(&mission.key.owner_id)
+                .ok_or_else(|| CHANGED.to_owned())?;
+            if active.campaign.owner_version() != mission.key.owner_version
+                || active.package.zip_sha256() != mission.key.owner_zip_sha256
+            {
+                return Err(CHANGED.into());
+            }
+            let mdecl = active
+                .campaign
+                .mission(&mission.key.mission_id)
+                .ok_or_else(|| CHANGED.to_owned())?;
+            if mdecl.mode != crate::game::mod_package::campaign::CampaignMode::Coop
+                || mdecl.map != mission.key.map_name
+            {
+                return Err(CHANGED.into());
+            }
+            let (map_idx, local_map, map_meta) = p
+                .mission_map_with_meta(&mission.key.owner_id, &mission.key.map_name)
+                .ok_or_else(|| CHANGED.to_owned())?;
+            if map_meta.sha256() != mission.key.map_sha256 {
+                return Err(CHANGED.into());
+            }
+            let expected_choice = MapChoice {
+                hash: local_map.hash.clone(),
+                label: crate::game::recording::map_label(local_map.entry.label.clone()),
+                starts: local_map.entry.starts,
+            };
+            if expected_choice != mission.map || mission.setup.option_layout_selected {
+                return Err(CHANGED.into());
+            }
+            validate_options(Some(p), &mission.setup.mod_options, None, false)?;
+            Some((active.owner_zip_index, map_idx, local_map.clone()))
+        } else {
+            None
+        };
         if let Some(resume) = &offer.resume {
             validate_options(
                 package_ref,
@@ -112,7 +170,7 @@ impl Shared {
             if resume.setup.option_layout_selected && maps.last() != Some(&resume.map) {
                 return Err(CHANGED.into());
             }
-        } else {
+        } else if offer.mission.is_none() {
             let required =
                 generated.is_some() && package_ref.is_some_and(|p| !p.options().is_empty());
             if required != offer.layout_binding.is_some() {
@@ -131,10 +189,14 @@ impl Shared {
             generated,
             saved,
             maps,
+            mission_map,
         }))
     }
 
     pub(super) fn initial_map(&self) -> Option<MapChoice> {
+        if let Some(mission) = &self.offer.mission {
+            return Some(mission.map.clone());
+        }
         if self.generated.is_some() {
             self.maps.last()
         } else {
@@ -144,6 +206,9 @@ impl Shared {
     }
 
     fn source(&self, index: usize) -> Option<MapSource> {
+        if let Some((_, _, ref local_map)) = self.mission_map {
+            return (index == 0).then(|| MapSource::Generated(local_map.bytes.clone()));
+        }
         let maps = self.package.as_ref().map_or(&[][..], |p| &p.maps[..]);
         let m = if index == maps.len() {
             self.generated.as_deref()?
@@ -270,9 +335,9 @@ impl Rules {
 }
 
 #[derive(Default)]
-pub(super) struct Sharing {
+pub(in crate::game::client) struct Sharing {
     phase: Phase,
-    pub(super) active: Option<Arc<Shared>>,
+    pub(in crate::game::client) active: Option<Arc<Shared>>,
     pub(super) rules: Option<Arc<Rules>>,
     windows: VecDeque<Window>,
     last_window: Option<u64>,
@@ -309,9 +374,36 @@ impl Sharing {
         self.active.as_ref()?.package.as_deref()
     }
 
+    pub(super) fn is_mission(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|s| s.offer.mission.is_some())
+    }
+
+    pub(super) fn mission_offer(&self) -> Option<&glasnost_net::lobby::content::MissionOffer> {
+        self.active.as_ref()?.offer.mission.as_deref()
+    }
+
+    pub(super) fn verify_mission_against_rules(&self, i: &Install) -> Result<(), String> {
+        let Some(shared) = self.active.as_ref() else {
+            return Ok(());
+        };
+        let Some(mission) = shared.offer.mission.as_ref() else {
+            return Ok(());
+        };
+        let pkg = shared
+            .package
+            .as_deref()
+            .ok_or_else(|| CHANGED.to_owned())?;
+        let rules = self.rules(i);
+        super::super::campaign::verify_canonical_mission_offer(pkg, rules.as_ref(), mission)
+    }
+
     fn allows_mod_ais(&self) -> bool {
         self.active.as_ref().is_some_and(|s| {
-            s.package.is_some() && s.offer.resume.as_ref().is_none_or(|r| r.shared_scripts)
+            s.package.is_some()
+                && (s.offer.mission.is_some()
+                    || s.offer.resume.as_ref().is_none_or(|r| r.shared_scripts))
         })
     }
 
@@ -360,6 +452,9 @@ impl Sharing {
 
     fn accepts_selection(&self, map: &MapChoice, selected: bool) -> bool {
         let offer = self.active.as_ref().map(|s| &s.offer);
+        if let Some(mission) = offer.and_then(|o| o.mission.as_ref()) {
+            return !selected && mission.map == *map;
+        }
         if let Some(saved) = offer.and_then(|o| o.resume.as_ref()) {
             return saved.map == *map && saved.setup.option_layout_selected == selected;
         }
@@ -377,8 +472,14 @@ impl Sharing {
         if !self.accepts_selection(map, setup.option_layout_selected) {
             return false;
         }
-        // Saved setups are fixed and were checked against the ZIPs in Shared::new.
+        // Pinned campaign missions and saved setups are fixed and were checked
+        // against the ZIPs in Shared::new.
         if let Some(shared) = &self.active {
+            if let Some(mission) = &shared.offer.mission
+                && (mission.map != *map || mission.setup != *setup)
+            {
+                return false;
+            }
             if let Some(saved) = &shared.offer.resume {
                 return saved.setup == *setup;
             }
@@ -395,7 +496,20 @@ impl Sharing {
         validate_options(self.package(), &setup.mod_options, None, false).is_ok()
     }
 
-    pub(super) fn index(&self, i: &Install, map: &MapChoice, selected: bool) -> Option<usize> {
+    pub(in crate::game::client) fn index(
+        &self,
+        i: &Install,
+        map: &MapChoice,
+        selected: bool,
+    ) -> Option<usize> {
+        if let Some(shared) = self.active.as_ref()
+            && let Some(mission) = shared.offer.mission.as_ref()
+        {
+            if selected || shared.mission_map.is_none() || *map != mission.map {
+                return None;
+            }
+            return Some(i.maps.len());
+        }
         if selected {
             let last = self.extras().last()?;
             return (last == map && self.active.as_ref()?.generated.is_some())
@@ -433,6 +547,9 @@ impl Sharing {
         hash: &str,
         label: &str,
     ) -> bool {
+        if self.is_mission() {
+            return false;
+        }
         let canon = crate::game::recording::map_label(label.to_owned());
         // The generated layout is a separate choice, never a packaged map.
         // An unselected copy is also absent when reopening the recording.
@@ -473,6 +590,11 @@ impl Sharing {
     }
 
     pub(super) fn choice(&self, i: &Install, index: usize) -> Option<MapChoice> {
+        if let Some(shared) = self.active.as_ref()
+            && let Some(mission) = shared.offer.mission.as_ref()
+        {
+            return (index == i.maps.len()).then(|| mission.map.clone());
+        }
         if let Some((_, entry)) = i.maps.get(index) {
             Some(MapChoice {
                 hash: i.map_hashes.get(index)?.clone(),
@@ -485,6 +607,11 @@ impl Sharing {
     }
 
     pub(super) fn source(&self, i: &Install, index: usize) -> Option<MapSource> {
+        if self.is_mission() {
+            return (index == i.maps.len())
+                .then(|| self.active.as_ref()?.source(0))
+                .flatten();
+        }
         if let Some((listing, _)) = i.maps.get(index) {
             Some(listing.file.into())
         } else {
@@ -493,6 +620,14 @@ impl Sharing {
     }
 
     pub(super) fn map_origin(&self, i: &Install, index: usize) -> crate::game::session::MapOrigin {
+        if let Some(shared) = self.active.as_ref()
+            && let Some((owner_index, map_index, _)) = shared.mission_map
+        {
+            return crate::game::session::MapOrigin::MissionPackaged {
+                owner_index,
+                map_index,
+            };
+        }
         if index < i.maps.len() {
             return crate::game::session::MapOrigin::Installed { row: index };
         }
@@ -514,6 +649,11 @@ impl Sharing {
         i: &Install,
         index: usize,
     ) -> Option<glasnost_mapgen::BiomeSlug> {
+        if let Some(shared) = self.active.as_ref()
+            && let Some((_, _, ref local_map)) = shared.mission_map
+        {
+            return local_map.biome.clone();
+        }
         if index < i.maps.len() {
             return None;
         }
@@ -663,10 +803,12 @@ impl Client {
     }
 
     pub(in crate::game::client) fn room_has_programs(&self) -> bool {
-        self.net
-            .as_ref()
-            .and_then(|n| n.sharing.package())
-            .is_some_and(|p| p.ai.is_some() || !p.ais.is_empty() || !p.scripts.is_empty())
+        self.net.as_ref().is_some_and(|n| {
+            n.sharing.is_mission()
+                || n.sharing
+                    .package()
+                    .is_some_and(|p| p.ai.is_some() || !p.ais.is_empty() || !p.scripts.is_empty())
+        })
     }
 
     pub(in crate::game::client) fn room_files(
@@ -728,7 +870,8 @@ impl Client {
     }
 
     pub(super) fn host_choice(&mut self, intent: Intent) {
-        if self.files.host.is_none()
+        if self.campaign.pending_coop_host.is_none()
+            && self.files.host.is_none()
             && shared_descriptions(self.active_mod()).next().is_none()
             && self.generation.selected.is_none()
         {
@@ -739,6 +882,9 @@ impl Client {
     }
 
     fn share_selection(&self, with_layout: bool) -> Result<Arc<Shared>, String> {
+        if let Some(mission_host) = &self.campaign.pending_coop_host {
+            return Ok(mission_host.shared.clone());
+        }
         if let Some(host) = &self.files.host {
             return Ok(host.shared.clone());
         }
@@ -794,7 +940,11 @@ impl Client {
                     Ok(s) => self.open_room(intent, Some(s)),
                     Err(why) => self.net_status = (mod_package::diagnostic(&why), true),
                 },
-                NetHit::Private if self.files.host.is_none() => self.net_open(intent),
+                NetHit::Private
+                    if self.files.host.is_none() && self.campaign.pending_coop_host.is_none() =>
+                {
+                    self.net_open(intent)
+                }
                 _ => {}
             }
             return;
@@ -902,6 +1052,9 @@ impl Client {
             _ => return Err(CHANGED.into()),
         }
         let i = self.install.as_ref().ok_or("Load a game folder first.")?;
+        if n.sharing.is_mission() {
+            n.sharing.verify_mission_against_rules(i)?;
+        }
         if !n
             .sharing
             .accepts_selection(&info.map, info.option_layout_selected)
@@ -913,12 +1066,19 @@ impl Client {
             .index(i, &info.map, info.option_layout_selected)
             .and_then(|index| n.sharing.choice(i, index))
             .filter(|m| m.starts == info.map.starts);
-        if local.is_none() && (info.option_layout_selected || n.sharing.has_binding()) {
+        if local.is_none()
+            && (info.option_layout_selected || n.sharing.has_binding() || n.sharing.is_mission())
+        {
             return Err("The selected map is unavailable. Check the game folder.".into());
         }
         let rules_hash = n.sharing.hash(i).to_owned();
         let content = n.sharing.id();
         let code = info.code;
+        let is_mission = n.sharing.is_mission();
+        let mission_meta = match rejoin.as_ref() {
+            Some(r) if is_mission => Some(self.mission_rejoin_metadata(&r.code, r.slot)),
+            _ => None,
+        };
         let message = if let Some(r) = rejoin {
             // The same mod can resolve differently on another base. Give
             // the player a chance to correct it without losing the ticket.
@@ -935,6 +1095,7 @@ impl Client {
                 ticket: r.ticket,
                 build: self.build.clone(),
                 rules_hash,
+                mission: mission_meta,
             }
         } else {
             let map_hash = local.map_or_else(|| "-".into(), |m| m.hash);
@@ -948,8 +1109,10 @@ impl Client {
                 map_hash,
             }
         };
-        n.sharing.phase = Phase::Sent { code, since: now };
-        n.send(&message);
+        if let Some(n) = self.net.as_mut() {
+            n.sharing.phase = Phase::Sent { code, since: now };
+            n.send(&message);
+        }
         Ok(())
     }
 
@@ -1136,6 +1299,13 @@ impl Client {
                 .map(ModSet::ai_names)
                 .unwrap_or_default()
         };
+        if let Some(mission) = shared.offer.mission.as_ref()
+            && let Some(pkg) = shared.package.as_deref()
+            && let Err(why) =
+                super::super::campaign::verify_canonical_mission_offer(pkg, &i.setup, mission)
+        {
+            return self.shared_files_error(why);
+        }
         n.sharing.rules = Some(Rules::new(*i));
         self.refresh_content(code, shared);
     }
@@ -1168,7 +1338,11 @@ impl Client {
         }
         b.check_saved_setup(&s.play.game.replay().setup, shared.saved.is_some())
             .map_err(|field| format!("The loaded game's {field} differs from the room."))?;
-        if shared
+        if let Some(mission) = shared.offer.mission.as_ref() {
+            if s.play.game.mission_key() != Some(&mission.key) {
+                return Err(CHANGED.into());
+            }
+        } else if shared
             .offer
             .resume
             .as_ref()
@@ -1230,14 +1404,28 @@ impl Client {
     }
 
     pub(in crate::game::client) fn content_dialog(&self) -> Option<Dialog> {
-        let (mods, layout, stage, saved) = if self.share_host.is_some() && self.files.host.is_some()
+        let (mods, layout, stage, saved, mission, pkg) = if self.share_host.is_some()
+            && let Some(mission_host) = &self.campaign.pending_coop_host
         {
-            let offer = &self.files.host.as_ref()?.shared.offer;
+            let offer = &mission_host.shared.offer;
+            (
+                offer.mods.clone(),
+                0,
+                Stage::Host,
+                None,
+                offer.mission.as_deref(),
+                mission_host.shared.package.as_deref(),
+            )
+        } else if self.share_host.is_some() && self.files.host.is_some() {
+            let shared = &self.files.host.as_ref()?.shared;
+            let offer = &shared.offer;
             (
                 offer.mods.clone(),
                 offer.layout.map_or(0, |m| m.len),
                 Stage::Host,
                 offer.resume.as_deref(),
+                offer.mission.as_deref(),
+                shared.package.as_deref(),
             )
         } else if self.share_host.is_some() {
             let mods = shared_descriptions(self.active_mod()).collect();
@@ -1246,19 +1434,56 @@ impl Client {
                 .selected
                 .as_ref()
                 .map_or(0, |p| p.map.bytes.len() as u32);
-            (mods, layout, Stage::Host, None)
+            (mods, layout, Stage::Host, None, None, None)
         } else {
             let (offer, stage) = self.room_offer()?;
+            let pkg = self
+                .net
+                .as_ref()
+                .and_then(|n| n.sharing.active.as_ref())
+                .and_then(|a| a.package.as_deref());
             (
                 offer.mods.clone(),
                 offer.layout.map_or(0, |m| m.len),
                 stage,
                 offer.resume.as_deref(),
+                offer.mission.as_deref(),
+                pkg,
             )
         };
+        let mission_summary = mission.map(|m| {
+            let players = m
+                .setup
+                .players()
+                .filter(|(_, s)| s.kind == glasnost_ui::setup::SlotKind::Human)
+                .count();
+            if let Some(ac) = pkg.and_then(|p| p.campaign_by_owner(&m.key.owner_id))
+                && let Some(cm) = ac.campaign.mission(&m.key.mission_id)
+            {
+                let camp_title = ac
+                    .campaign
+                    .localize(None, &ac.campaign.title)
+                    .unwrap_or(&m.key.owner_id);
+                let mission_title = ac
+                    .campaign
+                    .localize(None, &cm.title)
+                    .unwrap_or(&m.key.mission_id);
+                format!(
+                    "Co-op mission: {camp_title} - {mission_title} ({players}P, map: {})",
+                    m.map.label
+                )
+            } else {
+                format!(
+                    "Co-op mission: {} v{} / {} ({players}P, map: {})",
+                    m.key.owner_id, m.key.owner_version, m.key.mission_id, m.map.label
+                )
+            }
+        });
         Some(Dialog {
             has_options: self.share_host.is_some()
+                && self.campaign.pending_coop_host.is_none()
                 && saved.is_none()
+                && mission.is_none()
                 && self.active_mod().is_some_and(|p| !p.options().is_empty()),
             saved: saved.map(|s| glasnost_ui::netmenu::share::SavedGame {
                 map: s.map.label.clone(),
@@ -1267,6 +1492,7 @@ impl Client {
                 local_rules: s.local_rules,
                 scripts: s.shared_scripts,
             }),
+            mission_summary,
             mods: mods
                 .into_iter()
                 .map(|m| ShareMod {
@@ -1377,6 +1603,7 @@ fn sharing_strips_mod_ais_when_resumed_room_disables_shared_scripts() {
             package: Some(set.clone()),
             generated: None,
             maps: Vec::new(),
+            mission_map: None,
         })),
         ..Sharing::default()
     };
@@ -1406,6 +1633,7 @@ fn sharing_strips_mod_ais_when_resumed_room_disables_shared_scripts() {
         package: Some(set),
         generated: None,
         maps: Vec::new(),
+        mission_map: None,
     }));
     assert!(sharing.shown(&fallback, false).mod_ais.is_empty());
 }

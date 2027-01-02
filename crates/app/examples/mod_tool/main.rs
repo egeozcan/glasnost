@@ -53,8 +53,8 @@ mod native {
     use std::path::Path;
 
     pub(super) const USAGE: &str = concat!(
-        "Use pack [--split-cosmetics] DIR NEW.zip, check MOD.zip [GAME_DIR [YOU CPU]] [--mod EXTRA.zip]... [--mod-dir DIR]... [--ticks N] [--seed N], ",
-        "explain FIELD MOD.zip GAME_DIR [--mod EXTRA.zip]... [--mod-dir DIR]... or map GAME_DIR SCRIPT.lua NEW.map PLAYERS SIZE temperate|snow SEED. ",
+        "Use pack [--split-cosmetics] DIR NEW.zip, check MOD.zip [GAME_DIR [YOU CPU]] [--mod EXTRA.zip]... [--mod-dir DIR]... [--ticks N] [--seed N] [--missions-only], ",
+        "explain FIELD MOD.zip GAME_DIR [--mod EXTRA.zip]... [--mod-dir DIR]... [--missions-only] or map GAME_DIR SCRIPT.lua NEW.map PLAYERS SIZE temperate|snow SEED. ",
         "For check and explain, the first input can use --mod or --mod-dir and the folder can use --game-dir. ",
         "Skirmishes default to --ticks 90 --seed 193."
     );

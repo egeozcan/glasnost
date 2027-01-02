@@ -82,14 +82,18 @@ impl Client {
             }
             SettingsHit::Reset => {
                 // The relay address, a game to rejoin, the map picker's
-                // search and filters, catalog feeds and mod choices (kept from
-                // their own screens) are not preferences to reset.
+                // search and filters, catalog feeds, mod choices, local
+                // campaign progress and any detached mission interruption
+                // record (kept from their own screens) are not preferences
+                // to reset (`#631` R6 P2.2).
                 let relay = std::mem::take(&mut self.settings.relay);
                 let rejoin = self.settings.rejoin.take();
                 let maps = std::mem::take(&mut self.settings.maps);
                 let catalog_feeds = std::mem::take(&mut self.settings.catalog_feeds);
                 let catalog_active = std::mem::take(&mut self.settings.catalog_active);
                 let mod_options = std::mem::take(&mut self.settings.mod_options);
+                let campaign_progress = std::mem::take(&mut self.settings.campaign_progress);
+                let rejoin_mission = self.settings.rejoin_mission.take();
                 self.settings = Settings {
                     relay,
                     rejoin,
@@ -97,6 +101,8 @@ impl Client {
                     catalog_feeds,
                     catalog_active,
                     mod_options,
+                    campaign_progress,
+                    rejoin_mission,
                     ..Settings::default()
                 };
                 self.settings_changed();

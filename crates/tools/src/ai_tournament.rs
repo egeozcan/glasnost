@@ -43,7 +43,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use glasnost_ai::fixture;
-use glasnost_ai::game::Game;
+use glasnost_ai::game::{Game, MISSION_TAG, MissionOutcome};
 use glasnost_ai::lua::{self, Program};
 use glasnost_ai::scripts;
 use glasnost_app::game::mod_package::{ModInput, ModSet, load_mod_set};
@@ -51,8 +51,11 @@ use glasnost_map::Map;
 use glasnost_map::terrain::TileCatalogue;
 use glasnost_sim::econ::setup::{self, Player, Settings};
 use glasnost_sim::econ::{TypeRef, production, victory};
+use glasnost_sim::mission::MissionKey;
 use glasnost_sim::rules::{Kind, SimRules};
+use glasnost_sim::save::Replay;
 use glasnost_sim::world::{AiDifficulty, AiSeat, HouseId, World};
+use sha2::{Digest, Sha256};
 
 /// The usage line.
 pub const USAGE: &str = "ai-tournament [game=fixture|install] [entrants=default:easy,default:normal,default:hard] [lua=FILE] [mod=ZIP | --mod ZIP | --mod-dir DIR]... [seeds=1-2] [maps=0|NAME] [sides=A,B] [units=0] [ticks=27000] [threads=2] [out=DIR]";
@@ -717,6 +720,323 @@ pub fn replay_with_lua(
     replay_with_mods(bytes, dir, program, None)
 }
 
+fn base_rules_hash(rules_hash: &str) -> &str {
+    let base = rules_hash
+        .rsplit_once(":gameplay:")
+        .map_or(rules_hash, |(id, _)| id);
+    let base = base.rsplit_once(MISSION_TAG).map_or(base, |(id, _)| id);
+    let base = base
+        .rsplit_once(":mod-options-v1:")
+        .map_or(base, |(id, _)| id);
+    let base = base.rsplit_once(":lua:").map_or(base, |(id, _)| id);
+    base.rsplit_once(":luas:").map_or(base, |(id, _)| id)
+}
+
+fn format_mission_verdicts(game: &Game) -> String {
+    match game.outcome() {
+        Some(outcome) => {
+            if outcome.results.is_empty() {
+                "no houses".into()
+            } else {
+                outcome
+                    .results
+                    .iter()
+                    .map(|(h, v)| {
+                        let label = match v {
+                            victory::Verdict::Win => "Win",
+                            victory::Verdict::Loss => "Loss",
+                        };
+                        format!("house {}: {label}", h.0)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        }
+        None => "unfinished".into(),
+    }
+}
+
+type LoadedMissionGround = (
+    Arc<SimRules>,
+    Map,
+    Arc<TileCatalogue>,
+    Vec<String>,
+    glasnost_ui::setup::SetupRules,
+);
+
+fn load_mission_install_ground(
+    dir: &std::path::Path,
+    mods: &ModSet,
+    key: &MissionKey,
+    rep_map: &str,
+    expected_rules_hash: &str,
+) -> Result<LoadedMissionGround, String> {
+    let raw_map_bytes = mods
+        .mission_map_bytes(&key.owner_id, &key.map_name)
+        .ok_or_else(|| {
+            format!(
+                "campaign '{}' map '{}' is missing from the owner ZIP",
+                key.owner_id, key.map_name
+            )
+        })?;
+    if Sha256::digest(raw_map_bytes).as_slice() != key.map_sha256.as_slice() {
+        return Err(format!(
+            "campaign '{}' map '{}' SHA-256 does not match this mission replay",
+            key.owner_id, key.map_name
+        ));
+    }
+    let map_bytes = raw_map_bytes.to_vec();
+    let origin = format!("Mod {}", key.map_name);
+    let actual_map_hash = glasnost_net::start::content_hash(&map_bytes);
+    if rep_map != actual_map_hash && rep_map != origin && rep_map != key.map_name {
+        return Err(format!(
+            "mission replay map {rep_map:?} does not match owner map {:?} ({actual_map_hash})",
+            key.map_name
+        ));
+    }
+    pollster::block_on(async {
+        let mut vfs = crate::local_lane::mount(dir)
+            .await
+            .map_err(|e| format!("could not read the install ({:?})", e.kind()))?;
+        let base = glasnost_convert::import(
+            &mut vfs,
+            &glasnost_convert::ImportOptions {
+                diagnostics: false,
+                ..Default::default()
+            },
+        )
+        .await;
+        let base_resolved = glasnost_app::game::RuleFiles::default()
+            .resolve_menu(
+                (base.tree, base.provenance),
+                glasnost_rules::layers::Layers::REFERENCE,
+                glasnost_rules::ResolveOptions {
+                    render_rules_hash: false,
+                },
+            )
+            .map_err(|e| format!("the base rules did not resolve: {e}"))?;
+        let base_sim = SimRules::new(&base_resolved.ruleset, &base_resolved.sim_rules_hash);
+        let base_countries =
+            glasnost_app::game::install::offered_countries(&base_resolved.ruleset, &base_sim);
+        mods.check_target(glasnost_mapgen::Pack::from_countries(&base_countries))?;
+
+        let layers = glasnost_rules::layers::Layers::PLAY_FIXES;
+        let loaded = glasnost_convert::game::load_with_rules(
+            &mut vfs,
+            map_bytes,
+            origin,
+            layers,
+            glasnost_convert::game::LoadOptions::default(),
+            mods.rules(),
+        )
+        .await;
+        let inputs = loaded.inputs;
+        let resolved = inputs
+            .resolved
+            .map_err(|e| format!("mission map '{}' rules did not resolve: {e}", key.map_name))?;
+        let tiles = inputs
+            .tiles
+            .ok_or("mission map's theater has no tile catalogue in the install")?;
+        let rules = SimRules::new(&resolved.ruleset, &resolved.sim_rules_hash);
+        if rules.hash != expected_rules_hash {
+            return Err(format!(
+                "the install's rules for mission map '{}' hash to {} ({}), the replay expects {expected_rules_hash}",
+                key.map_name,
+                rules.hash,
+                layers.describe()
+            ));
+        }
+        let offered = glasnost_app::game::install::offered_countries(&resolved.ruleset, &rules);
+        let mut setup_rules = glasnost_app::game::install::setup_rules(&resolved.ruleset, &rules);
+        setup_rules.mod_ais = mods.ais().into_iter().map(|(n, _)| n.to_owned()).collect();
+        Ok((
+            Arc::new(rules),
+            inputs.map,
+            Arc::new(tiles),
+            offered,
+            setup_rules,
+        ))
+    })
+}
+
+fn replay_mission_with_mods(
+    rep: &Replay,
+    key: &MissionKey,
+    dir: Option<&str>,
+    program: Option<&Program>,
+    mods: Option<&ModSet>,
+) -> Result<String, String> {
+    key.validate()?;
+    if program.is_some() {
+        return Err("Campaign mission replays do not allow a loose lua=FILE override.".into());
+    }
+    let Some(mods) = mods else {
+        return Err(
+            "This replay is a campaign mission. Supply the exact ordered mod ZIPs with --mod ZIP or --mod-dir DIR."
+                .into(),
+        );
+    };
+    if mods.shared_inputs_digest() != key.shared_inputs_digest {
+        return Err(
+            "The supplied mods do not match the mission replay's exact ordered shared ZIP digest."
+                .into(),
+        );
+    }
+    let Some(active) = mods.campaign_by_owner(&key.owner_id) else {
+        return Err(format!(
+            "Campaign owner '{}' required by this mission replay is not in the supplied mods.",
+            key.owner_id
+        ));
+    };
+    if active.campaign.owner_version() != key.owner_version
+        || active.package.zip_sha256() != key.owner_zip_sha256
+    {
+        return Err(format!(
+            "Campaign owner '{}' version or ZIP digest does not match this mission replay.",
+            key.owner_id
+        ));
+    }
+    let Some(mission) = active.campaign.mission(&key.mission_id) else {
+        return Err(format!(
+            "Campaign '{}' does not declare mission '{}'.",
+            key.owner_id, key.mission_id
+        ));
+    };
+    if mission.map != key.map_name {
+        return Err(format!(
+            "Campaign '{}' mission '{}' map '{}' disagrees with replay map '{}'.",
+            key.owner_id, key.mission_id, mission.map, key.map_name
+        ));
+    }
+    let Some((_, map_meta)) = mods.mission_map_meta(&key.owner_id, &key.map_name) else {
+        return Err(format!(
+            "Campaign '{}' map '{}' is missing from the owner ZIP.",
+            key.owner_id, key.map_name
+        ));
+    };
+    if map_meta.sha256() != key.map_sha256 {
+        return Err(format!(
+            "Campaign '{}' map '{}' SHA-256 does not match this mission replay.",
+            key.owner_id, key.map_name
+        ));
+    }
+    let is_coop = mission.mode == glasnost_app::game::mod_package::campaign::CampaignMode::Coop;
+    if rep.setup.skirmish.network != is_coop {
+        return Err(
+            "Campaign mission replay network mode disagrees with the mission's solo/co-op mode."
+                .into(),
+        );
+    }
+
+    let expected_base = base_rules_hash(&rep.rules_hash);
+    let (rules, map, tiles, offered_countries, setup_rules) = if expected_base
+        == fixture::rules().hash
+    {
+        let rules = fixture::rules();
+        let offered: Vec<String> = rules
+            .country_names
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| rules.countries.get(*i).is_some_and(|c| !c.passive))
+            .map(|(_, n)| n.clone())
+            .collect();
+        let mut setup_rules = glasnost_app::game::install::setup_rules(&fixture::ruleset(), &rules);
+        setup_rules.countries = offered.clone();
+        setup_rules.mod_ais = mods.ais().into_iter().map(|(n, _)| n.to_owned()).collect();
+        let ground = fixture_grounds()
+            .into_iter()
+            .find(|g| g.name == rep.map)
+            .ok_or_else(|| format!("unknown synthetic ground {:?} for mission replay", rep.map))?;
+        (rules, ground.map, ground.tiles, offered, setup_rules)
+    } else {
+        let Some(dir) = dir else {
+            return Err(format!(
+                "the mission replay was played on mod map {:?}: set GLASNOST_GAME_DIR to the install",
+                key.map_name
+            ));
+        };
+        load_mission_install_ground(
+            std::path::Path::new(dir),
+            mods,
+            key,
+            &rep.map,
+            expected_base,
+        )?
+    };
+
+    let (opening, meta, built_key) =
+        mods.build_mission_opening(&key.owner_id, &key.mission_id, &rules, &offered_countries)?;
+    if built_key != *key {
+        return Err("Verified mission opening key disagrees with the mission replay's key.".into());
+    }
+    let rebuilt = crate::desync::build_canonical_mission_setup(
+        mods,
+        mission,
+        map_meta.starts(),
+        &setup_rules,
+        &rules,
+        rep.setup.seed,
+        rep.mod_options.clone(),
+    )?;
+    if rebuilt != rep.setup {
+        return Err("Mission replay setup disagrees with the canonical mission setup.".into());
+    }
+    let launch = mods.launch_programs_for_mission(&key.owner_id, &key.mission_id, &meta)?;
+    if launch.scripts.len() != 1 {
+        return Err(
+            "Campaign mission launch did not resolve to a single mission controller.".into(),
+        );
+    }
+    let has_default_lua = rep
+        .setup
+        .houses
+        .iter()
+        .enumerate()
+        .any(|(i, h)| h.ai && rep.setup.ai_seat(i).script == lua::ID);
+    let has_named_lua = rep
+        .setup
+        .houses
+        .iter()
+        .enumerate()
+        .any(|(i, h)| h.ai && scripts::mod_ai_index(rep.setup.ai_seat(i).script).is_some());
+    let default_ai = mods.ai().filter(|_| has_default_lua);
+    let named_ais = if has_named_lua {
+        mods.ai_programs()
+    } else {
+        Vec::new()
+    };
+
+    let game = Game::run_mission_replay(
+        rep,
+        rules,
+        &map,
+        tiles,
+        key.clone(),
+        &opening,
+        default_ai,
+        &named_ais,
+        &launch.scripts[0],
+        |_| {},
+    )
+    .map_err(|e| e.to_string())?;
+    let summary = match game.mission_outcome_summary() {
+        Some(MissionOutcome::Success) => "success",
+        Some(MissionOutcome::Failure) => "failure",
+        Some(MissionOutcome::Draw) => "draw",
+        None => "in-progress",
+    };
+    let verdicts = format_mission_verdicts(&game);
+    let ticks = glasnost_sim::tick::ticks_run(&game.world);
+    let hash = game.state_hash();
+    Ok(format!(
+        "mission {}/{} seed {}: {summary} ({verdicts}) at tick {ticks}, hash {}\nstate hash {hash}\n",
+        key.owner_id,
+        key.mission_id,
+        rep.setup.seed,
+        &hash[..16],
+    ))
+}
+
 /// Play a local tournament replay with an optional explicit Lua strategy and/or
 /// a composed [`ModSet`] (rules, default/named mod AIs, gameplay scripts, and
 /// packaged mod maps).
@@ -726,8 +1046,11 @@ pub fn replay_with_mods(
     program: Option<&Program>,
     mods: Option<&ModSet>,
 ) -> Result<String, String> {
-    let rep = glasnost_sim::save::Replay::from_bytes(bytes).map_err(|e| e.to_string())?;
+    let rep = Replay::from_bytes(bytes).map_err(|e| e.to_string())?;
     crate::headless::check_replay_options(&rep, mods)?;
+    if let Some(key) = rep.mission.as_ref() {
+        return replay_mission_with_mods(&rep, key, dir, program, mods);
+    }
     let mod_scripts = mods.map(ModSet::scripts).unwrap_or(&[]);
     if glasnost_ai::gameplay::required_by(&rep) && mod_scripts.is_empty() {
         crate::headless::check_replay_scripts(&rep)?;

@@ -258,7 +258,17 @@ impl Interrupted {
             return None;
         }
         let mut hash = Sha256::new();
-        hash.update(postcard::to_allocvec(&(r.version, &r.map, &r.rules_hash, &r.setup)).ok()?);
+        hash.update(
+            postcard::to_allocvec(&(
+                r.version,
+                &r.map,
+                &r.rules_hash,
+                &r.setup,
+                &r.mod_options,
+                &r.mission,
+            ))
+            .ok()?,
+        );
         // Keep the temporary buffer small even for hours of commands.
         for batch in r.orders.get(..last.orders)?.chunks(1024) {
             hash.update(postcard::to_allocvec(batch).ok()?);
@@ -618,8 +628,11 @@ impl Ring {
         let replay = g.replay();
         // A reloaded game may already have pending orders at the start
         // of this report. Reattach the exact prefix only on request.
+        // Campaign missions store private `GMCP` compact checkpoints, so always
+        // materialize a full validated campaign save via `restore` + `save`
+        // even at prefix zero (`#631` R5 P2).
         let from = s.orders;
-        let snapshot = if from == 0 {
+        let snapshot = if from == 0 && g.mission_key().is_none() {
             s.plain()?.to_vec()
         } else {
             s.restore(g, replay)?.save()

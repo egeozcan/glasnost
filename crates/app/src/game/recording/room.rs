@@ -5,7 +5,7 @@
 use super::{Kind, MatchFile, Origin};
 use crate::game::mod_package::Work;
 use bytes::Bytes;
-use glasnost_net::lobby::content::{FileInfo, Offer, Resume};
+use glasnost_net::lobby::content::{FileInfo, MissionOffer, Offer, Resume};
 use std::sync::Arc;
 
 pub(in crate::game) struct SavedRoom {
@@ -20,6 +20,7 @@ impl SavedRoom {
         c.check_roster_options()?;
         c.check_layout(has_layout)?;
         if c.kind != Kind::Save
+            || c.raw_source
             || !c.journal.setup.skirmish.network
             || c.origin != Origin::Exact
             || !c.current_layout()
@@ -28,6 +29,16 @@ impl SavedRoom {
             || c.loose_rules && !c.mods.is_empty()
         {
             return Err("Only a verified multiplayer save can start a room.".into());
+        }
+        if c.requires_campaign()
+            && (!roster.shared_scripts
+                || c.loose_rules
+                || has_layout
+                || roster.setup.option_layout_selected)
+        {
+            return Err(
+                "Campaign saves require shared mission scripts and a packaged mission map.".into(),
+            );
         }
         // Keep space for lockstep history in a subsequent rejoin.
         if file
@@ -52,7 +63,35 @@ impl SavedRoom {
         }))
     }
 
+    fn describe_mission(file: &MatchFile) -> Result<Option<MissionOffer>, String> {
+        let c = &file.core;
+        let Some(key) = c.journal.mission.as_ref() else {
+            return Ok(None);
+        };
+        let roster = c.roster.as_ref().ok_or("Missing saved players.")?;
+        if c.raw_source
+            || c.origin != Origin::Exact
+            || !roster.shared_scripts
+            || c.loose_rules
+            || c.loose_ai
+            || file.layout.is_some()
+        {
+            return Err(
+                "Only a verified co-op campaign save with shared scripts can start a room.".into(),
+            );
+        }
+        Ok(Some(MissionOffer {
+            key: key.clone(),
+            map: c.map.clone(),
+            setup: roster.setup.clone(),
+        }))
+    }
+
     pub async fn host(mut file: MatchFile, work: &mut Work) -> Result<(Offer, Arc<Self>), String> {
+        if file.core.raw_source || file.core.origin != Origin::Exact {
+            return Err("Only a verified multiplayer save can start a room.".into());
+        }
+        let mission = Self::describe_mission(&file)?;
         let bytes: Bytes = file.encode(false, true)?.into();
         // Yield between encoding and the transport hashes in a browser.
         // Work also checks for cancellation between chunks of a long file.
@@ -62,8 +101,18 @@ impl SavedRoom {
             Some(m) => Some(work.file_info(m).await?),
             None => None,
         };
-        let offer = Offer::with_resume(file.core.mods.clone(), layout, Some(resume))
-            .ok_or("Check the original players, map and mod list before hosting.")?;
+        let offer = match mission {
+            Some(mission) => {
+                if layout.is_some() {
+                    return Err("Campaign saves cannot attach a generated map layout.".into());
+                }
+                Offer::with_mission_resume(file.core.mods.clone(), mission, resume).ok_or(
+                    "Check the campaign mission, players, map and mod list before hosting.",
+                )?
+            }
+            None => Offer::with_resume(file.core.mods.clone(), layout, Some(resume))
+                .ok_or("Check the original players, map and mod list before hosting.")?,
+        };
         file.layout = None;
         file.zips.clear();
         Ok((offer, Arc::new(Self { file, bytes })))
@@ -77,18 +126,18 @@ impl SavedRoom {
         work: &mut Work,
     ) -> Result<Arc<Self>, String> {
         let file = MatchFile::read_with_layout(bytes.clone(), work, offer.layout.is_some()).await?;
-        if file.core.mods != offer.mods
+        let expected_resume =
+            Self::describe(&file, work.file_info(&bytes).await?, offer.layout.is_some())?;
+        let expected_mission = Self::describe_mission(&file)?;
+        if file.core.raw_source
+            || file.core.mods != offer.mods
             || !file.warnings.is_empty()
             || file.layout.is_some()
             || !file.index.points().is_empty()
             || file.zips.iter().any(Option::is_some)
             || offer.layout_binding.is_some()
-            || offer.resume.as_ref()
-                != Some(&Self::describe(
-                    &file,
-                    work.file_info(&bytes).await?,
-                    offer.layout.is_some(),
-                )?)
+            || offer.resume.as_ref() != Some(&expected_resume)
+            || offer.mission.as_deref() != expected_mission.as_ref()
         {
             return Err("The received save differs from the accepted match.".into());
         }

@@ -10,15 +10,48 @@ use std::sync::{Arc, Weak};
 use super::{Client, Hosted, LabelProvenance, OpenAs, Review};
 use crate::game::{
     RuleFiles,
-    client::{load_voices, net::Shared},
+    client::{
+        campaign::{MissionStartPlan, build_mission_hud_lookup, build_mission_start_plan},
+        load_voices,
+        net::Shared,
+    },
     install::Install,
-    mod_package::{Content, ModPackage, Work, layer_presentation_content},
+    mod_package::{Content, ModPackage, PresentationContent, Work, layer_presentation_content},
     recording::{
         Dependencies, InputError, Inputs, Kind, MatchFile, Origin, Seek, View, map_label,
         validate_options,
     },
-    session::{CursorPaletteKeep, MapOrigin, MapSource, Session, content_hash},
+    session::{CursorPaletteKeep, MapOrigin, MapSource, MissionLaunch, Session, content_hash},
 };
+
+/// Asynchronous worker payload for starting a solo or co-op campaign mission
+/// via `Session::start_mission_with_content` (`#631`).
+pub(in crate::game::client) struct MissionStartJob {
+    pub ticket: u64,
+    pub net_start: bool,
+    pub plan: MissionStartPlan,
+    pub rule_files: RuleFiles,
+    pub presentation: PresentationContent,
+    pub file: MapSource,
+    pub lobby: glasnost_ui::setup::Lobby,
+    pub offered: Vec<String>,
+    pub seed: u32,
+    pub speech: SpeechCatalog,
+    pub local: Option<glasnost_sim::world::HouseId>,
+    pub cursor: CursorPaletteKeep,
+    pub palettes: Option<Box<glasnost_render::palette::PaletteState>>,
+    pub colour_blind: bool,
+    pub xbrz_upscale: bool,
+}
+
+/// Completed campaign mission session returned from the worker (`#631`).
+pub(in crate::game::client) struct MissionStarted {
+    pub ticket: u64,
+    pub net_start: bool,
+    pub plan: MissionStartPlan,
+    pub session: Box<Session>,
+    pub voices: SoundBank,
+}
 
 /// A private, cancellable file job. Only the mount has to be converted to
 /// shared handles on its way to the desktop worker.
@@ -27,36 +60,49 @@ pub struct MatchJob {
     pub(super) task: Task,
 }
 
+impl MatchJob {
+    pub(in crate::game::client) fn start_mission(lifetime: Weak<()>, job: MissionStartJob) -> Self {
+        Self {
+            ticket: lifetime,
+            task: Task::StartMission(Box::new(job)),
+        }
+    }
+}
+
 pub(super) enum Task {
     Read(Bytes),
     Locate(Bytes, bool),
     Encode(Box<MatchFile>, bool),
     Open(Box<Open>),
     Host(Box<Staged>),
+    StartMission(Box<MissionStartJob>),
 }
 
 /// A successful open is still staged until the client accepts this result.
 pub struct MatchResult {
-    pub(super) ticket: Weak<()>,
-    pub(super) result: Result<Finished, String>,
+    pub(in crate::game::client) ticket: Weak<()>,
+    pub(in crate::game::client) result: Result<Finished, String>,
 }
 
-pub(super) enum Finished {
+pub(in crate::game::client) enum Finished {
     Read(Arc<MatchFile>, Option<FileRef>),
     Located(Arc<ModPackage>, bool),
     SkipIncluded(usize, String),
     Encoded(String, Vec<u8>),
     Opened(Box<Staged>),
     Hosted(Box<Hosted>),
+    MissionStarted(Box<MissionStarted>),
+    MissionStartFailed(u64, bool, String),
 }
 
-pub(super) struct Staged {
+pub(in crate::game::client) struct Staged {
     pub session: Box<Session>,
     pub inputs: Inputs,
     pub voices: SoundBank,
     pub opening: OpenAs,
     pub rebuild: Option<Box<Seek>>,
     pub host_rules: Option<Arc<crate::game::client::net::Rules>>,
+    pub mission_plan: Option<MissionStartPlan>,
 }
 
 pub(super) struct Open {
@@ -64,6 +110,7 @@ pub(super) struct Open {
     opening: OpenAs,
     pack: Option<glasnost_mapgen::Pack>,
     target: glasnost_mapgen::Pack,
+    mission_locale: Option<String>,
     installed_candidates: Vec<(FileRef, String)>,
     legacy_map: Option<FileRef>,
     label_provenance: LabelProvenance,
@@ -88,6 +135,18 @@ impl Open {
         trial: bool,
     ) -> Self {
         let c = &review.file.core;
+        let mission_locale = c.journal.mission.as_ref().and_then(|key| {
+            let pkey = crate::settings::ProgressKey::new(
+                &key.owner_id,
+                &key.owner_version,
+                key.owner_zip_sha256,
+            )?;
+            client
+                .settings
+                .campaign_progress
+                .locale(&pkey)
+                .map(str::to_owned)
+        });
         let installed_candidates: Vec<(FileRef, String)> = i
             .maps
             .iter()
@@ -104,6 +163,7 @@ impl Open {
         Self {
             pack: client.active_pack(),
             target: client.generation.pack,
+            mission_locale,
             installed_candidates,
             legacy_map,
             label_provenance,
@@ -137,6 +197,22 @@ impl Open {
     async fn stage(self, mut vfs: Vfs, work: &mut Work) -> Result<Finished, String> {
         let file = &self.review.file;
         let core = &file.core;
+        // design: #631 R6 P1.1: Origin::Disputed and raw mission replays are strictly read-only.
+        match self.opening {
+            OpenAs::Load => {
+                if !core.origin.is_loadable() || core.raw_source {
+                    return Err(
+                        "This recording is read-only and cannot be loaded for live play.".into(),
+                    );
+                }
+            }
+            OpenAs::Host => {
+                if core.origin != Origin::Exact || core.raw_source {
+                    return Err("Only a verified multiplayer save can start a room.".into());
+                }
+            }
+            OpenAs::Watch => {}
+        }
         let mut inputs = match self
             .review
             .deps
@@ -148,8 +224,11 @@ impl Open {
             Err(InputError::Other(why)) => return Err(why),
         };
         // Preserve `file.core.map` verbatim (keeping hash sentinel intact for
-        // `LabelProvenance::FingerprintOnly`).
-        inputs.map = self.review.file.core.map.clone();
+        // `LabelProvenance::FingerprintOnly`), except for raw mission replays
+        // where `Dependencies::prepare` resolved the direct owner `MapChoice`.
+        if !(core.raw_source && core.requires_campaign()) {
+            inputs.map = self.review.file.core.map.clone();
+        }
         work.pause().await?;
         let package = inputs.package.as_deref();
         // Raw replays have no roster. Like local files, they need an
@@ -163,6 +242,12 @@ impl Open {
         let rules = package.map_or(&self.loose, |p| &p.rules);
         let options = *vfs.game_options();
         vfs.mount_startup(options).await;
+
+        // design: #631 R2: campaign mission recordings bypass fallback map/layer
+        // heuristics and resolve strictly from the verified owner ZIP.
+        if let Some(mission_key) = core.journal.mission.clone() {
+            return Box::pin(self.stage_mission(vfs, work, inputs, &mission_key)).await;
+        }
 
         // Canonical map row resolution BEFORE `supplied`, separating byte
         // availability (`MapSource`) from biome identity (`map_label`, `decline_ambiguous_biome`).
@@ -468,6 +553,243 @@ impl Open {
             opening: self.opening,
             rebuild,
             host_rules,
+            mission_plan: None,
+        })))
+    }
+
+    async fn stage_mission(
+        self,
+        mut vfs: Vfs,
+        work: &mut Work,
+        mut inputs: Inputs,
+        mission_key: &glasnost_sim::mission::MissionKey,
+    ) -> Result<Finished, String> {
+        let file = &self.review.file;
+        let core = &file.core;
+        let pkg = inputs.package.clone().ok_or_else(|| {
+            "Campaign mission recordings require the original mod ZIPs.".to_owned()
+        })?;
+        if pkg.shared_inputs_digest() != mission_key.shared_inputs_digest {
+            return Err("Staged campaign mod ZIPs disagree with the recorded input digest.".into());
+        }
+        let active = pkg
+            .campaign_by_owner(&mission_key.owner_id)
+            .ok_or_else(|| format!("Campaign owner '{}' is not present.", mission_key.owner_id))?;
+        let mission = active
+            .campaign
+            .mission(&mission_key.mission_id)
+            .ok_or_else(|| format!("Mission '{}' is not declared.", mission_key.mission_id))?;
+        let (map_index, local_map, map_meta) = pkg
+            .mission_map_with_meta(&mission_key.owner_id, &mission_key.map_name)
+            .ok_or_else(|| {
+                format!(
+                    "Mission map '{}' is missing in owner ZIP.",
+                    mission_key.map_name
+                )
+            })?;
+        if map_meta.sha256() != mission_key.map_sha256 || local_map.hash != core.journal.map {
+            return Err("Mission map digest disagrees with the recording.".into());
+        }
+        let is_coop = core.journal.setup.skirmish.network;
+        let plan = build_mission_start_plan(
+            pkg.clone(),
+            &mission_key.owner_id,
+            &mission_key.mission_id,
+            core.journal.mod_options.clone(),
+            self.mission_locale.as_deref(),
+            is_coop,
+            false,
+        )?;
+        if plan.key != *mission_key {
+            return Err("Reconstructed mission key disagrees with the recording.".into());
+        }
+
+        let (mut presentation, cosmetic_warnings) = layer_presentation_content(
+            Some(&pkg),
+            &self.local_cosmetics,
+            self.target,
+            self.vfx_quality,
+            false,
+        );
+        for w in cosmetic_warnings {
+            log::warn!("mission replay presentation cosmetic: {w}");
+        }
+        presentation.selected_biome = local_map.biome.clone();
+        presentation.map_label = Some(plan.map_label.clone());
+        presentation.decline_ambiguous_biome = false;
+
+        let subscribed = pkg.has_any_action_listener();
+        let mut menu = Box::pin(crate::game::install::prepare_with_listener(
+            &mut vfs,
+            &pkg.rules,
+            Some(subscribed),
+        ))
+        .await?;
+        crate::game::strings::apply_country_names(&mut menu.setup, pkg.strings.as_ref());
+        menu.setup.mod_ais = pkg.ai_names();
+        work.pause().await?;
+        let setup_rules = menu.setup.clone();
+        let offered_countries = setup_rules.countries.clone();
+
+        let mut room = None;
+        let host_rules = if self.opening == OpenAs::Host {
+            let roster = core.roster.as_ref().ok_or("Missing saved players.")?;
+            if !roster.shared_scripts {
+                return Err("Campaign saves require shared mission scripts.".into());
+            }
+            let lobby = crate::game::client::net::mission_room_lobby(
+                &roster.setup,
+                &setup_rules,
+                &core.map,
+            )?;
+            room = Some((lobby, offered_countries.clone()));
+            Some(crate::game::client::net::Rules::new(menu))
+        } else {
+            None
+        };
+
+        let make = |rules: &glasnost_sim::rules::SimRules| {
+            let (opening, meta, key) = pkg.build_mission_opening(
+                &mission_key.owner_id,
+                &mission_key.mission_id,
+                rules,
+                &offered_countries,
+            )?;
+            if opening != plan.opening || meta != plan.meta || key != plan.key {
+                return Err("Mission opening metadata disagrees with the recording.".into());
+            }
+            let original = &core.journal.setup;
+            if let Some((lobby, countries)) = &room {
+                let setup = glasnost_ui::setup::game_setup(
+                    lobby,
+                    rules,
+                    countries,
+                    original.seed,
+                    original.seed,
+                )
+                .map_err(|why| why.to_string())?;
+                if setup != *original {
+                    return Err(
+                        "The saved multiplayer seats or settings differ from the recording.".into(),
+                    );
+                }
+            }
+            // Reconstruct canonical GameSetup from the mission scenario using
+            // real resolved SetupRules (never copying untrusted setup fields
+            // from the recording) and require full exact equality.
+            let (pinned, map_choice) = crate::game::client::campaign::build_mission_setup(
+                &pkg,
+                &mission_key.owner_id,
+                &mission_key.mission_id,
+                &setup_rules,
+                core.journal.mod_options.clone(),
+            )?;
+            let lobby = if is_coop {
+                crate::game::client::net::mission_room_lobby(&pinned, &setup_rules, &map_choice)?
+            } else {
+                let entries = [glasnost_ui::setup::MapEntry {
+                    label: map_choice.label.clone(),
+                    starts: map_choice.starts,
+                }];
+                pinned.mission_lobby(&setup_rules, &entries)?
+            };
+            let mut rebuilt = glasnost_ui::setup::game_setup(
+                &lobby,
+                rules,
+                &offered_countries,
+                original.seed,
+                original.seed,
+            )
+            .map_err(|why| why.to_string())?;
+            rebuilt.bases = false;
+            if rebuilt != *original {
+                return Err("The reconstructed mission setup differs from this recording.".into());
+            }
+            Ok(rebuilt)
+        };
+
+        let art_slice = if !presentation.art.as_slice().is_empty() {
+            presentation.art.as_slice()
+        } else {
+            pkg.art.as_slice()
+        };
+        let hud_lookup =
+            build_mission_hud_lookup(active.campaign, mission, self.mission_locale.as_deref());
+        let launch = MissionLaunch {
+            opening: &plan.opening,
+            key: plan.key.clone(),
+            meta: &plan.meta,
+            programs: &plan.programs,
+            mod_options: plan.mod_options.clone(),
+            default_ai: plan.default_ai.as_ref(),
+            named_ais: &plan.named_ais,
+            hud_lookup: Some(hud_lookup),
+        };
+        let layers = if core.raw_source {
+            glasnost_rules::layers::Layers {
+                play_fixes: glasnost_ui::setup::FIXES_BY_DEFAULT,
+            }
+        } else {
+            core.layers
+        };
+        let mut session = Box::new(
+            Box::pin(Session::start_mission_with_content(
+                &mut vfs,
+                MapSource::Generated(local_map.bytes.clone()),
+                &make,
+                None,
+                &self.cursor,
+                self.palettes.map(|p| *p),
+                self.blind,
+                self.xbrz_upscale,
+                false,
+                layers,
+                Content {
+                    rules: &pkg.rules,
+                    art: art_slice,
+                    bind_base_sounds: true,
+                    presentation: Some(&presentation),
+                },
+                launch,
+            ))
+            .await?,
+        );
+        session.selected_map_label = Some(plan.map_label.clone());
+        session.selected_map_origin = Some(MapOrigin::MissionPackaged {
+            owner_index: active.owner_zip_index,
+            map_index,
+        });
+        work.check()?;
+        core.check_start(&session.play.game)?;
+        session.play.capture.refresh_start(&session.play.game);
+        inputs.loose_rules = false;
+        inputs.loose_ai = false;
+        if self.opening == OpenAs::Load && core.journal.setup.skirmish.network {
+            return Err("Host this multiplayer save or watch it as a replay.".into());
+        }
+        let mut rebuild = None;
+        if self.opening != OpenAs::Watch {
+            work.pause().await?;
+            if let Some(game) = file.restore(&session.play.game) {
+                session.restore_match(game, file.index.clone(), &core.view, core.speed);
+            } else {
+                rebuild = Some(Box::new(Seek::rebuild(&session.play.game, &core.journal)?));
+            }
+        }
+        let voices = if self.opening == OpenAs::Load {
+            load_voices(&mut vfs, &self.speech, &session).await
+        } else {
+            SoundBank::new()
+        };
+        let mission_plan = (self.opening == OpenAs::Load && !is_coop).then_some(plan);
+        Ok(Finished::Opened(Box::new(Staged {
+            session,
+            inputs,
+            voices,
+            opening: self.opening,
+            rebuild,
+            host_rules,
+            mission_plan,
         })))
     }
 }
@@ -522,12 +844,14 @@ impl MatchJob {
             Ok(match self.task {
                 Task::Read(bytes) => {
                     let mut file = MatchFile::read(bytes, &mut work).await?;
-                    let legacy =
-                        if file.core.origin == Origin::Unverified && file.core.formats.is_none() {
-                            legacy_map(&mut file, mount()?).await?
-                        } else {
-                            None
-                        };
+                    let legacy = if file.core.origin == Origin::Unverified
+                        && file.core.formats.is_none()
+                        && !file.core.requires_campaign()
+                    {
+                        legacy_map(&mut file, mount()?).await?
+                    } else {
+                        None
+                    };
                     Finished::Read(Arc::new(file), legacy)
                 }
                 Task::Locate(bytes, extra) => {
@@ -568,9 +892,85 @@ impl MatchJob {
                     Finished::Hosted(Box::new(Hosted { shared, rules }))
                 }
                 Task::Open(open) => Box::pin(open.stage(mount()?, &mut work)).await?,
+                Task::StartMission(job) => {
+                    let ticket = job.ticket;
+                    let net_start = job.net_start;
+                    match Box::pin(run_mission_start(*job, mount()?, &mut work)).await {
+                        Ok(started) => Finished::MissionStarted(Box::new(started)),
+                        Err(why) => Finished::MissionStartFailed(ticket, net_start, why),
+                    }
+                }
             })
         }
         .await;
         Box::new(MatchResult { ticket, result })
     }
+}
+
+async fn run_mission_start(
+    job: MissionStartJob,
+    mut vfs: Vfs,
+    work: &mut Work,
+) -> Result<MissionStarted, String> {
+    work.check()?;
+    let make = |rules: &glasnost_sim::rules::SimRules| {
+        let (opening, meta, key) = job.plan.package.build_mission_opening(
+            &job.plan.owner_id,
+            &job.plan.mission_id,
+            rules,
+            &job.offered,
+        )?;
+        if opening != job.plan.opening || meta != job.plan.meta || key != job.plan.key {
+            return Err("Mission opening metadata disagrees with the prepared launch plan.".into());
+        }
+        let mut setup =
+            glasnost_ui::setup::game_setup(&job.lobby, rules, &job.offered, job.seed, job.seed)
+                .map_err(|e| e.to_string())?;
+        setup.bases = false;
+        Ok(setup)
+    };
+    let art_slice = if !job.presentation.art.as_slice().is_empty() {
+        job.presentation.art.as_slice()
+    } else {
+        job.plan.package.art.as_slice()
+    };
+    let launch = MissionLaunch {
+        opening: &job.plan.opening,
+        key: job.plan.key.clone(),
+        meta: &job.plan.meta,
+        programs: &job.plan.programs,
+        mod_options: job.plan.mod_options.clone(),
+        default_ai: job.plan.default_ai.as_ref(),
+        named_ais: &job.plan.named_ais,
+        hud_lookup: Some(job.plan.hud_lookup.clone()),
+    };
+    let session = Box::pin(Session::start_mission_with_content(
+        &mut vfs,
+        job.file,
+        &make,
+        job.local,
+        &job.cursor,
+        job.palettes.map(|p| *p),
+        job.colour_blind,
+        job.xbrz_upscale,
+        false,
+        job.lobby.layers,
+        Content {
+            rules: &job.rule_files,
+            art: art_slice,
+            bind_base_sounds: false,
+            presentation: Some(&job.presentation),
+        },
+        launch,
+    ))
+    .await?;
+    work.check()?;
+    let voices = Box::pin(load_voices(&mut vfs, &job.speech, &session)).await;
+    Ok(MissionStarted {
+        ticket: job.ticket,
+        net_start: job.net_start,
+        plan: job.plan,
+        session: Box::new(session),
+        voices,
+    })
 }

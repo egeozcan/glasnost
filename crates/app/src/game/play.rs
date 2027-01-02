@@ -916,14 +916,42 @@ impl Play {
     }
 
     /// Takes the game's outcome, and once it is over fixes the displayed
-    /// scores (a no-op when they are fixed already).
+    /// scores (a no-op when they are fixed already, e.g. mission games
+    /// finalized inside `Game::step_inner`).
     pub fn follow_outcome(&mut self) {
         self.outcome = self.game.outcome();
         if let Some(o) = &self.outcome {
             let listed: Vec<HouseId> = o.results.iter().map(|r| r.0).collect();
-            // spec: S-0414 claims 19 and 23, S-0202 claim 16 (the displayed scores, once, after the simulation has stopped)
-            glasnost_sim::econ::stats::finish(&mut self.game.world, &listed);
+            let already_finished = listed.iter().any(|&h| {
+                glasnost_sim::econ::stats::of(&self.game.world, h)
+                    .shown
+                    .is_some()
+            });
+            if !already_finished {
+                // spec: S-0414 claims 19 and 23, S-0202 claim 16 (the displayed scores, once, after the simulation has stopped)
+                glasnost_sim::econ::stats::finish(&mut self.game.world, &listed);
+            }
         }
+    }
+
+    /// Authoritative mission identity when this play session is a campaign mission (`#631`).
+    pub fn mission_key(&self) -> Option<&glasnost_sim::mission::MissionKey> {
+        self.game.mission_key()
+    }
+
+    /// Canonical mission outcome classification once finished (`#631`).
+    pub fn mission_outcome(&self) -> Option<glasnost_ai::game::MissionOutcome> {
+        self.game.mission_outcome_summary()
+    }
+
+    /// Whether the campaign mission succeeded once finished (`#631`).
+    pub fn mission_succeeded(&self) -> Option<bool> {
+        self.game.mission_succeeded()
+    }
+
+    /// Whether the mission controller has recorded a fault (`#631`).
+    pub fn mission_controller_faulted(&self) -> bool {
+        self.game.mission_controller_faulted()
     }
 
     /// When the new owner of a changed building is the local player's house

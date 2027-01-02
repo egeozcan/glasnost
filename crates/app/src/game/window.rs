@@ -2566,6 +2566,11 @@ impl GpuDraw {
             }
             self.icon_pages_serial = Some(serial);
         }
+        // design: #631 R7 P2.1 / R8 P2.2: release cleared GPU textures (e.g.
+        // BRIEFING_IMAGE) before uploading any replacement images for this frame.
+        for &id in &images.cleared {
+            self.batch.remove_image(id);
+        }
         for (id, w, h, rgba) in &images.changed {
             self.batch.set_image(device, queue, *id, *w, *h, rgba);
         }

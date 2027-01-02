@@ -84,6 +84,25 @@ pub(super) fn room_lobby(
     Ok(lobby)
 }
 
+/// Mission-aware room lobby builder used identically for live co-op campaign
+/// launches and saved-room verification (`#631`).
+pub(super) fn mission_room_lobby(
+    setup: &Setup,
+    rules: &glasnost_ui::setup::SetupRules,
+    map: &MapChoice,
+) -> Result<glasnost_ui::setup::Lobby, String> {
+    let entries = [MapEntry {
+        label: map.label.clone(),
+        starts: map.starts,
+    }];
+    let mut lobby = setup
+        .mission_lobby(rules, &entries)
+        .map_err(|why| format!("The mission room setup cannot start here: {why}"))?;
+    lobby.settings.network = true;
+    lobby.dummy = false;
+    Ok(lobby)
+}
+
 /// One other person's pair, as [`Client::direct_stats`] gives it (N7).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairReport {
@@ -189,14 +208,14 @@ struct LayoutConfirmation {
 
 /// One room connection, including the lobby and the game it starts.
 pub(super) struct Net {
-    sharing: content::Sharing,
+    pub(super) sharing: content::Sharing,
     /// Identifies this connection while the final map is loading.
     lifetime: Arc<()>,
     link: Box<dyn Link>,
     /// The relay address the link went to (design: net (#516): the game
     /// kept for a rejoin names it, whatever the relay field says later).
     /// Browser rooms have no relay address or rejoin route.
-    relay: Option<String>,
+    pub(super) relay: Option<String>,
     pub(super) intent: Intent,
     /// The room, once in one.
     pub(super) room: Option<RoomView>,
@@ -221,7 +240,7 @@ pub(super) struct Net {
     /// The game's desync evidence, kept from the session's start.
     pub(super) evidence: Option<Evidence>,
     /// The first desync's tick, once one is noticed.
-    desynced: Option<u32>,
+    pub(super) desynced: Option<u32>,
     early: Vec<Vec<u8>>,
     /// The bytes in `early`.
     early_bytes: usize,
@@ -272,7 +291,7 @@ pub(super) struct Net {
 }
 
 impl Net {
-    fn new(link: Box<dyn Link>, relay: Option<String>, intent: Intent) -> Self {
+    pub(super) fn new(link: Box<dyn Link>, relay: Option<String>, intent: Intent) -> Self {
         Self {
             sharing: content::Sharing::default(),
             lifetime: Arc::new(()),
@@ -326,18 +345,20 @@ impl Net {
             info.bind_layout_selection(b.setup.option_layout_selected);
         }
         // prepare_room_game verified every idle slot against a saved human.
-        if self
-            .sharing
-            .active
-            .as_ref()
-            .is_some_and(|a| a.saved.is_some())
+        // Campaign mission rooms never permit Idle slots.
+        if b.mission.is_none()
+            && self
+                .sharing
+                .active
+                .as_ref()
+                .is_some_and(|a| a.saved.is_some())
         {
             info.slots.clone_from(&b.slots);
         }
         info
     }
 
-    fn send(&mut self, m: &ToRelay) {
+    pub(super) fn send(&mut self, m: &ToRelay) {
         self.link.send(lobby_wire::encode(m));
     }
 
@@ -683,6 +704,7 @@ impl Client {
                 self.net_leave();
                 self.netform.focus = None;
                 self.files.host = None;
+                self.campaign.pending_coop_host = None;
                 self.shell.screen = Screen::Menu;
                 self.dispatch_pending_startup();
             }
@@ -710,8 +732,18 @@ impl Client {
             self.rejoin_content = None;
             self.rejoin_index = None;
         }
+        let mut changed = false;
+        if r.is_none() {
+            self.campaign.in_memory_interruption = None;
+            if self.settings.rejoin_mission.take().is_some() {
+                changed = true;
+            }
+        }
         if self.settings.rejoin != r {
             self.settings.rejoin = r;
+            changed = true;
+        }
+        if changed {
             self.settings_changed();
         }
     }
@@ -768,8 +800,18 @@ impl Client {
                     setup.slots[1].kind = SlotKind::Human;
                 }
                 let resume = shared.as_ref().and_then(|s| s.offer.resume.as_deref());
+                let mission = shared.as_ref().and_then(|s| s.offer.mission.as_ref());
                 let package = shared.as_ref().and_then(|s| s.package.as_deref());
-                if let Some(save) = resume {
+                if let Some(m) = mission {
+                    if let Some(p) = package
+                        && let Err(why) =
+                            super::campaign::verify_canonical_mission_offer(p, rules, m)
+                    {
+                        self.net_error(why);
+                        return;
+                    }
+                    setup = m.setup.clone();
+                } else if let Some(save) = resume {
                     setup = save.setup.clone();
                 } else if let Some(p) = package {
                     setup.mod_options = self.settings.mod_options.resolve(p);
@@ -791,8 +833,9 @@ impl Client {
                         .map_or(&install.rules_hash, |r| &r.hash)
                         .clone(),
                     offered: Offered::from(rules),
-                    map: resume
-                        .map(|s| s.map.clone())
+                    map: mission
+                        .map(|m| m.map.clone())
+                        .or_else(|| resume.map(|s| s.map.clone()))
                         .or_else(|| shared.as_ref().and_then(|s| s.initial_map()))
                         .unwrap_or_else(|| MapChoice {
                             hash: hash.clone(),
@@ -815,6 +858,7 @@ impl Client {
                 ticket: r.ticket,
                 build: self.build.clone(),
                 rules_hash: install.rules_hash.clone(),
+                mission: None,
             }),
         };
         let mut net = if let Intent::Browser(role) = intent {
@@ -935,7 +979,11 @@ impl Client {
             && net.closed.is_none()
         {
             net.closed = Some(why.clone());
-            if matches!(self.shell.screen, Screen::Multiplayer | Screen::Room) {
+            if matches!(self.shell.screen, Screen::Multiplayer | Screen::Room)
+                || (self.shell.screen == Screen::Campaigns && self.campaign.guest_briefing)
+            {
+                self.campaign.guest_briefing = false;
+                self.clear_briefing_image();
                 self.net_error(format!("The connection closed: {why}"));
                 self.net_leave();
                 self.shell.screen = Screen::Multiplayer;
@@ -946,10 +994,23 @@ impl Client {
             } else {
                 why
             };
+            let end_pending =
+                matches!(self.shell.screen, Screen::End(_)) && self.campaign_terminal_pending();
             if lost {
                 return self.net_lost(&message);
             }
-            net.line(now_ms, "", &message, true);
+            // design: #631 R8 P2.1: browser-hosted co-op pending on Screen::End
+            // has no reconnect path; immediately transition to Unconfirmed.
+            if end_pending {
+                self.net = None;
+                self.fail_pending_campaign_end(format!(
+                    "Connection closed before confirmation: {message}"
+                ));
+                return;
+            }
+            if let Some(net) = self.net.as_mut() {
+                net.line(now_ms, "", &message, true);
+            }
         }
         if let Some(net) = self.net.as_mut() {
             net.pump_direct(now);
@@ -960,6 +1021,18 @@ impl Client {
         self.net_events(now_ms);
         self.net_serve(now_ms);
         if let Some(net) = self.net.as_mut() {
+            if let Some(ls) = net.lockstep.as_mut() {
+                let no_markers = ls.take_mission_no_markers();
+                for reply in no_markers {
+                    net.send(&ToRelay::MissionNoMarker {
+                        instance: reply.instance,
+                        slot: reply.slot,
+                        serve: reply.serve,
+                        kind: reply.kind,
+                        frame: reply.frame,
+                    });
+                }
+            }
             net.send_parts(now);
             net.flush(now);
         }
@@ -987,6 +1060,20 @@ impl Client {
         net.to_serve.remove(&slot);
         let who = net.slot_name(slot);
         let bytes = t.to_bytes();
+        if bytes.len() > rejoin::MAX_TRANSFER {
+            log::warn!(
+                "rejoin: cannot send {who} the game ({} bytes exceeds {} limit)",
+                bytes.len(),
+                rejoin::MAX_TRANSFER
+            );
+            net.line(
+                now_ms,
+                "",
+                &format!("Cannot send {who} the game: snapshot exceeds the transfer size limit."),
+                true,
+            );
+            return;
+        }
         log::info!("rejoin: sending {who} the game ({} bytes)", bytes.len());
         net.sent_bytes += bytes.len() as u64;
         let ps = rejoin::parts(&bytes);
@@ -1010,11 +1097,18 @@ impl Client {
     }
 
     /// Whether the link of a network game that still runs (or is being
-    /// rejoined) went: the person can rejoin it (N5).
-    fn lost_game(&self) -> bool {
+    /// rejoined, or is pending relay co-op campaign confirmation on `Screen::End`)
+    /// went: the person can rejoin it (N5 / `#631` R8 P2.1).
+    pub(super) fn lost_game(&self) -> bool {
         let in_game = match self.shell.screen {
             Screen::Game => true,
             Screen::Settings => self.settings_from_game,
+            Screen::End(_) => {
+                return self.campaign_terminal_pending()
+                    && self.net.as_ref().is_some_and(|n| {
+                        n.begin.is_some() && n.relay.is_some() && self.settings.rejoin.is_some()
+                    });
+            }
             _ => false,
         };
         in_game
@@ -1027,7 +1121,18 @@ impl Client {
     /// The network game is lost to this client for now (its link went, or
     /// a rejoin failed): back to the multiplayer screen, which offers
     /// **Reconnect** within the grace period (N5).
-    fn net_lost(&mut self, why: &str) {
+    pub(super) fn net_lost(&mut self, why: &str) {
+        self.freeze_mission_interruption();
+        self.net_lost_inner(why);
+    }
+
+    /// Reject a stale nonterminal donor transfer and close the catch-up
+    /// connection without altering or overwriting retained interruption evidence.
+    fn net_lost_preserve_interruption(&mut self, why: &str) {
+        self.net_lost_inner(why);
+    }
+
+    fn net_lost_inner(&mut self, why: &str) {
         // A failed rejoin has used some of the grace period already.
         let grace_s = self.net.as_ref().and_then(|n| {
             if matches!(n.intent, Intent::Rejoin(_)) {
@@ -1061,11 +1166,13 @@ impl Client {
                 self.rejoin_index = crate::game::capture::Interrupted::take(
                     &mut s.play.capture.index,
                     &s.play.game,
-                );
+                )
+                .map(Box::new);
             }
         }
         self.net_leave();
         self.close_session();
+        self.campaign.active = None;
         self.settings_from_game = false;
         self.rebinding = None;
         self.net_error(text);
@@ -1082,6 +1189,7 @@ impl Client {
         };
         let session = self.session.as_ref();
         let period = session.map_or(1, |s| net_period_ms(s.speed).max(1) as u64);
+        let mut mission_veto: Option<String> = None;
         for e in events {
             let Some(ls) = net.lockstep.as_ref() else {
                 return;
@@ -1100,6 +1208,7 @@ impl Client {
                     if let Some(ev) = net.evidence.as_mut() {
                         ev.desync(tick, theirs.slot, mine.hash, theirs.hash);
                     }
+                    mission_veto.get_or_insert_with(|| format!("Desync detected at tick {tick}."));
                     if net.desynced.is_none() {
                         net.desynced = Some(tick);
                         net.line(
@@ -1113,6 +1222,8 @@ impl Client {
                 NetEvent::Report { slot, tick, digest } => {
                     let who = net.slot_name(slot);
                     let hex = glasnost_net::sim::hex(&digest);
+                    mission_veto
+                        .get_or_insert_with(|| format!("{who} reported a desync at tick {tick}."));
                     net.line(
                         now_ms,
                         "",
@@ -1171,6 +1282,9 @@ impl Client {
                 // others ran the same (N7).
                 NetEvent::Conflicting { slot, frame } => {
                     log::warn!("two copies of slot {slot}'s frame {frame} differ");
+                    mission_veto.get_or_insert_with(|| {
+                        format!("Conflicting frame {frame} received for slot {slot}.")
+                    });
                     if net.conflicted.insert(slot) {
                         let who = net.slot_name(slot);
                         net.line(
@@ -1187,6 +1301,9 @@ impl Client {
                 | NetEvent::Silent { .. }
                 | NetEvent::Heard { .. } => {}
             }
+        }
+        if let Some(why) = mission_veto {
+            self.latch_mission_disputed(why);
         }
         self.net_report(now_ms);
     }
@@ -1246,7 +1363,19 @@ impl Client {
                     .active
                     .as_ref()
                     .and_then(|s| s.offer.resume.as_deref());
+                let is_mission = net.sharing.is_mission();
+                if is_mission
+                    && self
+                        .install
+                        .as_ref()
+                        .is_none_or(|i| net.sharing.verify_mission_against_rules(i).is_err())
+                {
+                    return self.content_error(
+                        "The room mission differs from the campaign archive.".into(),
+                    );
+                }
                 if !net.sharing.accepts_options(&v.map, &v.setup)
+                    || (is_mission && v.idle.iter().any(|&idle| idle))
                     || net.room.as_ref().is_some_and(|old| {
                         old.seat_revision > v.seat_revision
                             || old.seat_revision == v.seat_revision
@@ -1270,9 +1399,11 @@ impl Client {
                     return self
                         .content_error("The room content differs from the accepted offer.".into());
                 }
-                if net.room.is_none() {
+                let first_room = net.room.is_none();
+                let open_guest_briefing = first_room && is_mission && v.you != v.host;
+                if first_room {
                     self.net_status = (String::new(), false);
-                    if self.shell.screen == Screen::Multiplayer {
+                    if self.shell.screen == Screen::Multiplayer && !open_guest_briefing {
                         self.shell.screen = Screen::Room;
                     }
                 }
@@ -1294,6 +1425,9 @@ impl Client {
                         self.setup_focus = Default::default();
                     }
                     self.cancel_game_gesture();
+                }
+                if open_guest_briefing {
+                    self.open_room_mission_briefing(true);
                 }
                 if let Some(entry) = confirmed {
                     self.remember_options(entry);
@@ -1370,7 +1504,14 @@ impl Client {
                     .active
                     .as_ref()
                     .and_then(|s| s.offer.resume.as_deref());
-                if !net.sharing.accepts_options(&b.map, &b.setup)
+                let is_mission = net.sharing.is_mission();
+                if is_mission != b.mission.is_some()
+                    || (is_mission
+                        && self
+                            .install
+                            .as_ref()
+                            .is_none_or(|i| net.sharing.verify_mission_against_rules(i).is_err()))
+                    || !net.sharing.accepts_options(&b.map, &b.setup)
                     || matches!(&net.intent,Intent::Rejoin(r) if r.options_digest!=options::ticket_digest(&b.setup))
                     || saved.is_some_and(|s| {
                         s.map != b.map
@@ -1383,7 +1524,8 @@ impl Client {
                                 .copied()
                                 .map(usize::from))
                     })
-                    || saved.is_none() && b.slots.iter().any(|s| s.kind == StartKind::Idle)
+                    || (is_mission || saved.is_none())
+                        && b.slots.iter().any(|s| s.kind == StartKind::Idle)
                     || !net.sharing.matches(&net.intent, b.content, None)
                     || matches!(&net.intent, Intent::Rejoin(r) if r.content.is_some() && (r.slot != b.you || r.ticket != b.ticket))
                     || (b.content.is_some()
@@ -1396,7 +1538,9 @@ impl Client {
                     return self
                         .content_error("The game differs from the accepted mod or rules.".into());
                 }
-                if matches!(net.intent, Intent::Rejoin(_)) {
+                let is_rejoin = matches!(net.intent, Intent::Rejoin(_));
+                let rejoin_code = net.code();
+                if is_rejoin {
                     net.rejoin = Some(Assembler::default());
                 } else if b.content.is_some() {
                     let Some(room) = &net.room else {
@@ -1407,8 +1551,21 @@ impl Client {
                             .content_error(format!("The game's {field} differs from the room."));
                     }
                 }
-                net.begin = Some(b);
-                net.typing = false;
+                if is_rejoin
+                    && b.mission.is_some()
+                    && let Some(code) = rejoin_code.as_deref()
+                {
+                    let b_clone = b.clone();
+                    net.begin = Some(b);
+                    net.typing = false;
+                    self.note_mission_rejoined(&b_clone, code);
+                } else {
+                    net.begin = Some(b);
+                    net.typing = false;
+                }
+                self.campaign.guest_briefing = false;
+                self.clear_briefing_image();
+                self.stop_campaign_cue();
                 self.close_options();
                 self.net_begin();
             }
@@ -1420,14 +1577,26 @@ impl Client {
                     format!("The browser host closed the connection: {why}")
                 };
                 net.closed = Some(why);
-                if matches!(self.shell.screen, Screen::Multiplayer | Screen::Room) {
+                if matches!(self.shell.screen, Screen::Multiplayer | Screen::Room)
+                    || (self.shell.screen == Screen::Campaigns && self.campaign.guest_briefing)
+                {
+                    self.campaign.guest_briefing = false;
+                    self.clear_briefing_image();
                     self.net_error(message);
                     self.net_leave();
                     self.shell.screen = Screen::Multiplayer;
                 } else if lost {
                     self.net_lost(&message);
                 } else {
-                    net.line(now_ms, "", &message, true);
+                    let end_pending = matches!(self.shell.screen, Screen::End(_))
+                        && self.campaign_terminal_pending();
+                    if end_pending {
+                        self.fail_pending_campaign_end(format!(
+                            "Connection closed before confirmation: {message}"
+                        ));
+                    } else if let Some(net) = self.net.as_mut() {
+                        net.line(now_ms, "", &message, true);
+                    }
                 }
             }
             FromRelay::Chat(c) => net.line(now_ms, &c.name, &c.text, false),
@@ -1446,6 +1615,35 @@ impl Client {
             // The ask that follows it is answered with this number (#490).
             FromRelay::Serving { slot, serve } => {
                 net.serve_ids.insert(slot, serve);
+            }
+            FromRelay::MissionDecision(dec) => {
+                self.handle_mission_decision(dec, now_ms);
+            }
+            FromRelay::MissionReadmitAsk {
+                instance,
+                slot,
+                serve,
+                surrender_at,
+            } => {
+                if net
+                    .begin
+                    .as_ref()
+                    .and_then(|b| b.mission)
+                    .is_some_and(|mb| mb.instance == instance)
+                    && let Some(ls) = net.lockstep.as_mut()
+                {
+                    ls.set_mission_readmit_ask(instance, slot, serve, surrender_at);
+                    let replies = ls.take_mission_no_markers();
+                    for reply in replies {
+                        net.send(&ToRelay::MissionNoMarker {
+                            instance: reply.instance,
+                            slot: reply.slot,
+                            serve: reply.serve,
+                            kind: reply.kind,
+                            frame: reply.frame,
+                        });
+                    }
+                }
             }
         }
     }
@@ -1478,7 +1676,12 @@ impl Client {
         let Some(file) = sharing.source(install, index) else {
             return fail(self, "The room's map is not available.".into());
         };
-        let lobby = match room_lobby(&b.local_setup(0), rules.as_ref(), &map) {
+        let is_mission = b.mission.is_some();
+        let lobby = match if is_mission {
+            mission_room_lobby(&b.local_setup(0), rules.as_ref(), &map)
+        } else {
+            room_lobby(&b.local_setup(0), rules.as_ref(), &map)
+        } {
             Ok(lobby) => lobby,
             Err(why) => return fail(self, why),
         };
@@ -1506,6 +1709,86 @@ impl Client {
             Some(selected_label.clone()),
             decline_ambiguous_biome,
         );
+        if is_mission {
+            let Some(mission_offer) = sharing.mission_offer().cloned() else {
+                return fail(self, "Missing mission metadata for room.".into());
+            };
+            let Some(pkg) = sharing.active.as_ref().and_then(|a| a.package.clone()) else {
+                return fail(self, "Missing shared campaign package for room.".into());
+            };
+            let is_guest = net.room.as_ref().is_some_and(|r| r.you != r.host);
+            let locale = pkg
+                .campaign_by_owner(&mission_offer.key.owner_id)
+                .and_then(|ac| {
+                    crate::settings::ProgressKey::new(
+                        ac.campaign.owner_id(),
+                        ac.campaign.owner_version(),
+                        ac.campaign.owner_zip_sha256(),
+                    )
+                })
+                .and_then(|k| self.settings.campaign_progress.locale(&k))
+                .map(str::to_owned);
+            let plan = match super::campaign::build_mission_start_plan(
+                pkg,
+                &mission_offer.key.owner_id,
+                &mission_offer.key.mission_id,
+                b.setup.mod_options.clone(),
+                locale.as_deref(),
+                true,
+                is_guest,
+            ) {
+                Ok(p) => p,
+                Err(why) => return fail(self, why),
+            };
+            let Some(vfs) = self.vfs.clone() else {
+                return fail(self, "The install is busy.".into());
+            };
+            let net_lifetime = Arc::downgrade(&net.lifetime);
+            let (ticket, _local_life) = self.campaign.alloc_ticket();
+            self.room_start = Some(net_lifetime.clone());
+            self.campaign.pending_mission_ticket = Some(ticket);
+            self.campaign.pending_mission_net = true;
+            let offered = rules.countries.clone();
+            let speech = install
+                .speech
+                .as_ref()
+                .map(glasnost_audio::speech::SpeechCatalog::from_ini)
+                .unwrap_or_default();
+            let cursor = install.cursor_palette.clone();
+            let palettes = self.palettes.clone();
+            let colour_blind = self.settings.colour_blind;
+            let xbrz_upscale = self.loads_xbrz();
+            let loading_audio = presentation.audio.clone();
+            let job = super::records::MissionStartJob {
+                ticket,
+                net_start: true,
+                plan,
+                rule_files,
+                presentation,
+                file,
+                lobby,
+                offered,
+                seed: b.seed,
+                speech,
+                local: Some(HouseId(slot.house)),
+                cursor,
+                palettes,
+                colour_blind,
+                xbrz_upscale,
+            };
+            self.loading_audio = loading_audio;
+            self.begun();
+            self.close_session();
+            self.status = "Loading mission...".into();
+            self.begin_job(Job::Match(
+                Some(vfs),
+                Box::new(super::records::MatchJob::start_mission(net_lifetime, job)),
+            ));
+            self.net_loading = true;
+            self.shell.screen = Screen::Game;
+            self.loading_music();
+            return;
+        }
         let vfs = if sharing.active.is_some() {
             // A room load must never take the player's mounted install with it.
             self.room_start = Some(Arc::downgrade(&net.lifetime));
@@ -1517,6 +1800,9 @@ impl Client {
             return fail(self, "The install is busy.".into());
         };
         let loading_audio = presentation.audio.clone();
+        self.campaign.pending_ordinary_programs = sharing
+            .package()
+            .map(crate::game::mod_package::ModSet::launch_programs_ordinary);
         let job = Job::Start {
             vfs,
             rule_files,
@@ -1592,7 +1878,47 @@ impl Client {
         let info = net.game_start(&self.build, s, b);
         let cfg = Config::new(net_period_ms(s.speed) as u32);
         let evidence = Evidence::new(&self.build, &info, b.you, &s.play.game);
-        match Lockstep::new(cfg, info, b.you, now) {
+        let mission_begin = b.mission;
+        let content_id = b.content;
+        let room_code = net.code().unwrap_or_default();
+        let seed = b.seed;
+        let you = b.you;
+        let lockstep_res = match (mission_begin, content_id) {
+            (Some(mb), Some(cid)) => {
+                let match_digest = info.mission_match_digest(mb.instance, cid, seed);
+                let sdigest = super::campaign::start_info_digest(&info);
+                let ls = Lockstep::new_mission(cfg, info, you, now, match_digest);
+                if let Some(active) = self.campaign.active.as_mut() {
+                    active.instance = Some(mb.instance);
+                    active.match_digest = Some(match_digest);
+                    active.start_info_digest = Some(sdigest);
+                    active.slot = Some(you);
+                    active.interruption_gen = mb.interruption_gen;
+                    let init_inter = crate::settings::MissionInterruption {
+                        room_code: room_code.clone(),
+                        instance: mb.instance,
+                        start_info_digest: sdigest,
+                        slot: you,
+                        interruption_gen: mb.interruption_gen,
+                        h: 0,
+                        checkpoint_count: 0,
+                        checkpoint_chain: rejoin::mission_chain_seed(match_digest),
+                        surrender_mask: s.play.game.mission_surrender_mask().unwrap_or(0),
+                        surrender_digest: s.play.game.mission_surrender_digest().unwrap_or([0; 32]),
+                        state_hash_at_h: glasnost_net::sim::hash_from_hex(
+                            &s.play.game.state_hash(),
+                        ),
+                        final_report: None,
+                        veto: mb.prior_abort,
+                    };
+                    active.interruption = Some(init_inter.clone());
+                    self.campaign.in_memory_interruption = Some(init_inter);
+                }
+                ls
+            }
+            _ => Lockstep::new(cfg, info, you, now),
+        };
+        match lockstep_res {
             Ok(mut ls) => {
                 if net.early_lost {
                     log::warn!("lockstep messages were lost while the map loaded");
@@ -1611,6 +1937,11 @@ impl Client {
                 net.desynced = None;
                 s.network = true;
                 s.play.outbox = Some(Vec::new());
+                if mission_begin.is_some_and(|mb| mb.prior_abort) {
+                    self.latch_mission_disputed(
+                        "Prior abort latched by the room; result cannot be confirmed.",
+                    );
+                }
             }
             Err(f) => {
                 let text = format!("The game cannot start: its {f} is not the room's.");
@@ -1646,6 +1977,129 @@ impl Client {
             .as_ref()
             .and_then(|s| s.offer.resume.as_ref())
             .map_or(0, |s| s.tick);
+        let base_orders_len = net
+            .sharing
+            .active
+            .as_ref()
+            .and_then(|a| a.saved.as_ref())
+            .map_or(0, |saved| saved.file.core.journal.orders.len());
+        let room_code = net.code().unwrap_or_default();
+        let mission_begin = b.mission;
+        let content_id = b.content;
+        let seed = b.seed;
+        let hash_every = info.params.sane().hash_every;
+
+        if let (Some(mb), Some(cid)) = (mission_begin, content_id) {
+            let match_digest = info.mission_match_digest(mb.instance, cid, seed);
+            let loaded = Transfer::from_bytes(&bytes).and_then(|t| {
+                let g = t.load_mission_at(&s.play.game, base, hash_every, match_digest)?;
+                Ok((t, g))
+            });
+            let (t, game) = match loaded {
+                Ok(x) => x,
+                Err(e) => {
+                    return self.net_lost_preserve_interruption(&format!(
+                        "The game sent for the rejoin: {e}"
+                    ));
+                }
+            };
+            let reconcile = self.reconcile_mission_transfer(
+                &t,
+                &game,
+                &info,
+                base,
+                base_orders_len,
+                mb,
+                &room_code,
+                me,
+            );
+            let veto = match reconcile {
+                super::campaign::MissionReconcile::Stale(why) => {
+                    return self.net_lost_preserve_interruption(&why);
+                }
+                super::campaign::MissionReconcile::Adopt { veto } => veto,
+            };
+            let history = t
+                .mission_history
+                .as_ref()
+                .expect("load_mission_at verified mission_history");
+            let cfg = Config::new(net_period_ms(game.world.game_speed) as u32);
+            let mut ls = match Lockstep::rejoin_with_mission_history(
+                cfg,
+                info.clone(),
+                me,
+                &t.catchup,
+                history,
+                match_digest,
+                t.hash,
+                now,
+            ) {
+                Ok(ls) => ls,
+                Err(e) => {
+                    return self
+                        .net_lost(&format!("The game sent for the rejoin does not fit: {e}"));
+                }
+            };
+            let terminal_transfer = game.outcome().is_some();
+            if terminal_transfer {
+                ls.mark_mission_terminal();
+            }
+            let (Some(net), Some(s)) = (self.net.as_mut(), self.session.as_mut()) else {
+                return;
+            };
+            net.early_bytes = 0;
+            for bytes in net.early.drain(..) {
+                ls.receive(now, &bytes);
+            }
+            let ran = ls.ran();
+            log::info!(
+                "rejoin: mission game of tick {ran} loaded ({} bytes); catching up",
+                bytes.len()
+            );
+            s.replace_game(game);
+            if crate::game::recording::View::valid_clock(t.clock_units) {
+                s.play.clock_units = s.play.clock_units.max(t.clock_units);
+            }
+            if let Some(history) = self.rejoin_index.take() {
+                history.restore(&mut s.play.capture.index, &s.play.game);
+            }
+            net.evidence = Some(
+                Evidence::resume(&self.build, &info, me, &s.play.game, ran)
+                    .with_perturb(self.perturb)
+                    .with_layers(s.play.capture.layers.describe()),
+            );
+            let (count, chain) = ls.mission_chain().unwrap_or((0, [0; 32]));
+            let (surrender_mask, surrender_digest, outcome_summary) = (
+                s.play.game.mission_surrender_mask().unwrap_or(0),
+                s.play.game.mission_surrender_digest().unwrap_or([0; 32]),
+                s.play.game.mission_outcome_summary(),
+            );
+            net.lockstep = Some(ls);
+            net.desynced = None;
+            net.caught_up_sent = terminal_transfer;
+            s.network = true;
+            s.play.outbox = Some(Vec::new());
+            // Adopt verified snapshot evidence before any subsequent disconnect can intervene.
+            self.adopt_mission_snapshot_evidence(
+                terminal_transfer,
+                surrender_mask,
+                surrender_digest,
+                t.hash,
+                outcome_summary,
+                ran,
+                count,
+                chain,
+                base,
+                mb,
+                &info,
+                match_digest,
+                &room_code,
+                me,
+                veto,
+            );
+            return;
+        }
+
         let loaded = Transfer::from_bytes(&bytes).and_then(|t| {
             let g = t.load_at(&s.play.game, base)?;
             Ok((t, g))
@@ -1718,46 +2172,92 @@ impl Client {
                 s.reset_actions();
             }
             let mut blocked = false;
+            let mut reached_terminal = false;
             // design: render (#138): the update's one frame shows the catch-up's ticks; theirs are put off to it
             let put_off = std::mem::replace(&mut s.put_off_frames, true);
             for _ in 0..CATCH_UP_TICKS {
-                let ev = &mut net.evidence;
-                let kept = &mut net.checkpoints;
-                let ran = s.step_by(|g| {
-                    if let Some(ev) = ev.as_mut() {
-                        ev.before_tick(ls.ran(), g);
-                    }
-                    let want_save = ev.as_ref().is_some_and(|e| !e.done());
-                    let Some(mut t) = ls.step_with_save(now, g, want_save) else {
-                        return false;
+                let ran = {
+                    let (Some(net), Some(s)) = (self.net.as_mut(), self.session.as_mut()) else {
+                        break;
                     };
-                    Net::checkpoint(kept, &t);
-                    if let Some(ev) = ev.as_mut() {
-                        ev.after_tick_mut(&mut t, g, ls.agreed());
-                    }
-                    true
-                });
+                    let Some(ls) = net.lockstep.as_mut() else {
+                        break;
+                    };
+                    let ev = &mut net.evidence;
+                    let kept = &mut net.checkpoints;
+                    s.step_by(|g| {
+                        if let Some(ev) = ev.as_mut() {
+                            ev.before_tick(ls.ran(), g);
+                        }
+                        let want_save = ev.as_ref().is_some_and(|e| !e.done());
+                        let Some(mut t) = ls.step_with_save(now, g, want_save) else {
+                            return false;
+                        };
+                        Net::checkpoint(kept, &t);
+                        if let Some(ev) = ev.as_mut() {
+                            ev.after_tick_mut(&mut t, g, ls.agreed());
+                        }
+                        true
+                    })
+                };
                 if !ran {
                     blocked = true;
                     break;
                 }
+                // design: #631 R2 P1: sample H, checkpoint chain, surrender
+                // history, and final report synchronously on every catch-up step.
+                self.sample_mission_step(now_ms);
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.play.game.outcome().is_some())
+                {
+                    reached_terminal = true;
+                    break;
+                }
                 // design: net (#511): the tick that readmits this peer ends its catch-up; the ticks after it are live, paced and heard
-                if !ls.catching_up() {
+                if !self
+                    .net
+                    .as_ref()
+                    .and_then(|n| n.lockstep.as_ref())
+                    .is_some_and(Lockstep::catching_up)
+                {
                     break;
                 }
             }
-            // spec: S-0201 claim 17, Our engine (the lockstep goes by the period of the speed in force, which a speed order among the ticks caught up may have changed)
-            let tick_ms = net_period_ms(s.speed).max(1) as u32;
-            if ls.tick_ms() != tick_ms {
-                ls.set_tick_ms(tick_ms);
-            }
+            let (Some(net), Some(s)) = (self.net.as_mut(), self.session.as_mut()) else {
+                return false;
+            };
+            let no_markers = {
+                let Some(ls) = net.lockstep.as_mut() else {
+                    return false;
+                };
+                // spec: S-0201 claim 17, Our engine (the lockstep goes by the period of the speed in force, which a speed order among the ticks caught up may have changed)
+                let tick_ms = net_period_ms(s.speed).max(1) as u32;
+                if ls.tick_ms() != tick_ms {
+                    ls.set_tick_ms(tick_ms);
+                }
+                ls.take_mission_no_markers()
+            };
             s.put_off_frames = put_off;
             s.play.cues.clear();
             s.play.acks.clear();
-            if blocked && !net.caught_up_sent {
+            if blocked && !reached_terminal && !net.caught_up_sent {
                 net.caught_up_sent = true;
-                log::info!("rejoin: caught up to tick {}", ls.ran());
+                log::info!(
+                    "rejoin: caught up to tick {}",
+                    net.lockstep.as_ref().map_or(0, |l| l.ran())
+                );
                 net.send(&ToRelay::CaughtUp);
+            }
+            for reply in no_markers {
+                net.send(&ToRelay::MissionNoMarker {
+                    instance: reply.instance,
+                    slot: reply.slot,
+                    serve: reply.serve,
+                    kind: reply.kind,
+                    frame: reply.frame,
+                });
             }
             net.flush(now);
             self.pacer.reset();
@@ -1840,6 +2340,13 @@ impl Client {
         if ls.tick_ms() != tick_ms {
             ls.set_tick_ms(tick_ms);
         }
+        let no_markers = ls.take_mission_no_markers();
+        let ls_phase = ls.phase();
+        let waiting_slots = if !ran && ls_phase == Phase::Running && s.play.running() {
+            ls.waiting_for()
+        } else {
+            Vec::new()
+        };
         if !ran {
             self.pacer.waited(now_ms);
         }
@@ -1848,11 +2355,10 @@ impl Client {
             net.last_tick = Some(now);
             net.stalled_since = None;
             net.waiting = None;
-        } else if ls.phase() == Phase::Running && s.play.running() {
+        } else if ls_phase == Phase::Running && s.play.running() {
             let since = *net.stalled_since.get_or_insert(now);
             if now.saturating_sub(since) >= STALL_MS {
-                let names: Vec<String> = ls
-                    .waiting_for()
+                let names: Vec<String> = waiting_slots
                     .into_iter()
                     .map(|slot| net.slot_name(slot))
                     .collect();
@@ -1863,7 +2369,21 @@ impl Client {
             let who = net.slot_name(slot);
             net.line(now_ms, "", &format!("{who} changed the game speed."), true);
         }
+        for reply in no_markers {
+            net.send(&ToRelay::MissionNoMarker {
+                instance: reply.instance,
+                slot: reply.slot,
+                serve: reply.serve,
+                kind: reply.kind,
+                frame: reply.frame,
+            });
+        }
         net.flush(now);
+        if ran {
+            // design: #631 R2 P1: sample H, checkpoint chain, surrender
+            // history, and final report synchronously on every live step.
+            self.sample_mission_step(now_ms);
+        }
         if leave {
             // spec: S-0201 claim 15 (the choice that surrenders then leaves the game)
             self.session_event(crate::game::session::SessionEvent::Leave);
@@ -2083,6 +2603,26 @@ impl Client {
                 .unwrap_or_else(|| "-".into())
         };
         let host = v.you == v.host;
+        if net.sharing.is_mission() {
+            match hit {
+                SetupHit::Start_ if host && (local.is_none() || host_wait_reason(v).is_some()) => {
+                    return None;
+                }
+                SetupHit::Start_ if host => {
+                    return Some(ToRelay::Start {
+                        seat_revision: v.seat_revision,
+                    });
+                }
+                SetupHit::Start_ => {
+                    return Some(ToRelay::Ready {
+                        seat_revision: v.seat_revision,
+                        ready: !net.me().is_some_and(|m| m.ready),
+                        map_hash: map_hash(),
+                    });
+                }
+                _ => return None,
+            }
+        }
         if self.resumed_game().is_some() {
             match hit {
                 SetupHit::Seat(from, to) => {
@@ -2318,6 +2858,7 @@ impl Client {
         let safe = self.effective_safe();
         if let Some(save) = resumed {
             let mine = net.moving_seat;
+            let locked_mission_seats = net.sharing.is_mission();
             let make = |rules, scroll| {
                 glasnost_ui::setup::resume::SavedSeats {
                     room: &frame,
@@ -2328,6 +2869,7 @@ impl Client {
                     idle: v.idle,
                     selected: mine,
                     original: std::array::from_fn(|i| save.name(i)),
+                    locked_mission_seats,
                 }
                 .view(size, safe, hover, scroll)
             };
