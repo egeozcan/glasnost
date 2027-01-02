@@ -37,6 +37,8 @@ pub fn step_with<P: Probe>(w: &mut World, p: &mut P) {
 /// secondary budget once per complete game step across start, simulation and
 /// post-tick gameplay script phases.
 pub fn step_with_continued_budget<P: Probe>(w: &mut World, p: &mut P) {
+    // nocite: design: #634 identify the opening step before w.tick or finished changes
+    let opening = ticks_run(w) == 0;
     let on = p.on();
     let mark = |p: &mut P, phase| {
         if on {
@@ -117,6 +119,7 @@ pub fn step_with_continued_budget<P: Probe>(w: &mut World, p: &mut P) {
         w.tick = w.tick.wrapping_add(1);
     }
     crate::mod_actions::maintain(w);
+    crate::mod_hud::end_tick(w, opening);
     // Derived data, not state: the regions are brought up to date between
     // ticks, so that input rules can read them (crate::targeting).
     mark(p, Phase::Regions);

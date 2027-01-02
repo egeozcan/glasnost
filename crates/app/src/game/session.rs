@@ -65,6 +65,8 @@ mod camera;
 mod commands;
 mod mod_actions;
 pub(super) use mod_actions::ActionPress;
+mod mod_hud;
+pub(super) use mod_hud::ModHudPress;
 mod observer;
 
 /// Image id of the battlefield in the client's draw lists.
@@ -498,6 +500,7 @@ pub struct Session {
     pub(super) upgrade_panel: UpgradePanel,
     upgrade_press: Option<UpgradeAction>,
     actions: mod_actions::Actions,
+    mod_hud: mod_hud::ModHud,
     /// The keyboard focus on the options menu.
     pause_focus: Focus<PauseHit>,
     /// The keyboard's placement or aiming cell, while the keyboard aims.
@@ -1330,6 +1333,7 @@ impl Session {
             upgrade_panel: UpgradePanel::default(),
             upgrade_press: None,
             actions: Default::default(),
+            mod_hud: Default::default(),
             pause_focus: Focus::new(),
             aim: None,
             compact: hud::CompactHud::default(),
@@ -1712,6 +1716,7 @@ impl Session {
     pub(super) fn show_replay_frame(&mut self, game: Game) {
         debug_assert!(self.play.replaying);
         self.clear_inspection();
+        self.reset_mod_hud();
         self.play.game.replace(game);
         self.play.failed = None;
         self.play.effects.clear();
@@ -1811,6 +1816,7 @@ impl Session {
         }
         self.route_after_tick();
         self.sync_actions();
+        self.sync_mod_hud();
         let played = lap();
         let effects = self.play.effects.clone();
         let put_off = self.put_off_frames;
@@ -2305,6 +2311,7 @@ impl Session {
             // A held control must not turn into a map click on reflow.
             self.abandon_press();
             self.actions.changed();
+            self.mod_hud.changed();
             self.fit_watch_zoom();
             let c = self.centre;
             self.set_centre(c);
@@ -2447,7 +2454,9 @@ impl Session {
     pub fn pan(&mut self, d: (i32, i32)) -> bool {
         let w = &self.play.game.world;
         // spec: S-0201 claim 14 (edge scrolling is suppressed during an order block): our pan follows the edge's rule
-        let allowed = if self.play.replaying {
+        let allowed = if self.choice_modal_open() {
+            false
+        } else if self.play.replaying {
             // Viewer navigation is independent of simulated orders, even
             // when paused on the opening or the frozen final frame.
             self.focused && !self.paused
@@ -2494,13 +2503,14 @@ impl Session {
 
     /// Whether screen pixel `p` lies on the unobstructed battlefield view.
     pub fn on_map(&self, p: Point) -> bool {
-        self.map_rect().contains(p)
+        !self.choice_modal_open()
+            && self.map_rect().contains(p)
             && (self.targets.list.is_empty() || self.hud_at(p) == Some(HudHit::Map))
     }
 
     /// Whether screen pixel `p` lies on the active radar map.
     pub fn on_radar(&self, p: Point) -> bool {
-        !self.paused && self.hud_at(p) == Some(HudHit::Radar)
+        !self.paused && !self.choice_modal_open() && self.hud_at(p) == Some(HudHit::Radar)
     }
 
     /// Whether screen pixel `p` lies on a build icon (cameo).
@@ -2510,7 +2520,7 @@ impl Session {
 
     /// The cameo index under screen pixel `p`, if any.
     pub fn cameo_index_at(&self, p: Point) -> Option<usize> {
-        if self.paused {
+        if self.paused || self.choice_modal_open() {
             return None;
         }
         match self.hud_at(p) {
@@ -2621,6 +2631,7 @@ impl Session {
     pub fn set_safe_area(&mut self, safe: glasnost_ui::geom::SafeArea) {
         if self.compact.safe != safe {
             self.actions.changed();
+            self.mod_hud.changed();
         }
         self.compact.safe = safe;
     }
@@ -2639,6 +2650,7 @@ impl Session {
     /// list viewport (when the list overflows).
     pub fn watch_scroll_viewport_contains(&self, p: Point) -> bool {
         !self.paused
+            && !self.choice_modal_open()
             && self.play.watching()
             && self.watch_scroll_metrics.max_scroll() > 0
             && self
@@ -2661,7 +2673,11 @@ impl Session {
     /// preview footprint / aim marker (allowing precise 1-cell adjustments),
     /// while the explicit `Place` / `Fire` pill commits it.
     pub fn touch_aim_tap(&mut self, p: Point) -> bool {
-        if !self.compact.touch_ui || !self.tool_aims() || !self.on_map(p) {
+        if self.choice_modal_open()
+            || !self.compact.touch_ui
+            || !self.tool_aims()
+            || !self.on_map(p)
+        {
             return false;
         }
         let (cell, _) = self.under(p);
@@ -3202,6 +3218,7 @@ impl Session {
         };
         let zoom = self.zoom_panel();
         let view_box = self.radar_view_box();
+        let radar_overlays = self.build_mod_hud_radar_overlay_with(sight.as_ref());
 
         let mut slot = self.observer.watch_cache.borrow_mut();
         if let Some(cache) = slot.as_mut()
@@ -3209,6 +3226,7 @@ impl Session {
         {
             cache.model.zoom = zoom;
             cache.model.view_box = view_box;
+            cache.model.radar_overlays = radar_overlays;
             if let Some(profile) = cache.model.profile.as_mut() {
                 profile.following = self.observer.following;
                 profile.page = self.observer.page;
@@ -3248,6 +3266,7 @@ impl Session {
             profile: key.house.map(|h| self.watch_profile(h, units, marker)),
             houses,
             view_box,
+            radar_overlays,
             selected: self.build_watch_selected(selected_key),
         };
         *self.observer.watch_cache.borrow_mut() = Some(observer::WatchCache {
@@ -3465,6 +3484,7 @@ impl Session {
     // design: render (#120)
     pub fn begin_frame(&mut self) {
         self.sync_actions();
+        self.sync_mod_hud();
         // design: render (#138) (the frame shows the ticks whose frames were put off)
         self.draw_owed_frame();
         self.picks.clear();
@@ -3748,7 +3768,11 @@ impl Session {
     /// What screen pixel `p` lies on for the tips: the battlefield view, a
     /// place of the sidebar (S-0411 claims 20 to 22) or neither.
     fn tip_place(&self, p: Point) -> TipPlace {
-        if self.upgrade_at(p).is_some() || self.action_control(p).is_some() {
+        if self.choice_modal_open()
+            || self.upgrade_at(p).is_some()
+            || self.action_control(p).is_some()
+            || self.mod_hud_control(p).is_some()
+        {
             return TipPlace::Off;
         }
         if self.map_rect().contains(p) {
@@ -3842,6 +3866,7 @@ impl Session {
         self.press = None;
         self.upgrade_press = None;
         self.actions.press = None;
+        self.mod_hud.press = None;
         self.observer.pressed = None;
         self.observer.touched = None;
         self.drag = None;
@@ -3880,7 +3905,10 @@ impl Session {
 
     /// A mouse-wheel event, anywhere over the game (S-0411 claim 18).
     pub fn wheel(&mut self, delta: i32) {
-        if self.paused {
+        if self.paused || self.choice_modal_open() {
+            return;
+        }
+        if self.mod_hud_wheel(delta) {
             return;
         }
         if self.play.watching() {
@@ -3930,9 +3958,27 @@ impl Session {
         // spec: S-0111 claim 20 (pressing the left or right mouse button hides the tip and stops the wait)
         self.name_tip.button();
         self.press = Some((p, b));
+        if !self.paused && self.choice_modal_open() {
+            self.mod_hud.press = self.mod_hud_press_at(p);
+            self.mod_hud.choice_focus.shown = false;
+            self.hud_focus.shown = false;
+            self.pause_focus.shown = false;
+            self.upgrade_press = None;
+            self.actions.press = None;
+            self.actions.focused = false;
+            self.observer.pressed = None;
+            self.radar_drag = false;
+            self.view_button_held = false;
+            self.drag = None;
+            self.right = None;
+            self.route.pressed = None;
+            self.press_image = None;
+            return;
+        }
         self.upgrade_press = self.upgrade_at(p);
         self.actions.press = self.action_press_at(p);
         self.actions.focused = self.action_control(p).is_some();
+        self.mod_hud.press = self.mod_hud_press_at(p);
         let hit = self.hud_at(p);
         if self.play.watching() {
             self.observer.pressed = self.watch_press_target(p, self.mods);
@@ -4126,6 +4172,12 @@ impl Session {
             return SessionEvent::None;
         };
         if pb != b {
+            return SessionEvent::None;
+        }
+        if !self.paused
+            && self.release_mod_hud(start, p, b, outside, right.is_some_and(|r| r.scrolling))
+        {
+            self.route.pressed = None;
             return SessionEvent::None;
         }
         if self.play.watching() {
@@ -4392,6 +4444,7 @@ impl Session {
         if self.play.watching() && hit != HudHit::Options {
             if b == Button::Left && !shift && self.mods == Modifiers::default() {
                 match hit {
+                    HudHit::ModHud(control) => self.mod_hud_hit(control),
                     HudHit::Watch(action) => self.watch_action(action, None),
                     HudHit::Touch(hud::TouchAction::ToggleDrawer) => {
                         self.compact.toggle_drawer(self.ui.ui);
@@ -4418,6 +4471,11 @@ impl Session {
             return;
         }
         match hit {
+            HudHit::ModHud(control) => {
+                if b == Button::Left {
+                    self.mod_hud_hit(control);
+                }
+            }
             HudHit::ModAction(control) => {
                 if b == Button::Left {
                     self.action_hit(control);
@@ -4437,7 +4495,13 @@ impl Session {
                     return;
                 }
                 match action {
-                    UpgradeAction::Toggle => self.upgrade_panel.open = !self.upgrade_panel.open,
+                    UpgradeAction::Toggle => {
+                        self.upgrade_panel.open = !self.upgrade_panel.open;
+                        if self.upgrade_panel.open {
+                            self.mod_hud.panel.compact_sheet_open = false;
+                            self.mod_hud.changed();
+                        }
+                    }
                     UpgradeAction::Buy(effect) if self.upgrade_panel.open => {
                         self.buy_upgrade(effect)
                     }
@@ -4623,7 +4687,7 @@ impl Session {
     /// C3). Every press goes through the same paths as the pointer's
     /// clicks, so orders reach the replay alike.
     pub fn sidebar_key(&mut self, k: SideKey) {
-        if self.paused {
+        if self.paused || self.choice_modal_open() {
             return;
         }
         self.actions.focused = false;
@@ -5214,6 +5278,9 @@ impl Session {
         self.upgrade_panel.open = false;
         self.actions.panel = Default::default();
         self.actions.changed();
+        self.close_choice_modal();
+        self.mod_hud.panel.compact_sheet_open = false;
+        self.mod_hud.changed();
         self.paused = true;
         // spec: S-0111 claim 20 (Options menu: opening it hides a tip that shows and stops the wait)
         self.name_tip.off();
@@ -6249,6 +6316,7 @@ impl Session {
     ) -> DrawList {
         if !self.picking_frame {
             self.sync_actions();
+            self.sync_mod_hud();
         }
         let size = self.screen;
         let m = self.map_rect();
@@ -6261,6 +6329,7 @@ impl Session {
         for r in outside_local_area(grid.raster, view.origin, local_area_rect(f.width, f.local)) {
             d.fill(grid.crop(r), [0, 0, 0, 255]);
         }
+        self.draw_mod_hud_world(&mut d, m, view.origin, grid);
         let world_to_screen = |x: i32, y: i32| grid.screen(x - view.origin.0, y - view.origin.1);
         // Ensure touch placement / superweapon aiming always has a visible
         // target cell before drawing the preview footprint.
@@ -6697,6 +6766,8 @@ impl Session {
                 let (x, y) = self.radar.as_ref()?.marker_pixel(pos)?;
                 Some(Point::new(x, y))
             });
+            model.radar_overlays =
+                self.build_mod_hud_radar_overlay_with(self.observer.sight.as_ref());
             hud::view(model, self.ui.ui, radar, hover)
         };
         ui.extend(hud_list);
@@ -6751,6 +6822,36 @@ impl Session {
                 ));
             }
         }
+        let mod_hud_model = if world.mod_hud.is_some() && !self.paused {
+            let model = self.build_mod_hud_model();
+            let safe = self.compact.safe.clamp_to(self.ui.ui).inset_rect(Rect::new(
+                0,
+                0,
+                self.ui.ui.0,
+                self.ui.ui.1,
+            ));
+            let compact = self.compact.use_compact(self.ui.ui);
+            let tracker_hover = (!self.choice_modal_open()).then_some(hover).flatten();
+            ui.extend(glasnost_ui::mod_hud::view_tracker(
+                lm.intersect(&safe),
+                countdowns,
+                &model,
+                self.mod_hud.panel,
+                compact,
+                tracker_hover,
+                &mut targets,
+            ));
+            self.mod_hud.mark_drawn();
+            Some(model)
+        } else {
+            self.mod_hud.choice_targets = Targets::new();
+            None
+        };
+        let choice_modal_drawn = !self.paused
+            && self.mod_hud.panel.choice_open
+            && mod_hud_model
+                .as_ref()
+                .is_some_and(|m| !m.choices.is_empty());
         self.targets = targets;
         if let Some(font) = &self.play.status_font {
             // The status lines keep the battlefield's pixels: S-0213 claim
@@ -6761,11 +6862,13 @@ impl Session {
             } else {
                 m
             };
+            let orig_h = status_m.h;
             let mut messages = self.play.messages.as_slice();
-            // The newest lines should stay visible while the upgrade
-            // panel is open. Retain the full log and its expiry times.
-            if !messages.is_empty()
-                && let Some(control) =
+            // The newest lines should stay visible while the upgrade,
+            // mod action, or overlapping mod HUD panel is open. Retain the
+            // full log and its expiry times.
+            if !messages.is_empty() {
+                if let Some(control) =
                     glasnost_ui::mod_actions::bounds(&self.targets).or_else(|| {
                         self.targets
                             .rect_of(&HudHit::Upgrade(UpgradeAction::Panel))
@@ -6774,12 +6877,35 @@ impl Session {
                                     .rect_of(&HudHit::Upgrade(UpgradeAction::Toggle))
                             })
                     })
-            {
-                let top = self.ui.rect(control).y;
-                status_m.h = status_m.h.min((top - status_m.y).max(0));
-                let rows = font.painted_rows().min(status_m.h as u64) as i32;
-                let fit = 1 + (status_m.h - rows) / status_font::LINE_STEP;
-                messages = &messages[messages.len().saturating_sub(fit as usize)..];
+                {
+                    let sr = self.ui.rect(control);
+                    if sr.x < status_m.right() && sr.right() > status_m.x {
+                        status_m.h = status_m.h.min((sr.y - status_m.y).max(0));
+                    }
+                }
+                if let Some(hud_r) = glasnost_ui::mod_hud::bounds(&self.targets) {
+                    let sr = self.ui.rect(hud_r);
+                    if sr.x < status_m.right() && sr.right() > status_m.x {
+                        if sr.x > status_m.centre().x {
+                            // Right-anchored tracker trims width instead of
+                            // collapsing left-aligned status lines.
+                            if sr.y < status_m.bottom() && sr.bottom() > status_m.y {
+                                status_m.w = status_m.w.min((sr.x - 4 - status_m.x).max(0));
+                            }
+                        } else if sr.y > status_m.y + status_font::LINE_STEP {
+                            status_m.h = status_m.h.min((sr.y - status_m.y).max(0));
+                        } else if sr.bottom() < status_m.bottom() {
+                            let next_y = (sr.bottom() + 4).min(status_m.bottom());
+                            status_m.h = (status_m.bottom() - next_y).max(0);
+                            status_m.y = next_y;
+                        }
+                    }
+                }
+                if status_m.h < orig_h {
+                    let rows = font.painted_rows().min(status_m.h as u64) as i32;
+                    let fit = 1 + (status_m.h - rows) / status_font::LINE_STEP;
+                    messages = &messages[messages.len().saturating_sub(fit as usize)..];
+                }
             }
             status_font::draw(&mut d, font, messages, status_m);
         }
@@ -6797,19 +6923,45 @@ impl Session {
             ui.extend(p);
             self.pause_targets = t;
             self.pause_focus.mark(&mut ui, &self.pause_targets);
-        } else {
+        } else if !choice_modal_drawn {
             self.hud_focus.mark(&mut ui, &self.targets);
         }
-        let space = if world.upgrades.is_some() || world.mod_actions.is_some() {
-            glasnost_ui::upgrades::notice_area(lm, countdowns, &self.targets)
-        } else {
-            None
-        };
+        let space =
+            if world.upgrades.is_some() || world.mod_actions.is_some() || world.mod_hud.is_some() {
+                glasnost_ui::upgrades::notice_area(lm, countdowns, &self.targets)
+            } else {
+                None
+            };
         notices(&mut ui, space);
+        if choice_modal_drawn && let Some(ref model) = mod_hud_model {
+            let vp = self.compact.safe.clamp_to(self.ui.ui).inset_rect(Rect::new(
+                0,
+                0,
+                self.ui.ui.0,
+                self.ui.ui.1,
+            ));
+            let mut ct = Targets::new();
+            ui.extend(glasnost_ui::mod_hud::view_choice_modal(
+                vp,
+                model,
+                self.mod_hud.panel,
+                hover,
+                &mut ct,
+            ));
+            self.mod_hud.choice_targets = ct;
+            self.mod_hud
+                .choice_focus
+                .mark(&mut ui, &self.mod_hud.choice_targets);
+        } else {
+            self.mod_hud.choice_targets = Targets::new();
+        }
         ui.extend(overlay);
         d.scaled(self.ui, ui);
         // spec: S-0111 claim 25 (the name tip on top of everything else on the battlefield view, never over the sidebar: kept inside the view) and claim 20 (Options menu: no tip shows while the menu is open); S-0411 claim 21 (a sidebar tip drawn over the sidebar, on top of everything drawn there, cut at the sidebar's edges)
-        if let (Some(font), false) = (self.play.status_font.as_ref(), self.paused) {
+        if let (Some(font), false) = (
+            self.play.status_font.as_ref(),
+            self.paused || choice_modal_drawn,
+        ) {
             for s in self.name_tip.shown.iter().chain(&self.focus_tip) {
                 name_tip::draw(&mut d, font, s);
             }
@@ -7457,6 +7609,7 @@ fn placeholder(w: &glasnost_sim::world::World) -> glasnost_sim::world::World {
         gameplay_events: None,
         upgrades: None,
         mod_actions: None,
+        mod_hud: None,
         failed_mod_actions: Vec::new(),
         gameplay_ext: None,
         v2_id_reserve: false,

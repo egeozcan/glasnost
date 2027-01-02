@@ -35,6 +35,11 @@ pub enum ModTarget {
     Cell(CellXY),
     /// A mobile unit or building.
     Unit(ObjectId),
+    /// A scripted HUD choice card identified by its monotonic offer ID (#634).
+    Choice {
+        /// Unique non-zero offer ID from `mod_hud`.
+        offer_id: u64,
+    },
 }
 
 /// Current information for a mod action button.
@@ -169,6 +174,7 @@ struct Commit {
     usage: Option<Usage>,
     doctrine: bool,
     custom: bool,
+    choice_offer: Option<u64>,
 }
 
 fn assess(w: &World, h: HouseId, id: u8, source: Option<ObjectId>) -> Option<(Status, Commit)> {
@@ -258,20 +264,84 @@ fn assess(w: &World, h: HouseId, id: u8, source: Option<ObjectId>) -> Option<(St
             usage,
             doctrine: action.kind == ActionKind::Doctrine,
             custom: matches!(action.effect, Effect::Custom),
+            choice_offer: None,
         },
     ))
 }
 
+// nocite: design: #634 unavailable button status sentinel
+const UNAVAILABLE: Status = Status {
+    reason: Some("Unavailable"),
+    cooldown: 0,
+    charges: None,
+    owned: false,
+    balance: 0,
+};
+
+/// Shared pure gate verifying that `(h, action_id, offer_id)` names a live,
+/// eligible, active, subscribed HUD choice card option (#634).
+fn choice_offer_valid(w: &World, h: HouseId, action_id: u8, offer_id: u64) -> bool {
+    if offer_id == 0 || crate::tick::ticks_run(w) <= 0 {
+        return false;
+    }
+    let Some(action) = definitions(w).and_then(|d| d.actions.get(usize::from(action_id))) else {
+        return false;
+    };
+    if !action.choice_only {
+        return false;
+    }
+    let Some(hud) = w.mod_hud.as_deref() else {
+        return false;
+    };
+    if offer_id > hud.last_offer_id {
+        return false;
+    }
+    let Some((key, scope, offer)) = crate::mod_hud::find_choice(w, offer_id) else {
+        return false;
+    };
+    let Some(bit) = crate::mod_hud::publisher_bit(key.publisher) else {
+        return false;
+    };
+    if (hud.active_mask & hud.subscriber_mask & bit) == 0 {
+        return false;
+    }
+    if offer.remaining == 0 || !offer.options.contains(&action_id) {
+        return false;
+    }
+    if !crate::mod_hud::choice_eligible(w, scope) {
+        return false;
+    }
+    match scope {
+        crate::mod_hud::Scope::Public => true,
+        crate::mod_hud::Scope::House(target_house) => target_house == h,
+    }
+}
+
 /// Read the button state without probing placement or anyone else's orders.
+/// Choice-only actions are never ready through the ordinary action panel.
 pub fn status(w: &World, h: HouseId, action_id: u8, source: Option<ObjectId>) -> Status {
+    if definitions(w)
+        .and_then(|d| d.actions.get(usize::from(action_id)))
+        .is_none_or(|a| a.choice_only)
+    {
+        return UNAVAILABLE;
+    }
     let Some((mut status, _)) = assess(w, h, action_id, source) else {
-        return Status {
-            reason: Some("Unavailable"),
-            cooldown: 0,
-            charges: None,
-            owned: false,
-            balance: 0,
-        };
+        return UNAVAILABLE;
+    };
+    if status.reason.is_none() && !queue_available(w, h) {
+        status.reason = Some("Pending");
+    }
+    status
+}
+
+/// Read the readiness state of one option on a live choice card (#634).
+pub fn choice_status(w: &World, h: HouseId, action_id: u8, offer_id: u64) -> Status {
+    if !choice_offer_valid(w, h, action_id, offer_id) {
+        return UNAVAILABLE;
+    }
+    let Some((mut status, _)) = assess(w, h, action_id, None) else {
+        return UNAVAILABLE;
     };
     if status.reason.is_none() && !queue_available(w, h) {
         status.reason = Some("Pending");
@@ -288,6 +358,9 @@ pub fn preview(
     source: Option<ObjectId>,
     target: ModTarget,
 ) -> bool {
+    if let ModTarget::Choice { offer_id } = target {
+        return source.is_none() && choice_status(w, h, action_id, offer_id).reason.is_none();
+    }
     status(w, h, action_id, source).reason.is_none()
         && targeting::preview(w, h, action_id, source, target)
 }
@@ -311,7 +384,23 @@ fn authorize(
     source: Option<ObjectId>,
     target: ModTarget,
 ) -> Option<Commit> {
-    let (status, commit) = assess(w, h, id, source)?;
+    let action = definitions(w)?.actions.get(usize::from(id))?;
+    let choice_offer = match target {
+        ModTarget::Choice { offer_id } => {
+            if source.is_some() || !choice_offer_valid(w, h, id, offer_id) {
+                return None;
+            }
+            Some(offer_id)
+        }
+        _ => {
+            if action.choice_only {
+                return None;
+            }
+            None
+        }
+    };
+    let (status, mut commit) = assess(w, h, id, source)?;
+    commit.choice_offer = choice_offer;
     if status.reason.is_some() || !targeting::valid(w, h, id, source, target) {
         return None;
     }
@@ -323,7 +412,12 @@ fn authorize(
             return None;
         }
     }
-    effects::valid(w, h, id, source, target).then_some(commit)
+    let effect_target = if choice_offer.is_some() {
+        ModTarget::None
+    } else {
+        target
+    };
+    effects::valid(w, h, id, source, effect_target).then_some(commit)
 }
 
 pub(crate) fn admit(
@@ -360,11 +454,13 @@ pub(crate) fn apply(
     let Some(commit) = authorize(w, h, action_id, source, target) else {
         return false;
     };
-    if (commit.custom && !gameplay::wants_mod_action(w)) || !effects::reserve(w, action_id) {
+    if ((commit.custom || commit.choice_offer.is_some()) && !gameplay::wants_mod_action(w))
+        || !effects::reserve(w, action_id)
+    {
         return false;
     }
-    // nocite: design #632: after reservation, the debit, use and event
-    // are irrevocable. Effects may destroy or capture the source.
+    // nocite: design #632, #634: after reservation, the debit, choice consumption,
+    // use and event are irrevocable. Effects may destroy or capture the source.
     let i = usize::from(h.0);
     match commit.payment {
         Payment::Free => {}
@@ -384,11 +480,19 @@ pub(crate) fn apply(
             house.globals.insert(action_id, usage);
         }
     }
-    gameplay::mod_action(w, h, action_id, source, target);
+    let choice_ev = commit.choice_offer.map(|offer_id| {
+        crate::mod_hud::consume_choice(w, offer_id).expect("authorized choice offer exists")
+    });
+    gameplay::mod_action(w, h, action_id, source, target, choice_ev);
+    let effect_target = if commit.choice_offer.is_some() {
+        ModTarget::None
+    } else {
+        target
+    };
     if let Some((j, next)) = commit.grant {
         w.mod_actions.as_mut().unwrap().houses[i].resources[j] = next;
     } else {
-        effects::execute(w, h, action_id, source, target);
+        effects::execute(w, h, action_id, source, effect_target);
     }
     true
 }

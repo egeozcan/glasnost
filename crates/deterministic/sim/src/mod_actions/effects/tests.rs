@@ -57,6 +57,7 @@ fn rules(effect: Effect, target: TargetKind, relation: Option<Relation>) -> Rule
             tooltip: None,
             icon: None,
             hotkey: None,
+            choice_only: false,
             kind: ActionKind::Ability,
             actors,
             requires: Vec::new(),

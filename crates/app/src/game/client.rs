@@ -425,6 +425,7 @@ struct PressOrigin {
     room: Option<SetupHit>,
     upgrade: Option<glasnost_ui::upgrades::Action>,
     action: Option<super::session::ActionPress>,
+    mod_hud: Option<super::session::ModHudPress>,
 }
 
 /// A touch belongs to the build entry under the finger when it went down.
@@ -2457,7 +2458,7 @@ impl Client {
             let Some(s) = self
                 .session
                 .as_mut()
-                .filter(|s| s.play.watching() && !s.paused)
+                .filter(|s| s.play.watching() && !s.paused && !s.choice_modal_open())
             else {
                 self.fling = None;
                 return;
@@ -2580,6 +2581,9 @@ impl Client {
         let Some(s) = self.session.as_mut() else {
             return;
         };
+        if s.paused || s.choice_modal_open() {
+            return;
+        }
         if self.pointer.is_some_and(|p| s.on_map(p)) {
             // design: touch and touchpad scrolling (lead's request 2026-11-10): the content follows the fingers, so the centre moves against the delta
             s.pan((dx.saturating_neg(), dy.saturating_neg()));
@@ -2888,7 +2892,9 @@ impl Client {
             && self.shell.screen == Screen::Game
             && let Some(s) = self.session.as_mut()
         {
-            if s.play.watching() {
+            if s.choice_modal_open() && !s.paused {
+                s.clear_watch_touch();
+            } else if s.play.watching() {
                 s.start_watch_touch(p, mods);
             } else if s.on_radar(p) && s.play.radar_aims().is_none() {
                 self.touch_radar_id = Some(id);
@@ -2922,6 +2928,9 @@ impl Client {
         }
         let compact_picker = self.picker_scrolls() && glasnost_ui::geom::is_compact(self.ui_size());
         let (region, pitch) = match (&self.shell.screen, self.session.as_ref()) {
+            (Screen::Game, Some(s)) if !s.paused && s.choice_modal_open() => {
+                (touch::Region::Other, 1)
+            }
             (Screen::Game, Some(s)) if !s.paused && s.watch_scroll_viewport_contains(p) => {
                 (touch::Region::Scroll, 1)
             }
@@ -2967,6 +2976,7 @@ impl Client {
             Some(Gesture::Pan(d)) => {
                 if self.shell.screen == Screen::Game
                     && let Some(s) = self.session.as_mut()
+                    && !s.choice_modal_open()
                     && (!s.play.watching() || s.watch_drag_active())
                 {
                     s.pan(d);
@@ -2975,6 +2985,7 @@ impl Client {
             Some(Gesture::Pinch(dir, mid)) => {
                 if self.shell.screen == Screen::Game
                     && let Some(s) = self.session.as_mut()
+                    && !s.choice_modal_open()
                     && s.play.watching()
                 {
                     let act = if dir > 0 {
@@ -2986,13 +2997,21 @@ impl Client {
                 }
             }
             Some(Gesture::Rows(n)) if self.picker_scrolls() => self.picker_rows(n),
-            Some(Gesture::Rows(n)) => self.wheel_rows(n),
+            Some(Gesture::Rows(n)) => {
+                if self.shell.screen != Screen::Game
+                    || !self.session.as_ref().is_some_and(|s| s.choice_modal_open())
+                {
+                    self.wheel_rows(n);
+                }
+            }
             Some(Gesture::Scroll(dy)) => {
                 let ui_dy = dy * 100 / self.ui_scale().percent.max(1);
                 if self.shell.screen == Screen::Game
                     && let Some(s) = self.session.as_mut()
                 {
-                    s.scroll_watch(ui_dy);
+                    if !s.choice_modal_open() {
+                        s.scroll_watch(ui_dy);
+                    }
                 } else if compact_picker {
                     self.scroll_picker_px(ui_dy);
                 } else {
@@ -3007,23 +3026,29 @@ impl Client {
                 if self.shell.screen == Screen::Game
                     && let Some(s) = self.session.as_mut()
                     && s.play.watching()
+                    && !(s.choice_modal_open() && !s.paused)
                     && (!s.watch_tap_matches(at, mods) || (s.paused && b != Button::Left))
                 {
                     self.pointer_left();
                     return;
                 }
-                // The recognizer clicks the start coordinate. Purchases and
-                // mod actions (including compact Cancel) must still match
-                // at both endpoints before synthesizing a fresh click.
+                // The recognizer clicks the start coordinate. Purchases,
+                // mod actions (including compact Cancel), and mod HUD
+                // controls must still match at both endpoints before
+                // synthesizing a fresh click.
                 if self.shell.screen == Screen::Game
                     && let Some(s) = &mut self.session
                 {
                     let before = lifted.and_then(|origin| origin.upgrade);
                     let action = lifted.and_then(|origin| origin.action);
+                    let mod_hud = lifted.and_then(|origin| origin.mod_hud);
                     if before != s.upgrade_at(at)
                         || before != s.upgrade_at(p)
                         || (b == Button::Left
-                            && (action != s.action_press_at(at) || action != s.action_press_at(p)))
+                            && (action != s.action_press_at(at)
+                                || action != s.action_press_at(p)
+                                || mod_hud != s.mod_hud_press_at(at)
+                                || mod_hud != s.mod_hud_press_at(p)))
                     {
                         self.pointer_left();
                         return;
@@ -3106,6 +3131,11 @@ impl Client {
                 .as_mut()
                 .filter(|_| touch)
                 .and_then(|s| s.action_press_at(at)),
+            mod_hud: self
+                .session
+                .as_ref()
+                .filter(|_| touch)
+                .and_then(|s| s.mod_hud_press_at(at)),
         }
     }
 
@@ -3180,17 +3210,22 @@ impl Client {
                     return;
                 };
                 let was_paused = s.paused;
+                let was_modal = s.choice_modal_open();
                 let e = s.pointer_up(b, p, mods);
                 let menu = s.paused;
+                let modal = s.choice_modal_open();
                 let open_chat = s.take_open_chat();
-                if menu != was_paused {
+                if menu != was_paused || modal != was_modal {
+                    self.held = [false; 4];
                     self.cancel_game_gesture();
                 } else {
                     self.check_cameo_press();
                 }
                 self.session_event(e);
-                // design: net (#515): the options menu opened by a click closes the game's chat line, so that the menu's keys reach the menu
-                if menu && let Some(n) = self.net.as_mut() {
+                // design: net (#515): the options menu or choice modal opened by a click closes the game's chat line, so that the modal's keys reach the modal
+                if (menu || modal)
+                    && let Some(n) = self.net.as_mut()
+                {
                     n.typing = false;
                     n.input.clear();
                 } else if open_chat && let Some(n) = self.net.as_mut() {
@@ -3464,6 +3499,7 @@ impl Client {
         let bit = match k {
             Key::Char(c @ 'a'..='z') => 1u32 << (c as u8 - b'a'),
             Key::Space => 1u32 << 26,
+            Key::Enter => 1u32 << 27,
             _ => 0,
         };
         let fresh = !synthetic && self.action_keys & bit == 0;
@@ -3501,6 +3537,40 @@ impl Client {
         if self.options_open {
             if down && !synthetic {
                 self.option_key(k);
+            }
+            return;
+        }
+        // nocite: design #634. Choice modal takes all keys before chat/gameplay
+        // while open (pause, typing, options, and files modal take precedence).
+        if self.shell.screen == Screen::Game
+            && !self.typing()
+            && !self.files.modal()
+            && let Some(s) = self.session.as_mut()
+            && !s.paused
+            && s.choice_modal_open()
+        {
+            if !down {
+                match k {
+                    Key::Left => self.held[0] = false,
+                    Key::Right => self.held[1] = false,
+                    Key::Up => self.held[2] = false,
+                    Key::Down => self.held[3] = false,
+                    _ => {}
+                }
+                return;
+            }
+            let was_modal = true;
+            let consumed = s.choice_modal_key(k, self.mods.force_select, fresh);
+            if matches!(k, Key::Space | Key::Enter) && consumed {
+                self.action_consumed |= bit;
+            }
+            if s.choice_modal_open() != was_modal {
+                self.held = [false; 4];
+                self.cancel_game_gesture();
+                if let Some(n) = self.net.as_mut() {
+                    n.typing = false;
+                    n.input.clear();
+                }
             }
             return;
         }
@@ -3546,7 +3616,10 @@ impl Client {
                 && !s.aiming()
                 && matches!(
                     s.sidebar_focus(),
-                    Some(glasnost_ui::hud::HudHit::ModAction(_))
+                    Some(
+                        glasnost_ui::hud::HudHit::ModAction(_)
+                            | glasnost_ui::hud::HudHit::ModHud(_)
+                    )
                 )
             {
                 if !fresh {
@@ -3714,9 +3787,16 @@ impl Client {
             _ => return false,
         };
         if down {
+            let was_modal = s.choice_modal_open();
             s.sidebar_key(side);
-            if s.paused {
+            let modal = s.choice_modal_open();
+            if s.paused || modal != was_modal {
+                self.held = [false; 4];
                 self.cancel_game_gesture();
+                if modal && let Some(n) = self.net.as_mut() {
+                    n.typing = false;
+                    n.input.clear();
+                }
             } else {
                 self.check_cameo_press();
             }
@@ -3948,7 +4028,10 @@ impl Client {
             return;
         };
         s.hold_toast = self.hold_toast.as_ref().map(|(t, _)| t.clone());
-        if s.orders_live && !orders_live && s.play.world().mod_actions.is_some() {
+        if s.orders_live
+            && !orders_live
+            && (s.play.world().mod_actions.is_some() || s.play.world().mod_hud.is_some())
+        {
             s.reset_actions();
         }
         s.orders_live = orders_live;
@@ -4003,8 +4086,8 @@ impl Client {
         let Some(s) = self.session.as_mut() else {
             return;
         };
-        if ticked && s.paused {
-            // design: net (#513): a network game's ticks go on behind the options menu, but the battlefield does not scroll behind it (the menu takes the arrows), as in a skirmish's stand-still
+        if ticked && (s.paused || s.choice_modal_open()) {
+            // design: net (#513): a network game's ticks go on behind the options menu or choice modal, but the battlefield does not scroll behind it
             s.view_still();
         } else if ticked {
             // spec: S-0101 claims 13 to 15 (scrolling is requested once per unfrozen cycle, not per drawn frame; none while the game stands still)
@@ -5103,6 +5186,10 @@ mod net_tests;
 #[cfg(test)]
 #[path = "client_mod_action_tests.rs"]
 mod mod_action_tests;
+
+#[cfg(test)]
+#[path = "client_mod_hud_tests.rs"]
+mod client_mod_hud_tests;
 
 #[cfg(test)]
 #[path = "client_upgrade_tests.rs"]

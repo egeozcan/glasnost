@@ -115,7 +115,11 @@ fn check(
     let Some(action) = definitions(w).and_then(|d| d.actions.get(usize::from(id))) else {
         return false;
     };
+    if action.choice_only != matches!(target, ModTarget::Choice { .. }) {
+        return false;
+    }
     let cell = match (action.target, target) {
+        (TargetKind::None, ModTarget::Choice { .. }) => return source.is_none(),
         (TargetKind::None, ModTarget::None) => return true,
         (TargetKind::SelfActor, ModTarget::SelfActor) => return source.is_some(),
         (TargetKind::Cell, ModTarget::Cell(cell)) => {

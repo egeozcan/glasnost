@@ -669,6 +669,7 @@ fn documented_gameplay_patterns_parse_via_production_manifest_validator() {
         "buildings",
         "houses",
         "override_victory",
+        "hud",
     ] {
         assert!(
             script_props.contains_key(prop),
@@ -729,7 +730,7 @@ fn documented_gameplay_patterns_parse_via_production_manifest_validator() {
         let entry = json!({"file":"profile.lua","api_version":1,"events":[event]});
         assert_eq!(parse(entry).is_ok(), legacy.contains(&event), "{event}");
     }
-    for flag in ["buildings", "houses", "override_victory"] {
+    for flag in ["buildings", "houses", "override_victory", "hud"] {
         assert_eq!(v1[flag]["const"], json!(false), "{flag}");
         let mut entry = json!({"file":"profile.lua","events":["start"],(flag):true});
         assert_eq!(
@@ -3653,12 +3654,79 @@ fn gameplay_v2_manifest_options_and_events_parse_and_validate() {
         json!([{"file":"k.lua","every":1,"buildings":1}]),
         json!([{"file":"k.lua","every":1,"houses":"yes"}]),
         json!([{"file":"k.lua","every":1,"override_victory":0}]),
+        json!([{"file":"k.lua","every":1,"hud":1}]),
+        json!([{"file":"k.lua","every":1,"hud":null}]),
         json!([{"file":"k.lua","events":["not_an_event"]}]),
         json!([{"file":"k.lua","events":["victory","victory"]}]),
     ] {
         let m = json!({"schema":1,"name":"Bad","scripts":bad_scripts});
         error(&[("mod.json", m.to_string().as_bytes()), ("k.lua", SIMPLE)]);
     }
+}
+
+#[test]
+fn gameplay_hud_manifest_option_infers_v2_and_blocks_v1_and_client_only() {
+    let manifest = json!({
+        "schema": 1,
+        "name": "HudTracker",
+        "scripts": [{
+            "file": "hud.lua",
+            "events": ["start"],
+            "hud": true
+        }]
+    });
+    let pkg = ModPackage::parse(&zip(&[
+        ("mod.json", manifest.to_string().as_bytes()),
+        ("hud.lua", b"game.hud.clear()"),
+    ]))
+    .unwrap();
+    assert_eq!(pkg.programs.scripts.len(), 1);
+    assert!(pkg.programs.scripts[0].hud());
+    assert_eq!(pkg.programs.scripts[0].api_version(), 2);
+    assert!(pkg.is_shared_eligible());
+
+    // Default (omitted) hud is false and preserves v1 profile.
+    let plain = json!({
+        "schema": 1,
+        "name": "PlainV1",
+        "scripts": [{
+            "file": "plain.lua",
+            "events": ["start"]
+        }]
+    });
+    let plain_pkg = ModPackage::parse(&zip(&[
+        ("mod.json", plain.to_string().as_bytes()),
+        ("plain.lua", b"memory.n = 1"),
+    ]))
+    .unwrap();
+    assert!(!plain_pkg.programs.scripts[0].hud());
+    assert_eq!(plain_pkg.programs.scripts[0].api_version(), 1);
+
+    // Explicit api_version: 1 with hud: true is rejected.
+    let v1_hud = json!({
+        "schema": 1,
+        "name": "BadV1Hud",
+        "scripts": [{
+            "file": "hud.lua",
+            "api_version": 1,
+            "events": ["start"],
+            "hud": true
+        }]
+    });
+    let why = error(&[
+        ("mod.json", v1_hud.to_string().as_bytes()),
+        ("hud.lua", b"memory.n = 1"),
+    ]);
+    assert!(why.contains("api_version 1"), "{why}");
+
+    // client_only: true with HUD scripts is rejected.
+    let mut local = manifest;
+    local["client_only"] = json!(true);
+    let why = error(&[
+        ("mod.json", local.to_string().as_bytes()),
+        ("hud.lua", b"game.hud.clear()"),
+    ]);
+    assert!(why.contains("cannot be combined with gameplay"), "{why}");
 }
 
 pub(crate) mod libraries;

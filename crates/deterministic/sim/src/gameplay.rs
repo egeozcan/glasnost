@@ -195,6 +195,39 @@ impl Interests {
     }
 }
 
+/// Fixed-size, zero-allocation snapshot of a consumed choice card's identity
+/// carried by [`EventExtra::ModAction`] (#634).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChoiceEvent {
+    /// Zero-based engine dispatch index of the publishing script.
+    pub publisher: u8,
+    /// ASCII key bytes (valid in `..usize::from(key_len)`).
+    pub key: [u8; crate::mod_hud::MAX_KEY_BYTES],
+    /// Number of valid bytes in `key`.
+    pub key_len: u8,
+}
+
+impl ChoiceEvent {
+    /// Build a snapshot from a publisher index and a valid HUD record key.
+    pub fn new(publisher: u8, id: &str) -> Self {
+        let bytes = id.as_bytes();
+        let len = bytes.len().min(crate::mod_hud::MAX_KEY_BYTES);
+        let mut key = [0u8; crate::mod_hud::MAX_KEY_BYTES];
+        key[..len].copy_from_slice(&bytes[..len]);
+        Self {
+            publisher,
+            key,
+            key_len: len as u8,
+        }
+    }
+
+    /// Borrow the stored choice key as a string slice.
+    pub fn key_str(&self) -> &str {
+        let len = usize::from(self.key_len).min(self.key.len());
+        std::str::from_utf8(&self.key[..len]).unwrap_or("")
+    }
+}
+
 /// Compact, zero-allocation payload specific to an event kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventExtra {
@@ -246,8 +279,10 @@ pub enum EventExtra {
         source: Option<ObjectId>,
         /// Validated target, preserving the distinction between self and unit.
         target: ModTarget,
-        /// Resolved target cell, absent for untargeted actions.
+        /// Resolved target cell, absent for untargeted and choice actions.
         target_cell: Option<CellXY>,
+        /// Consumed HUD choice card snapshot, present only for choice actions (#634).
+        choice: Option<ChoiceEvent>,
     },
 }
 
@@ -377,19 +412,20 @@ pub(crate) fn wants_mod_action(w: &World) -> bool {
         .is_some_and(|events| events.interests.contains(EventKind::ModAction))
 }
 
-// spec: S-0213, S-0203 order phase. The broadcast itself is design #632.
+// spec: S-0213, S-0203 order phase. The broadcast itself is design #632, #634.
 pub(crate) fn mod_action(
     w: &mut World,
     h: HouseId,
     action_id: u8,
     source: Option<ObjectId>,
     target: ModTarget,
+    choice: Option<ChoiceEvent>,
 ) {
     if !wants_mod_action(w) {
         return;
     }
     let target_cell = match target {
-        ModTarget::None => None,
+        ModTarget::None | ModTarget::Choice { .. } => None,
         ModTarget::Cell(cell) => Some(cell),
         ModTarget::SelfActor => source.and_then(|id| w.obj(id)).map(|o| o.pos.cell()),
         ModTarget::Unit(id) => w.obj(id).map(|o| o.pos.cell()),
@@ -410,6 +446,7 @@ pub(crate) fn mod_action(
                 source,
                 target,
                 target_cell,
+                choice,
             },
         });
     }
@@ -2803,7 +2840,14 @@ fn full_action_batch_preserves_interleaving_and_the_earliest_other_matches() {
     for i in 0..160 {
         production_cancelled(&mut w, HouseId(0), of, i);
         if i % 10 == 9 {
-            mod_action(&mut w, HouseId(0), (i / 10) as u8, None, ModTarget::None);
+            mod_action(
+                &mut w,
+                HouseId(0),
+                (i / 10) as u8,
+                None,
+                ModTarget::None,
+                None,
+            );
         }
     }
     let events = w.gameplay_events.as_ref().unwrap();
@@ -2821,6 +2865,7 @@ fn full_action_batch_preserves_interleaving_and_the_earliest_other_matches() {
                     source: None,
                     target: ModTarget::None,
                     target_cell: None,
+                    choice: None,
                 }
             );
         }

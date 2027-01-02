@@ -422,7 +422,10 @@ fn order_cells(o: &Order) -> [Option<CellXY>; 3] {
         Order::ModAction { target, .. } => [
             match target {
                 crate::mod_actions::ModTarget::Cell(c) => Some(c),
-                _ => None,
+                crate::mod_actions::ModTarget::None
+                | crate::mod_actions::ModTarget::SelfActor
+                | crate::mod_actions::ModTarget::Unit(_)
+                | crate::mod_actions::ModTarget::Choice { .. } => None,
             },
             None,
             None,

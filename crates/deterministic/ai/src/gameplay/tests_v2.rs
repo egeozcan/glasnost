@@ -113,6 +113,7 @@ fn compile_documented_program(buf: &str, manifest: &str) -> Program {
     let buildings = manifest.contains("\"buildings\": true");
     let houses = manifest.contains("\"houses\": true");
     let override_victory = manifest.contains("\"override_victory\": true");
+    let hud = manifest.contains("\"hud\": true");
     let adapted = buf
         .replace("\"MTNK\"", "\"CART\"")
         .replace("\"GAPILL\"", "\"TOWER\"");
@@ -126,6 +127,7 @@ fn compile_documented_program(buf: &str, manifest: &str) -> Program {
             buildings,
             houses,
             override_victory,
+            hud,
         },
     )
     .unwrap_or_else(|e| panic!("doc manifest script failed to compile: {e}\n{manifest}"))
@@ -371,6 +373,7 @@ fn koth_custom_game_mode_and_victory_timing() {
             buildings: false,
             houses: true,
             override_victory: true,
+            hud: false,
         },
     )
     .unwrap();
@@ -559,6 +562,7 @@ fn wave_survival_mode_with_prng_spawns_tokens_orders_weapons_and_defeat() {
             buildings: true,
             houses: true,
             override_victory: true,
+            hud: false,
         },
     )
     .unwrap();
@@ -1296,6 +1300,7 @@ fn determinism_save_load_replay_and_regions_after_mutations() {
             buildings: true,
             houses: true,
             override_victory: true,
+            hud: false,
         },
     )
     .unwrap();
@@ -3506,6 +3511,7 @@ end"#;
         buildings: true,
         houses: false,
         override_victory: true,
+        hud: false,
     };
     let wave_prog =
         Program::compile_with(PUBLISHED_WAVE_SCRIPT, &["start"], Some(30), true, wave_opts)

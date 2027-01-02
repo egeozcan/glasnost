@@ -1714,7 +1714,7 @@ impl Client {
                 out.clear();
             }
             s.upgrade_panel.in_flight = None;
-            if s.play.world().mod_actions.is_some() {
+            if s.play.world().mod_actions.is_some() || s.play.world().mod_hud.is_some() {
                 s.reset_actions();
             }
             let mut blocked = false;

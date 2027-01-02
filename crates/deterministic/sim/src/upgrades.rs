@@ -418,6 +418,7 @@ mod tests {
                     tooltip: None,
                     icon: None,
                     hotkey: None,
+                    choice_only: false,
                     kind: ActionKind::Doctrine,
                     actors: vec![],
                     requires: vec![],

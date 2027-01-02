@@ -19,6 +19,10 @@ use glasnost_sim::gameplay::{
     superweapon_kind_name, type_speed_supported, valid_house, valid_player_house,
 };
 use glasnost_sim::mod_actions::{self, ModTarget};
+use glasnost_sim::mod_hud::{
+    self, ColorToken, HudBatchError, HudOp, IconToken, Objective, ObjectiveStatus, RecordInput,
+    RecordKindInput, Scope, StagedBatch,
+};
 use glasnost_sim::mod_options::{ModOptions, Value as OptionValue};
 use glasnost_sim::orders::{WINDOW_MAX, WINDOW_MIN};
 use glasnost_sim::rules::{Behaviour, Kind};
@@ -31,7 +35,7 @@ use moonseed::{
 use serde::{Deserialize, Serialize};
 
 use super::memory::{GameplayMemory, install_memory, read_memory};
-use super::{API_VERSION, EXT_PRELUDE, PRELUDE, Program, VERSION, VmFault};
+use super::{API_VERSION, EXT_PRELUDE, HUD_PRELUDE, PRELUDE, Program, VERSION, VmFault};
 use crate::lua_host::{FUEL, LOG_PRELUDE, read_logs};
 
 const ROSTER_LIMIT: usize = 256; // nocite: design: gameplay observation budget
@@ -56,6 +60,8 @@ const MAX_SUPERWEAPONS_PER_BATCH: usize = 4; // nocite: design: per-batch superw
 const MAX_SHROUD_OPS_PER_BATCH: usize = 16; // nocite: design: per-batch shroud/reveal budget
 const MAX_TERRAIN_OPS_PER_BATCH: usize = 32; // nocite: design: per-batch ore/overlay/terrain budget
 const MAX_SHROUD_RADIUS: i32 = 10; // spec: S-0409 Constants (largest sight radius: 10 cells)
+const MAX_HUD_ACTION_ID_BYTES: usize = 32; // nocite: design: #634 matches #632 action ID bound
+const MAX_HUD_TOKEN_BYTES: usize = 16; // nocite: design: #634 bounded HUD field and token names
 
 const MAX_VM_OBJECTS: u32 = 32_768; // nocite: design: Lua host per-call object budget
 const MAX_VM_STACK_SLOTS: u32 = 4096; // nocite: design: Lua host per-call stack budget
@@ -129,12 +135,14 @@ pub(super) struct Batch<'a> {
     pub timed: bool,
     pub facts: Option<&'a Events>,
     pub count: u32,
+    pub publisher_index: usize,
 }
 
 // nocite: design: two 32-bit PRNG state lanes
 pub(super) struct Output {
     pub memory: GameplayMemory,
     pub actions: Vec<Action>,
+    pub hud: Option<StagedBatch>,
     pub notice: Option<String>,
     pub logs: Vec<String>,
     pub prng: Option<[u32; 2]>,
@@ -151,6 +159,7 @@ struct PendingToken {
 #[derive(Default)]
 struct Handles {
     v2: bool,
+    hud: bool,
     options: Option<Table>,
     unit_tables: BTreeMap<ObjectId, Table>,
     unit_ids: BTreeMap<moonseed::ObjectId, ObjectId>,
@@ -162,9 +171,10 @@ struct Handles {
 }
 
 impl Handles {
-    fn new(v2: bool) -> Self {
+    fn new(v2: bool, hud: bool) -> Self {
         Self {
             v2,
+            hud,
             ..Self::default()
         }
     }
@@ -378,7 +388,13 @@ impl Handles {
         Ok(Some(t))
     }
 
-    fn event(&mut self, rt: &mut Runtime, w: &World, event: &Event) -> moonseed::Result<Table> {
+    fn event(
+        &mut self,
+        rt: &mut Runtime,
+        w: &World,
+        event: &Event,
+        recipient_index: usize,
+    ) -> moonseed::Result<Table> {
         match event.kind {
             EventKind::Entered
             | EventKind::Captured
@@ -557,6 +573,7 @@ impl Handles {
                     source,
                     target,
                     target_cell,
+                    choice,
                 } = event.extra
                 {
                     if let Some(def) = mod_actions::definitions(w)
@@ -565,7 +582,7 @@ impl Handles {
                         self.set(rt, &t, "action_id", def.id.as_str())?;
                     }
                     let (kind, target_id) = match target {
-                        ModTarget::None => ("none", None),
+                        ModTarget::None | ModTarget::Choice { .. } => ("none", None),
                         ModTarget::SelfActor => ("self", source),
                         ModTarget::Cell(_) => ("cell", None),
                         ModTarget::Unit(id) => ("unit", Some(id)),
@@ -574,6 +591,17 @@ impl Handles {
                     if let Some(cell) = target_cell {
                         self.set(rt, &t, "x", cell.x)?;
                         self.set(rt, &t, "y", cell.y)?;
+                    }
+                    if let Some(choice) = choice {
+                        self.set(rt, &t, "choice_key", choice.key_str())?;
+                        // nocite: design: #634 one-based global script position in combined manifest order
+                        self.set(rt, &t, "choice_publisher", i64::from(choice.publisher) + 1)?;
+                        self.set(
+                            rt,
+                            &t,
+                            "choice_is_mine",
+                            recipient_index == usize::from(choice.publisher),
+                        )?;
                     }
                     // IDs are snapshots. Only the current batch's checked
                     // handle tables can authorize writes, even for self.
@@ -734,7 +762,7 @@ fn install(
         game.raw_set(rt, "map", map_tbl)?;
     }
 
-    let mut handles = Handles::new(p.v2);
+    let mut handles = Handles::new(p.v2, p.hud);
     let entries = batch.options.as_slice().iter().map(|entry| {
         let value = match &entry.value {
             OptionValue::Bool(b) => Scalar::Bool(*b),
@@ -748,7 +776,7 @@ fn install(
     let mut count: usize = 0;
     if let Some(facts) = batch.facts {
         for event in facts.matching(p.interests) {
-            let item = handles.event(rt, w, event)?;
+            let item = handles.event(rt, w, event, batch.publisher_index)?;
             count += 1;
             events.raw_set(rt, count, item)?;
         }
@@ -933,6 +961,10 @@ fn run_inner(
         globals.raw_set(&mut rt, "_prng", prng_tbl.clone())?;
         globals.raw_set(&mut rt, "_query_yield", query_fn)?;
         run_prelude(&mut rt, &EXT_PRELUDE, "api_ext:")?;
+        if program.hud {
+            globals.raw_set(&mut rt, "_changes", queue.clone())?;
+            run_prelude(&mut rt, &HUD_PRELUDE, "api_hud:")?;
+        }
         Some(prng_tbl)
     } else {
         None
@@ -945,6 +977,7 @@ fn run_inner(
     let state_tbl = install_memory(&mut rt, memory)?;
     globals.raw_set(&mut rt, "memory", state_tbl.clone())?;
 
+    let publisher_index = batch.publisher_index;
     let mut handles = install(&mut rt, w, program, batch)?;
 
     // Execute user script with full `FUEL` budget and Wait API query handling.
@@ -1025,6 +1058,7 @@ fn run_inner(
     let mut out = Output {
         memory: GameplayMemory::new(),
         actions: Vec::new(),
+        hud: None,
         notice: None,
         logs: Vec::new(),
         prng: next_prng,
@@ -1068,9 +1102,10 @@ fn run_inner(
 
     let mut budgets = BatchBudgets::default();
     let mut tag_sim = TagSim::new(w);
+    let mut hud_ops: Vec<HudOp> = Vec::new();
     let mut prev = None;
     while let Some((key, value)) = queue.next(&mut rt, prev.as_ref())? {
-        let len = out.actions.len() + usize::from(out.notice.is_some());
+        let len = out.actions.len() + usize::from(out.notice.is_some()) + hud_ops.len();
         if len >= COMMAND_LIMIT {
             return Err(Fault::TooMany);
         }
@@ -1088,9 +1123,21 @@ fn run_inner(
             &mut tag_sim,
             &t,
             &mut out,
+            &mut hud_ops,
             detail,
         )?;
         prev = Some(key);
+    }
+
+    if !hud_ops.is_empty() {
+        let publisher = u8::try_from(publisher_index).map_err(|_| Fault::Value)?;
+        match mod_hud::stage_batch(w, publisher, &hud_ops) {
+            Ok(staged) => out.hud = Some(staged),
+            Err(err) => {
+                *detail = Some(err.to_string());
+                return Err(map_hud_error(err));
+            }
+        }
     }
 
     if program.v2 {
@@ -1877,6 +1924,469 @@ fn req_any_handle(handles: &Handles, v: &Value) -> Result<TargetRef, Fault> {
     handles.resolve_any(handle).ok_or(Fault::Target)
 }
 
+/// Strictly require a currently live mobile unit handle from this batch
+/// (never a pending spawn/transform token, building handle, or fake table).
+// nocite: design: #634 live mobile unit handles only for HUD attachments
+fn req_live_unit_only(handles: &Handles, w: &World, v: &Value) -> Result<ObjectId, Fault> {
+    let Value::Table(handle) = v else {
+        return Err(Fault::Target);
+    };
+    let Some(&id) = handles.unit_ids.get(&handle.id()) else {
+        return Err(Fault::Target);
+    };
+    if live_unit(w, id).is_none() {
+        return Err(Fault::Target);
+    }
+    Ok(id)
+}
+
+fn map_hud_error(err: HudBatchError) -> Fault {
+    match err {
+        HudBatchError::BatchLimitExceeded
+        | HudBatchError::CategoryLimitExceeded(_)
+        | HudBatchError::OfferIdOverflow => Fault::Budget,
+        HudBatchError::InvalidUnit => Fault::Target,
+        HudBatchError::Disabled
+        | HudBatchError::InactivePublisher
+        | HudBatchError::InvalidKey
+        | HudBatchError::InvalidLabel
+        | HudBatchError::InvalidScope
+        | HudBatchError::InvalidRange
+        | HudBatchError::InvalidCell
+        | HudBatchError::UnsubscribedChoice
+        | HudBatchError::ModActionsUnavailable
+        | HudBatchError::InvalidChoiceOption => Fault::Value,
+    }
+}
+
+fn parse_hud_key(rt: &Runtime, v: &Value) -> Result<String, Fault> {
+    let Value::String(s) = v else {
+        return Err(Fault::Value);
+    };
+    let text = s.to_str(rt).map_err(|_| Fault::Value)?;
+    if !mod_hud::valid_key(text) {
+        return Err(Fault::Value);
+    }
+    Ok(text.to_owned())
+}
+
+fn parse_hud_label(rt: &Runtime, v: &Value) -> Result<String, Fault> {
+    let Value::String(s) = v else {
+        return Err(Fault::Value);
+    };
+    let text = s.to_str(rt).map_err(|_| Fault::Value)?;
+    if !mod_hud::valid_label(text) {
+        return Err(Fault::Value);
+    }
+    Ok(text.to_owned())
+}
+
+fn parse_hud_scope(rt: &Runtime, w: &World, v: &Value) -> Result<Scope, Fault> {
+    match v {
+        Value::String(s) => {
+            let text = s.to_str(rt).map_err(|_| Fault::Value)?;
+            if text == "public" {
+                Ok(Scope::Public)
+            } else {
+                Err(Fault::Value)
+            }
+        }
+        Value::Integer(_) => Ok(Scope::House(req_player_house(w, v)?)),
+        _ => Err(Fault::Value),
+    }
+}
+
+fn parse_hud_u32(v: &Value, min: u32, max: u32) -> Result<u32, Fault> {
+    let Value::Integer(n) = v else {
+        return Err(Fault::Value);
+    };
+    let val = u32::try_from(*n).map_err(|_| Fault::Value)?;
+    if !(min..=max).contains(&val) {
+        return Err(Fault::Value);
+    }
+    Ok(val)
+}
+
+fn parse_hud_u8(v: &Value, min: u8, max: u8) -> Result<u8, Fault> {
+    let Value::Integer(n) = v else {
+        return Err(Fault::Value);
+    };
+    let val = u8::try_from(*n).map_err(|_| Fault::Value)?;
+    if !(min..=max).contains(&val) {
+        return Err(Fault::Value);
+    }
+    Ok(val)
+}
+
+fn parse_hud_color(rt: &Runtime, v: &Value) -> Result<ColorToken, Fault> {
+    match req_str(rt, v, MAX_HUD_TOKEN_BYTES)? {
+        "accent" => Ok(ColorToken::Accent),
+        "good" => Ok(ColorToken::Good),
+        "warning" => Ok(ColorToken::Warning),
+        "danger" => Ok(ColorToken::Danger),
+        "neutral" => Ok(ColorToken::Neutral),
+        _ => Err(Fault::Value),
+    }
+}
+
+fn parse_hud_icon(rt: &Runtime, v: &Value) -> Result<IconToken, Fault> {
+    match req_str(rt, v, MAX_HUD_TOKEN_BYTES)? {
+        "star" => Ok(IconToken::Star),
+        "flag" => Ok(IconToken::Flag),
+        "shield" => Ok(IconToken::Shield),
+        "bolt" => Ok(IconToken::Bolt),
+        "crate" => Ok(IconToken::Crate),
+        "clock" => Ok(IconToken::Clock),
+        "alert" => Ok(IconToken::Alert),
+        "dot" => Ok(IconToken::Dot),
+        _ => Err(Fault::Value),
+    }
+}
+
+fn parse_hud_status(rt: &Runtime, v: &Value) -> Result<ObjectiveStatus, Fault> {
+    match req_str(rt, v, MAX_HUD_TOKEN_BYTES)? {
+        "active" => Ok(ObjectiveStatus::Active),
+        "complete" => Ok(ObjectiveStatus::Complete),
+        "failed" => Ok(ObjectiveStatus::Failed),
+        _ => Err(Fault::Value),
+    }
+}
+
+/// Strictly bounded dense array decoder for choice card `options` (`2..=4` unique
+/// registered `choice_only` stable action IDs).
+// nocite: design: #634 bounded choice options array scan (at most 5 steps)
+fn parse_hud_options(
+    rt: &mut Runtime,
+    w: &World,
+    handles: &Handles,
+    opt_tbl: &Table,
+) -> Result<Vec<u8>, Fault> {
+    if handles.resolve_any(opt_tbl).is_some() {
+        return Err(Fault::Value);
+    }
+    let defs = mod_actions::definitions(w).ok_or(Fault::Value)?;
+    let mut slots: [Option<u8>; mod_hud::MAX_CHOICE_OPTIONS] = [None; mod_hud::MAX_CHOICE_OPTIONS];
+    let mut count: usize = 0;
+    let mut prev = None;
+    while let Some((k, v)) = opt_tbl.next(rt, prev.as_ref())? {
+        count += 1;
+        if count > mod_hud::MAX_CHOICE_OPTIONS {
+            return Err(Fault::Value);
+        }
+        let Value::Integer(n) = k else {
+            return Err(Fault::Value);
+        };
+        let Ok(pos) = usize::try_from(n) else {
+            return Err(Fault::Value);
+        };
+        if !(1..=mod_hud::MAX_CHOICE_OPTIONS).contains(&pos) || slots[pos - 1].is_some() {
+            return Err(Fault::Value);
+        }
+        let action_str = req_str(rt, &v, MAX_HUD_ACTION_ID_BYTES)?;
+        let action_idx = mod_actions::lookup(w, action_str).ok_or(Fault::Value)?;
+        let def = defs
+            .actions
+            .get(usize::from(action_idx))
+            .ok_or(Fault::Value)?;
+        if !def.choice_only {
+            return Err(Fault::Value);
+        }
+        slots[pos - 1] = Some(action_idx);
+        prev = Some(k);
+    }
+    if count < mod_hud::MIN_CHOICE_OPTIONS {
+        return Err(Fault::Value);
+    }
+    let mut options = Vec::with_capacity(count);
+    let mut seen = 0u64;
+    for slot in &slots[..count] {
+        let Some(idx) = *slot else {
+            return Err(Fault::Value);
+        };
+        let bit = 1u64 << idx;
+        if seen & bit != 0 {
+            return Err(Fault::Value);
+        }
+        seen |= bit;
+        options.push(idx);
+    }
+    Ok(options)
+}
+
+#[derive(Clone, Copy)]
+enum HudKind {
+    Objective,
+    Score,
+    Resource,
+    Timer,
+    Choice,
+    Ring,
+    Badge,
+    Bar,
+    Marker,
+    Ping,
+}
+
+impl HudKind {
+    const fn max_fields(self) -> usize {
+        // nocite: design: #634 exact schema field counts per HUD widget kind
+        match self {
+            Self::Objective => 4,
+            Self::Timer | Self::Choice => 5,
+            Self::Badge | Self::Bar | Self::Marker => 6,
+            Self::Score | Self::Resource | Self::Ring | Self::Ping => 7,
+        }
+    }
+}
+
+/// Strictly bounded single-pass record validator for `game.hud.set(id, record)`.
+/// Rejects unknown keys, extra fields, non-string keys, scalar coercion,
+/// nested tables, cycles, and oversized strings without scanning unbounded VM tables.
+// nocite: design: #634 bounded declarative HUD record validation
+#[allow(clippy::too_many_lines)]
+fn decode_hud_set(
+    rt: &mut Runtime,
+    w: &World,
+    handles: &Handles,
+    id_val: &Value,
+    rec_val: &Value,
+) -> Result<HudOp, Fault> {
+    let id = parse_hud_key(rt, id_val)?;
+    let Value::Table(rec) = rec_val else {
+        return Err(Fault::Value);
+    };
+    if handles.resolve_any(rec).is_some() {
+        return Err(Fault::Value);
+    }
+    let kind_val: Value = rec.raw_get(rt, "kind")?;
+    let hud_kind = match req_str(rt, &kind_val, MAX_HUD_TOKEN_BYTES)? {
+        "objective" => HudKind::Objective,
+        "score" => HudKind::Score,
+        "resource" => HudKind::Resource,
+        "timer" => HudKind::Timer,
+        "choice" => HudKind::Choice,
+        "ring" => HudKind::Ring,
+        "badge" => HudKind::Badge,
+        "bar" => HudKind::Bar,
+        "marker" => HudKind::Marker,
+        "ping" => HudKind::Ping,
+        _ => return Err(Fault::Value),
+    };
+
+    let max_fields = hud_kind.max_fields();
+    let mut scope: Option<Scope> = None;
+    let mut label: Option<String> = None;
+    let mut status: Option<ObjectiveStatus> = None;
+    let mut value: Option<u32> = None;
+    let mut cap: Option<u32> = None;
+    let mut house: Option<HouseId> = None;
+    let mut color: Option<ColorToken> = None;
+    let mut icon: Option<IconToken> = None;
+    let mut ticks: Option<u32> = None;
+    let mut options_tbl: Option<Table> = None;
+    let mut x: Option<i32> = None;
+    let mut y: Option<i32> = None;
+    let mut radius: Option<u8> = None;
+    let mut progress: Option<u8> = None;
+    let mut unit: Option<ObjectId> = None;
+    let mut pips: Option<u8> = None;
+
+    let mut count: usize = 0;
+    let mut prev = None;
+    while let Some((k, v)) = rec.next(rt, prev.as_ref())? {
+        count += 1;
+        if count > max_fields {
+            return Err(Fault::Value);
+        }
+        let Value::String(ks) = &k else {
+            return Err(Fault::Value);
+        };
+        let field = ks.to_str(rt).map_err(|_| Fault::Value)?;
+        if field.len() > MAX_HUD_TOKEN_BYTES {
+            return Err(Fault::Value);
+        }
+        match (hud_kind, field) {
+            (_, "kind") => {}
+            (_, "scope") => scope = Some(parse_hud_scope(rt, w, &v)?),
+            (
+                HudKind::Objective
+                | HudKind::Score
+                | HudKind::Resource
+                | HudKind::Timer
+                | HudKind::Choice,
+                "label",
+            ) => label = Some(parse_hud_label(rt, &v)?),
+            (HudKind::Objective, "status") => status = Some(parse_hud_status(rt, &v)?),
+            (HudKind::Score | HudKind::Resource | HudKind::Bar, "value") => {
+                value = Some(parse_hud_u32(&v, 0, mod_hud::MAX_VALUE)?);
+            }
+            (HudKind::Score | HudKind::Resource | HudKind::Bar, "cap") => {
+                cap = Some(parse_hud_u32(&v, mod_hud::MIN_CAP, mod_hud::MAX_VALUE)?);
+            }
+            (HudKind::Score, "house") => house = Some(req_player_house(w, &v)?),
+            (
+                HudKind::Score
+                | HudKind::Resource
+                | HudKind::Timer
+                | HudKind::Ring
+                | HudKind::Badge
+                | HudKind::Bar
+                | HudKind::Marker
+                | HudKind::Ping,
+                "color",
+            ) => color = Some(parse_hud_color(rt, &v)?),
+            (HudKind::Resource | HudKind::Badge | HudKind::Marker | HudKind::Ping, "icon") => {
+                icon = Some(parse_hud_icon(rt, &v)?);
+            }
+            (HudKind::Timer | HudKind::Choice | HudKind::Ping, "ticks") => {
+                ticks = Some(parse_hud_u32(&v, 1, mod_hud::MAX_TICKS)?);
+            }
+            (HudKind::Choice, "options") => {
+                let Value::Table(tbl) = v else {
+                    return Err(Fault::Value);
+                };
+                options_tbl = Some(tbl);
+            }
+            (HudKind::Ring | HudKind::Marker | HudKind::Ping, "x") => x = Some(req_i32(&v)?),
+            (HudKind::Ring | HudKind::Marker | HudKind::Ping, "y") => y = Some(req_i32(&v)?),
+            (HudKind::Ring, "radius") => {
+                radius = Some(parse_hud_u8(
+                    &v,
+                    mod_hud::MIN_RING_RADIUS,
+                    mod_hud::MAX_RING_RADIUS,
+                )?);
+            }
+            (HudKind::Ring, "progress") => {
+                progress = Some(parse_hud_u8(&v, 0, mod_hud::MAX_RING_PROGRESS)?);
+            }
+            (HudKind::Badge | HudKind::Bar, "unit") => {
+                unit = Some(req_live_unit_only(handles, w, &v)?);
+            }
+            (HudKind::Badge, "pips") => {
+                pips = Some(parse_hud_u8(
+                    &v,
+                    mod_hud::MIN_BADGE_PIPS,
+                    mod_hud::MAX_BADGE_PIPS,
+                )?);
+            }
+            _ => return Err(Fault::Value),
+        }
+        prev = Some(k);
+    }
+
+    let scope = scope.ok_or(Fault::Value)?;
+    let kind = match hud_kind {
+        HudKind::Objective => RecordKindInput::Objective(Objective {
+            label: label.ok_or(Fault::Value)?,
+            status: status.ok_or(Fault::Value)?,
+        }),
+        HudKind::Score => {
+            let value = value.ok_or(Fault::Value)?;
+            if let Some(c) = cap
+                && value > c
+            {
+                return Err(Fault::Value);
+            }
+            RecordKindInput::Score {
+                label: label.ok_or(Fault::Value)?,
+                value,
+                cap,
+                house,
+                color: color.unwrap_or_default(),
+            }
+        }
+        HudKind::Resource => {
+            let value = value.ok_or(Fault::Value)?;
+            if let Some(c) = cap
+                && value > c
+            {
+                return Err(Fault::Value);
+            }
+            RecordKindInput::Resource {
+                label: label.ok_or(Fault::Value)?,
+                icon: icon.ok_or(Fault::Value)?,
+                value,
+                cap,
+                color: color.unwrap_or_default(),
+            }
+        }
+        HudKind::Timer => RecordKindInput::Timer {
+            label: label.ok_or(Fault::Value)?,
+            remaining: ticks.ok_or(Fault::Value)?,
+            color: color.unwrap_or_default(),
+        },
+        HudKind::Choice => {
+            let opt_tbl = options_tbl.ok_or(Fault::Value)?;
+            let options = parse_hud_options(rt, w, handles, &opt_tbl)?;
+            RecordKindInput::Choice {
+                label: label.ok_or(Fault::Value)?,
+                remaining: ticks.ok_or(Fault::Value)?,
+                options,
+            }
+        }
+        HudKind::Ring => {
+            let cell = CellXY::new(x.ok_or(Fault::Value)?, y.ok_or(Fault::Value)?);
+            if !w.cells.usable(cell) {
+                return Err(Fault::Value);
+            }
+            RecordKindInput::Ring {
+                cell,
+                radius: radius.ok_or(Fault::Value)?,
+                color: color.ok_or(Fault::Value)?,
+                progress,
+            }
+        }
+        HudKind::Badge => RecordKindInput::Badge {
+            unit: unit.ok_or(Fault::Target)?,
+            icon: icon.ok_or(Fault::Value)?,
+            pips,
+            color: color.unwrap_or_default(),
+        },
+        HudKind::Bar => {
+            let unit = unit.ok_or(Fault::Target)?;
+            let value = value.ok_or(Fault::Value)?;
+            let cap = cap.ok_or(Fault::Value)?;
+            if value > cap {
+                return Err(Fault::Value);
+            }
+            RecordKindInput::Bar {
+                unit,
+                value,
+                cap,
+                color: color.unwrap_or_default(),
+            }
+        }
+        HudKind::Marker => {
+            let cell = CellXY::new(x.ok_or(Fault::Value)?, y.ok_or(Fault::Value)?);
+            if !w.cells.usable(cell) {
+                return Err(Fault::Value);
+            }
+            RecordKindInput::Marker {
+                cell,
+                icon: icon.ok_or(Fault::Value)?,
+                color: color.unwrap_or_default(),
+            }
+        }
+        HudKind::Ping => {
+            let cell = CellXY::new(x.ok_or(Fault::Value)?, y.ok_or(Fault::Value)?);
+            if !w.cells.usable(cell) {
+                return Err(Fault::Value);
+            }
+            RecordKindInput::Ping {
+                cell,
+                icon: icon.ok_or(Fault::Value)?,
+                remaining: ticks.ok_or(Fault::Value)?,
+                color: color.unwrap_or_default(),
+            }
+        }
+    };
+
+    Ok(HudOp::Set {
+        id,
+        record: RecordInput { scope, kind },
+    })
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn decode(
     rt: &mut Runtime,
@@ -1886,6 +2396,7 @@ fn decode(
     tag_sim: &mut TagSim,
     t: &Table,
     out: &mut Output,
+    hud_ops: &mut Vec<HudOp>,
     detail: &mut Option<String>,
 ) -> Result<(), Fault> {
     let tag: moonseed::LuaString = t.raw_get(rt, 1).map_err(|_| Fault::Value)?;
@@ -2568,6 +3079,25 @@ fn decode(
             };
             tag_sim.clear_tags(w, target);
             out.actions.push(Action::ClearTags { target, building });
+        }
+        "hud_set" | "hud_remove" | "hud_clear" => {
+            if !handles.hud {
+                return Err(Fault::Value);
+            }
+            if hud_ops.len() >= mod_hud::MAX_BATCH_OPS {
+                *detail = Some(format!(
+                    "HUD commands exceeded limit of {} per batch",
+                    mod_hud::MAX_BATCH_OPS
+                ));
+                return Err(Fault::Budget);
+            }
+            let op = match name.as_str() {
+                "hud_set" => decode_hud_set(rt, w, handles, &a2, &a3)?,
+                "hud_remove" => HudOp::Remove(parse_hud_key(rt, &a2)?),
+                "hud_clear" => HudOp::Clear,
+                _ => unreachable!(),
+            };
+            hud_ops.push(op);
         }
         _ => return Err(Fault::Value),
     }

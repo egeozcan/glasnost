@@ -90,22 +90,89 @@ pub(crate) fn available(
     Rect::new(area.x, top, width, bottom - top)
 }
 
-/// Leave chat and announcements beside the panel on wide battlefields
-/// and above it on narrower ones. Use the same targets as pointer input.
+/// Leave chat and announcements beside bottom-left panels on wide battlefields
+/// and above them on narrower ones, while trimming width for right-anchored mod
+/// HUD panels and clearing top-left ones. Use the same targets as pointer input.
+// nocite: design: #634 directional reservation across mod_actions, upgrades, and mod_hud
 pub fn notice_area(map: Rect, countdowns: Rect, targets: &Targets<HudHit>) -> Option<Rect> {
-    if let Some(panel) = crate::mod_actions::bounds(targets) {
-        return Some(free_space(map, countdowns, panel.y, panel.right()));
+    let mod_action = crate::mod_actions::bounds(targets);
+    let upgrade = targets
+        .rect_of(&HudHit::Upgrade(Action::Toggle))
+        .map(|badge| {
+            let panel = targets
+                .rect_of(&HudHit::Upgrade(Action::Panel))
+                .unwrap_or(badge);
+            (panel.y, badge.right().max(panel.right()))
+        });
+    let mod_hud = crate::mod_hud::bounds(targets);
+    if mod_action.is_none() && upgrade.is_none() && mod_hud.is_none() {
+        return None;
     }
-    let badge = targets.rect_of(&HudHit::Upgrade(Action::Toggle))?;
-    let panel = targets
-        .rect_of(&HudHit::Upgrade(Action::Panel))
-        .unwrap_or(badge);
-    Some(free_space(
-        map,
-        countdowns,
-        panel.y,
-        badge.right().max(panel.right()),
-    ))
+
+    let hud_bottom_left =
+        mod_hud.filter(|r| r.centre().x <= map.centre().x && r.centre().y >= map.centre().y);
+    let hud_right = mod_hud.filter(|r| r.centre().x > map.centre().x);
+    let hud_top_left =
+        mod_hud.filter(|r| r.centre().x <= map.centre().x && r.centre().y < map.centre().y);
+
+    let mut bl: Option<(i32, i32)> = None;
+    let mut add_bl = |top: i32, right: i32| {
+        bl = Some(match bl {
+            Some((t, r)) => (t.min(top), r.max(right)),
+            None => (top, right),
+        });
+    };
+    if let Some(panel) = mod_action {
+        add_bl(panel.y, panel.right());
+    }
+    if let Some((top, right)) = upgrade {
+        add_bl(top, right);
+    }
+    if let Some(panel) = hud_bottom_left {
+        add_bl(panel.y, panel.right());
+    }
+
+    let mut space = if let Some((top, right)) = bl {
+        free_space(map, countdowns, top, right)
+    } else {
+        let mut s = map;
+        if !s.intersect(&countdowns).is_empty() {
+            let left = countdowns.x - s.x - 4;
+            let below = s.bottom() - countdowns.bottom();
+            if left >= MIN_PANEL_WIDTH {
+                s.w = left;
+            } else if below >= 30 {
+                s.h = below;
+                s.y = countdowns.bottom();
+            }
+        }
+        s
+    };
+
+    if let Some(hr) = hud_right
+        && !space.intersect(&hr).is_empty()
+    {
+        let left_w = (hr.x - 4 - space.x).max(0);
+        let below_y = hr.bottom() + 4;
+        let below_h = space.bottom() - below_y;
+        if left_w >= MIN_PANEL_WIDTH || below_h < 30 {
+            space.w = space.w.min(left_w);
+        } else {
+            space.y = below_y;
+            space.h = below_h;
+        }
+    }
+
+    if let Some(htl) = hud_top_left
+        && !space.intersect(&htl).is_empty()
+    {
+        let below_y = htl.bottom() + 4;
+        let below_h = (space.bottom() - below_y).max(0);
+        space.y = below_y;
+        space.h = below_h;
+    }
+
+    Some(space)
 }
 
 fn free_space(map: Rect, countdowns: Rect, top: i32, right: i32) -> Rect {

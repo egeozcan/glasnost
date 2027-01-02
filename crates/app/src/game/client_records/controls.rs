@@ -19,7 +19,11 @@ impl Client {
 
     fn file_hit(&self, p: Point) -> Option<Hit> {
         if !self.files.modal()
-            && (self.shell.screen != Screen::Game || self.session.as_ref().is_none_or(|s| s.paused))
+            && (self.shell.screen != Screen::Game
+                || self
+                    .session
+                    .as_ref()
+                    .is_none_or(|s| s.paused || s.choice_modal_open()))
         {
             return None;
         }
@@ -159,7 +163,10 @@ impl Client {
         if self.files.viewer.is_none()
             || self.shell.screen != Screen::Game
             || !down
-            || self.session.as_ref().is_none_or(|s| s.paused)
+            || self
+                .session
+                .as_ref()
+                .is_none_or(|s| s.paused || s.choice_modal_open())
         {
             return false;
         }
@@ -185,9 +192,15 @@ impl Client {
             }
             Key::Enter => {
                 if let Some(s) = &mut self.session {
+                    let was_modal = s.choice_modal_open();
                     s.sidebar_key(SideKey::Press {
                         shift: self.mods.force_select,
                     });
+                    if s.choice_modal_open() != was_modal {
+                        self.held = [false; 4];
+                        self.cancel_game_gesture();
+                        self.action_consumed |= 1u32 << 27;
+                    }
                 }
                 return true;
             }
@@ -313,7 +326,9 @@ impl Client {
                 if ran {
                     // Client::update scrolls once after a live tick.
                     self.files.last_pan = Some(now);
-                } else if let Some(at) = self.files.pan_deadline(s, self.held, now) {
+                } else if !s.choice_modal_open()
+                    && let Some(at) = self.files.pan_deadline(s, self.held, now)
+                {
                     if now >= at {
                         s.scroll_cycle(now.max(0) as u64, self.held, true);
                         self.files.last_pan = Some(now);

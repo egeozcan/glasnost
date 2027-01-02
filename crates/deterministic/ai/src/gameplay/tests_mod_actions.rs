@@ -23,6 +23,7 @@ fn rules() -> Arc<SimRules> {
         tooltip: None,
         icon: None,
         hotkey: None,
+        choice_only: false,
         kind: ActionKind::Ability,
         actors: vec![],
         requires: vec![],
@@ -159,6 +160,20 @@ fn subscriptions_infer_v2_and_preserve_unsubscribed_v2_identity() {
             .unwrap()
             .digest()
     );
+    // nocite: design: #634 hud: true changes digest while hud: false preserves exact v2+mod_action digest.
+    let with_hud = Program::compile_with(
+        "",
+        &["victory", "mod_action"],
+        None,
+        false,
+        ProgramOptions {
+            hud: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(with_hud.hud());
+    assert_ne!(with_hud.digest(), both.digest());
     let mut g = opening(false);
     assert!(g.set_gameplay_scripts(&[old]).is_err());
     g.set_gameplay_scripts(&[p]).unwrap();

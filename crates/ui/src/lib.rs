@@ -19,6 +19,7 @@ pub mod mapgen;
 pub mod mappick;
 pub mod menu;
 pub mod mod_actions;
+pub mod mod_hud;
 pub mod modes;
 pub mod mods;
 pub mod netmenu;

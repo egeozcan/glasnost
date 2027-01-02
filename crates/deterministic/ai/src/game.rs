@@ -504,8 +504,15 @@ impl Game {
         )?;
         Self::reserve_gameplay_ids(&mut self.world, &scripts)?;
         let override_v = scripts.override_victory();
+        let mod_hud = scripts.has_hud().then(|| {
+            Box::new(glasnost_sim::mod_hud::State::new(
+                scripts.hud_eligible_mask(),
+                scripts.hud_subscriber_mask(),
+            ))
+        });
         self.options_locked = true;
         self.gameplay = Some(scripts);
+        self.world.mod_hud = mod_hud;
         if override_v {
             self.world.gameplay_ext_mut().override_victory = true;
         } else if let Some(ext) = self.world.gameplay_ext.as_deref_mut() {
@@ -1358,6 +1365,11 @@ impl Game {
                         "unexpected gameplay extension in non-scripted save".into(),
                     ));
                 }
+                if world.mod_hud.is_some() {
+                    return Err(SaveError::Format(
+                        "unexpected mod HUD state in non-scripted save".into(),
+                    ));
+                }
             }
             Some(scripts) => {
                 if !scripts.has_v2() && world.gameplay_ext.as_ref().is_some_and(|g| !g.is_empty()) {
@@ -1382,6 +1394,46 @@ impl Game {
                     return Err(SaveError::Format(
                         "unexpected gameplay world state before any v2 script could commit".into(),
                     ));
+                }
+                if scripts.has_hud() != world.mod_hud.is_some() {
+                    return Err(SaveError::Format(
+                        "mod HUD presence disagrees with gameplay scripts".into(),
+                    ));
+                }
+                if let Some(hud) = world.mod_hud.as_deref() {
+                    if hud.eligible_mask != scripts.hud_eligible_mask()
+                        || hud.active_mask != scripts.hud_active_mask()
+                        || hud.subscriber_mask != scripts.hud_subscriber_mask()
+                    {
+                        return Err(SaveError::Format(
+                            "mod HUD publisher masks disagree with gameplay scripts".into(),
+                        ));
+                    }
+                    if !scripts.any_hud_could_commit(s.replay.ticks)
+                        && (!hud.records.is_empty() || hud.last_offer_id != 0)
+                    {
+                        return Err(SaveError::Format(
+                            "unexpected mod HUD state before any HUD script could commit".into(),
+                        ));
+                    }
+                    if !scripts.any_hud_choice_could_commit(s.replay.ticks)
+                        && hud.last_offer_id != 0
+                    {
+                        return Err(SaveError::Format(
+                            "unexpected mod HUD choice counter before any subscribed HUD script could commit"
+                                .into(),
+                        ));
+                    }
+                    for i in 0..scripts.len() {
+                        if !scripts.publisher_could_commit(i, s.replay.ticks)
+                            && hud.records.keys().any(|k| usize::from(k.publisher) == i)
+                        {
+                            return Err(SaveError::Format(
+                                "unexpected mod HUD records for a script that could not have committed"
+                                    .into(),
+                            ));
+                        }
+                    }
                 }
             }
         }

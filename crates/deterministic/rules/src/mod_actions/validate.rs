@@ -113,6 +113,10 @@ impl Context<'_> {
         }
         self.types(&a.actors)?;
         let global = a.actors.is_empty();
+        // nocite: design: #634 choice-only actions are global, untargeted, and hotkey-free
+        if a.choice_only && (!global || a.target != TargetKind::None || a.hotkey.is_some()) {
+            return Err("choice_only actions must be global, untargeted, and have no hotkey");
+        }
         if a.kind == ActionKind::Doctrine {
             if !global
                 || a.target != TargetKind::None

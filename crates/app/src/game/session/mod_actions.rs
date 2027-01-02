@@ -67,7 +67,7 @@ enum Hit {
 }
 
 impl Session {
-    fn action_house(&self) -> Option<HouseId> {
+    pub(super) fn action_house(&self) -> Option<HouseId> {
         let h = self.play.local?;
         (self.orders_live
             && (!self.network || self.play.outbox.is_some())
@@ -89,6 +89,7 @@ impl Session {
         self.actions = Actions::default();
         self.actions.changed();
         self.upgrade_panel = Default::default();
+        self.reset_mod_hud();
         // A replaced catalogue can reuse all the same compact indices.
         self.targets
             .list
@@ -103,15 +104,39 @@ impl Session {
         (self.play.local == Some(*house)).then_some(order)
     }
 
+    /// Pending choice submission `(offer_id, action_id)`, if any.
+    pub(in crate::game) fn pending_choice(&self) -> Option<(u64, u8)> {
+        match self.pending_action()? {
+            Order::ModAction {
+                action_id,
+                source: None,
+                target: ModTarget::Choice { offer_id },
+            } => Some((*offer_id, *action_id)),
+            _ => None,
+        }
+    }
+
     pub(in crate::game) fn resolve_action(&mut self, admitted: bool) {
-        let Some((house, _)) = self.actions.pending.take() else {
+        let Some((house, order)) = self.actions.pending.take() else {
             return;
         };
         // Only one action can reach application per house in this step.
         // Ignore failures from other players or a restored pending queue.
-        self.actions.panel.refused = self.play.local == Some(house)
+        let refused = self.play.local == Some(house)
             && (!admitted || self.play.world().failed_mod_actions.contains(&house));
-        self.actions.changed();
+        if matches!(
+            order,
+            Order::ModAction {
+                target: ModTarget::Choice { .. },
+                ..
+            }
+        ) {
+            self.mod_hud.choice_refused = refused;
+            self.mod_hud.changed();
+        } else {
+            self.actions.panel.refused = refused;
+            self.actions.changed();
+        }
     }
 
     pub(in crate::game) fn cancel_action(&mut self) -> bool {
@@ -222,20 +247,73 @@ impl Session {
         }
     }
 
+    /// Submit a choice card option by compact action index through the shared
+    /// `Order::ModAction` lockstep sink (#634).
+    pub(in crate::game) fn submit_choice_action(&mut self, offer_id: u64, action_id: u8) {
+        let Some(h) = self.action_house() else { return };
+        let w = self.play.world();
+        if self.route.held
+            || self.actions.pending.is_some()
+            || mod_actions::choice_status(w, h, action_id, offer_id)
+                .reason
+                .is_some()
+        {
+            return;
+        }
+        self.cancel_action();
+        self.play.tool = Tool::Select;
+        self.play.attack_move_armed = false;
+        self.drag = None;
+        self.disarm_box_select();
+        self.aim = None;
+        self.mod_hud.choice_refused = false;
+        self.submit_action(
+            h,
+            Binding {
+                id: action_id,
+                source: None,
+            },
+            ModTarget::Choice { offer_id },
+        );
+    }
+
+    /// Submit a choice card option by declared stable action ID (#634).
+    #[allow(dead_code)]
+    pub(in crate::game) fn submit_choice_action_by_id(&mut self, offer_id: u64, id: &str) {
+        let Some(index) = mod_actions::lookup(self.play.world(), id) else {
+            return;
+        };
+        self.submit_choice_action(offer_id, index);
+    }
+
     fn submit_action(&mut self, h: HouseId, b: Binding, target: ModTarget) {
         // Only the simulation may check occupant and movement reservations.
         // A plausible click always travels through the same local/net sink.
+        let is_choice = matches!(target, ModTarget::Choice { .. });
         if !mod_actions::preview(self.play.world(), h, b.id, b.source, target) {
-            self.actions.panel.refused = true;
+            if is_choice {
+                self.mod_hud.choice_refused = true;
+                self.mod_hud.changed();
+            } else {
+                self.actions.panel.refused = true;
+            }
             return;
         }
         let order = mod_actions::order(b.id, b.source, target);
         let given = self.play.issue(vec![order.clone()]) != 0;
-        self.actions.panel.refused = !given;
-        if given {
-            self.actions.pending = Some((h, order));
+        if is_choice {
+            self.mod_hud.choice_refused = !given;
+            if given {
+                self.actions.pending = Some((h, order));
+            }
+            self.mod_hud.changed();
+        } else {
+            self.actions.panel.refused = !given;
+            if given {
+                self.actions.pending = Some((h, order));
+            }
+            self.actions.changed();
         }
-        self.actions.changed();
     }
 
     // spec: S-0214 claim 35, S-0409 Terms, S-0516 claim 26. The object
@@ -372,7 +450,13 @@ impl Session {
             Control::Cancel => {
                 panel.aiming = None;
             }
-            Control::Toggle => panel.open = !panel.open,
+            Control::Toggle => {
+                panel.open = !panel.open;
+                if panel.open {
+                    self.mod_hud.panel.compact_sheet_open = false;
+                    self.mod_hud.changed();
+                }
+            }
             _ if !panel.open => return,
             Control::Back => panel.info = None,
             Control::Info(b) => panel.info = Some((b, 0)),
@@ -427,9 +511,9 @@ impl Session {
         };
         let w = self.play.world();
         let Some(index) = mod_actions::definitions(w).and_then(|d| {
-            d.actions
-                .iter()
-                .position(|a| a.hotkey.as_deref().is_some_and(|s| s.starts_with(key)))
+            d.actions.iter().position(|a| {
+                !a.choice_only && a.hotkey.as_deref().is_some_and(|s| s.starts_with(key))
+            })
         }) else {
             return false;
         };

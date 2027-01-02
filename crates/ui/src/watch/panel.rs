@@ -55,6 +55,7 @@ pub fn view(
     );
     if let Some(id) = radar_image {
         p.d.image(id, radar);
+        crate::mod_hud::draw_radar_overlay(&mut p.d, radar, &m.radar_overlays);
         // spec: S-0410 claim 11 (the battlefield outline over the radar map)
         if let Some(b) = m.view_box {
             for (a, c) in view_box_lines(b, Point::new(radar.x, radar.y)) {
@@ -349,6 +350,7 @@ pub fn view_compact(
         d.fill(radar, colour::BACKDROP);
         if let Some(id) = radar_image {
             d.image(id, radar);
+            crate::mod_hud::draw_radar_overlay(&mut d, radar, &m.radar_overlays);
             if let Some(b) = m.view_box {
                 for (a, c) in view_box_lines(b, Point::new(radar.x, radar.y)) {
                     d.line(a, c, VIEW_BOX_INK);

@@ -670,6 +670,11 @@ pub struct World {
     /// Doctrine ownership and ability usage. Stored in the optional save extension.
     #[serde(skip)]
     pub mod_actions: Option<Box<crate::mod_actions::Progress>>,
+    /// Declarative mod HUD widgets and world-space indicators (#634). Saved
+    /// and hashed via the `MOD_HUD_BIT` extension so ordinary worlds keep
+    /// their exact bytes.
+    #[serde(skip)]
+    pub mod_hud: Option<Box<crate::mod_hud::State>>,
     /// Presentation only. Houses whose admitted action failed at the last
     /// order boundary, in house order. At most one action per house (#632).
     #[serde(skip)]

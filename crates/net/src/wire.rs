@@ -75,8 +75,9 @@ pub const MAGIC: [u8; 2] = *b"GN";
 /// Version 18 adds the optional skirmish upgrade purchase order.
 /// Version 19 adds typed lobby options and binds the generated map source.
 /// Version 20 adds mod-defined actions with optional sources and typed targets.
+/// Version 21 (#634) adds `ModTarget::Choice { offer_id }` for scripted HUD choice cards.
 // nocite: our own netcode
-pub const WIRE_VERSION: u8 = 20;
+pub const WIRE_VERSION: u8 = 21;
 
 /// The sender byte of the relay's own messages. No slot table has this many
 /// slots (a game has at most eight players), so no peer has this slot.
@@ -841,6 +842,7 @@ mod tests {
             ModTarget::SelfActor,
             ModTarget::Unit(ObjectId(u32::MAX)),
             ModTarget::Cell(CellXY::new(i32::MIN, i32::MAX)),
+            ModTarget::Choice { offer_id: u64::MAX },
         ];
         for target in targets {
             let order = Order::ModAction {
@@ -940,6 +942,11 @@ mod tests {
                 action_id: 2,
                 source: None,
                 target: ModTarget::Cell(CellXY::new(4, 5)),
+            },
+            Order::ModAction {
+                action_id: 3,
+                source: None,
+                target: ModTarget::Choice { offer_id: 42 },
             },
         ]
     }

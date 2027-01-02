@@ -35,10 +35,14 @@ const UPGRADE_BIT: u32 = 1 << 31;
 const GAMEPLAY_EXT_BIT: u32 = 1 << 30;
 // nocite: design: bit 29 requires the bounded action section before gameplay_ext.
 const MOD_ACTION_BIT: u32 = 1 << 29;
+// nocite: design: #634 bit 28 requires the bounded mod HUD section before gameplay_ext.
+const MOD_HUD_BIT: u32 = 1 << 28;
 // nocite: design: maximum encoded progress for 256 houses and 4096 actor uses.
 const MAX_ACTION_BYTES: usize = 512 * 1024;
+// nocite: design: #634 maximum encoded mod HUD state (208 records).
+const MAX_HUD_BYTES: usize = crate::mod_hud::MAX_HUD_SAVE_BYTES;
 // nocite: design: combined mask of recognized world save extension bits
-const EXT_MASK: u32 = UPGRADE_BIT | GAMEPLAY_EXT_BIT | MOD_ACTION_BIT;
+const EXT_MASK: u32 = UPGRADE_BIT | GAMEPLAY_EXT_BIT | MOD_ACTION_BIT | MOD_HUD_BIT;
 
 /// The version on a snapshot of this world.
 pub fn format_version(w: &World) -> u32 {
@@ -48,6 +52,9 @@ pub fn format_version(w: &World) -> u32 {
     }
     if w.mod_actions.is_some() {
         v |= MOD_ACTION_BIT;
+    }
+    if w.mod_hud.is_some() {
+        v |= MOD_HUD_BIT;
     }
     if w.gameplay_ext.as_ref().is_some_and(|g| !g.is_empty()) {
         v |= GAMEPLAY_EXT_BIT;
@@ -65,6 +72,8 @@ pub struct State<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     mod_actions: Option<&'a crate::mod_actions::Progress>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    mod_hud: Option<&'a crate::mod_hud::State>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     gameplay_ext: Option<&'a crate::gameplay::GameplayExt>,
 }
 
@@ -74,6 +83,7 @@ pub fn state(w: &World) -> State<'_> {
         world: w,
         upgrades: w.upgrades.as_deref(),
         mod_actions: w.mod_actions.as_deref(),
+        mod_hud: w.mod_hud.as_deref(),
         gameplay_ext: w.gameplay_ext.as_deref().filter(|g| !g.is_empty()),
     }
 }
@@ -257,6 +267,20 @@ pub fn load(
     } else {
         tail
     };
+    let tail = if s.version & MOD_HUD_BIT != 0 {
+        // Only expose the maximum valid prefix to the decoder. A following
+        // gameplay extension has its own independent size limit.
+        let prefix = &tail[..tail.len().min(MAX_HUD_BYTES)];
+        let (hud, rest): (Option<Box<crate::mod_hud::State>>, _) =
+            postcard::take_from_bytes(prefix).map_err(|e| SaveError::Format(e.to_string()))?;
+        let Some(hud) = hud else {
+            return Err(SaveError::Format("empty mod HUD section".into()));
+        };
+        w.mod_hud = Some(hud);
+        &tail[prefix.len() - rest.len()..]
+    } else {
+        tail
+    };
     let tail = if s.version & GAMEPLAY_EXT_BIT != 0 {
         if tail.len() > crate::gameplay::MAX_GAMEPLAY_EXT_SAVE_BYTES {
             return Err(SaveError::Format(
@@ -280,6 +304,7 @@ pub fn load(
     holds_together(&w, &rules).map_err(SaveError::Format)?;
     w.rules = Some(rules);
     w.catalogue = Some(catalogue);
+    crate::mod_hud::validate(&w).map_err(SaveError::Format)?;
     crate::mod_actions::validate(&w).map_err(SaveError::Format)?;
     crate::upgrades::validate(&w).map_err(SaveError::Format)?;
     crate::gameplay::validate_ext(&w).map_err(SaveError::Format)?;

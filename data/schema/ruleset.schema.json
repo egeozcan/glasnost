@@ -178,6 +178,10 @@
           "maximum": 255,
           "minimum": 1
         },
+        "choice_only": {
+          "description": "Only selectable through a scripted HUD choice card, never the action panel (#634).",
+          "type": "boolean"
+        },
         "cooldown_ticks": {
           "description": "Ticks between uses of the same ability by the same source.",
           "type": "integer",

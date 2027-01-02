@@ -587,6 +587,7 @@ pub fn new_game(
         gameplay_events: None,
         upgrades: None,
         mod_actions: None,
+        mod_hud: None,
         failed_mod_actions: Vec::new(),
         gameplay_ext: None,
         v2_id_reserve: false,
