@@ -5,6 +5,8 @@ pub mod memory;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_mod_actions;
+#[cfg(test)]
 mod tests_v2;
 mod vm;
 
@@ -140,6 +142,10 @@ impl Program {
         if events.is_empty() && every.is_none() {
             return Err("Declare events or a timer with every".into());
         }
+        let max_events = EventKind::ALL.len() + 1; // nocite: design: start plus simulation facts
+        if events.len() > max_events {
+            return Err(format!("Use at most {max_events} gameplay events"));
+        }
         // nocite: design: range of the manifest timer field
         if every.is_some_and(|n| !(1..=1_000_000).contains(&n)) {
             return Err("Use every between 1 and 1000000 ticks".into());
@@ -153,9 +159,10 @@ impl Program {
                 let kind = EventKind::ALL
                     .into_iter()
                     .find(|k| k.name() == name)
-                    .ok_or(
-                        "Unknown gameplay event (expected start, entered, captured, damaged, destroyed, building_constructed, building_sold, building_captured, building_damaged, building_destroyed, production_queued, production_completed, production_cancelled, weapon_fired, superweapon_launched, house_defeated or victory)",
-                    )?;
+                    .ok_or_else(|| {
+                        let names = EventKind::ALL.map(EventKind::name).join(", ");
+                        format!("Unknown gameplay event (expected start, {names})")
+                    })?;
                 interests.add(kind)
             };
             if !fresh {
@@ -196,6 +203,10 @@ impl Program {
             hash.update(EventKind::V2.map(|k| u8::from(interests.contains(k))));
             hash.update((EXT_API.len() as u32).to_le_bytes());
             hash.update(EXT_API);
+            // nocite: design: #632 preserve the exact original v2 digest for non-listeners.
+            if interests.contains(EventKind::ModAction) {
+                hash.update(b"\0glasnost-gameplay-mod_action\0");
+            }
         }
         Ok(Self {
             chunk,
@@ -221,6 +232,11 @@ impl Program {
     /// The gameplay API version active for this program (`1` or `2`).
     pub fn api_version(&self) -> i32 {
         if self.v2 { API_VERSION } else { VERSION }
+    }
+
+    /// Whether this program declares the `mod_action` broadcast subscription.
+    pub fn subscribes_mod_action(&self) -> bool {
+        self.interests.contains(EventKind::ModAction)
     }
 
     /// Whether this program overrides default victory/elimination checks.
@@ -381,6 +397,12 @@ impl Scripts {
     /// Whether any installed program uses gameplay API v2.
     pub fn has_v2(&self) -> bool {
         self.programs.iter().any(|p| p.v2)
+    }
+
+    /// Configured listeners, including programs that faulted before a save.
+    /// Only active programs contribute to the tick's actual interests.
+    pub fn subscribes_mod_action(&self) -> bool {
+        self.programs.iter().any(Program::subscribes_mod_action)
     }
 
     /// Whether any script has touched extended state requiring `SCRIPTED_EXT_FORMAT`.

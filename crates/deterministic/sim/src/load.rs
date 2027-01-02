@@ -37,6 +37,8 @@ pub enum LoadError {
     /// The setup has more houses than a house id can name ([`MAX_HOUSES`];
     /// our own input validation, #334).
     TooManyHouses(usize),
+    /// Action rules are invalid or the opening world exceeds their limits.
+    ModActions(String),
 }
 
 /// The most houses a game can have: a house id is one byte.
@@ -46,6 +48,7 @@ pub const MAX_HOUSES: usize = 256;
 impl std::fmt::Display for LoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ModActions(message) => f.write_str(message),
             Self::UnknownCountry(c) => write!(f, "unknown country {c:?}"),
             Self::Setup(e) => write!(f, "{e}"),
             Self::TooManyHouses(n) => {
@@ -583,6 +586,8 @@ pub fn new_game(
         trace: Default::default(),
         gameplay_events: None,
         upgrades: None,
+        mod_actions: None,
+        failed_mod_actions: Vec::new(),
         gameplay_ext: None,
         v2_id_reserve: false,
         gameplay_object_cap: None,
@@ -590,6 +595,18 @@ pub fn new_game(
         scripted_creations: 0,
         pathfinder: Default::default(),
     };
+    rules
+        .validate_mod_actions()
+        .map_err(LoadError::ModActions)?;
+    let mut opening = OpeningBudget::default();
+    let actions = !setup.sandbox
+        && setup.skirmish.mode == crate::deathmatch::Mode::Standard
+        && rules.action_catalog().is_some();
+    if actions {
+        // Enable the same secondary effect and ID guards before placement
+        // as the action state will keep active from start_game onwards.
+        w.gameplay_object_cap = Some(0);
+    }
     let q = rules.quirks;
     if !setup.sandbox {
         // spec: S-0202 claim 14 (house creation, first round: one ranged draw R(450, 1800) per house of S-0009 claim 19's list, in its order, before the early phase; the result unused)
@@ -698,7 +715,7 @@ pub fn new_game(
 
     // Terrain objects (no draws), then pre-placed objects kind by kind
     // (S-0009 claim 43; S-0203 claim 3; S-0202 table).
-    objects::place_map_objects(&mut w, map, setup.sandbox);
+    objects::place_map_objects(&mut w, map, setup.sandbox, &mut opening)?;
 
     // Second recalculation pass (S-0010 claim 12): its tile animations
     // replace those started before it (S-0010 claim 19).
@@ -778,7 +795,7 @@ pub fn new_game(
         let _ = w.rng.ranged(0, 65535, q.ranged_draw_half_span);
     } else {
         // Starting units (S-0009 claims 45 and 46).
-        starting::give(&mut w, &bases, setup);
+        starting::give_with_budget(&mut w, &bases, setup, &mut opening)?;
     }
 
     if !setup.sandbox {
@@ -818,7 +835,51 @@ pub fn new_game(
     crate::regions::rebuild(&mut w);
     // spec: S-0401 claims 4 and 13 (the map growth switch, and the game-start rebuilding of the lists, which takes no draw and sees only terrain objects)
     crate::econ::resource::game_start(&mut w, map.basic.tiberium_growth.unwrap_or(true));
+    if actions {
+        w.gameplay_object_cap = None;
+        // Even shared systems created at the end of loading must fit in
+        // the budgets enforced when a peer restores the opening snapshot.
+        crate::mod_actions::budgets::validate(&w).map_err(LoadError::ModActions)?;
+        if w.objects.len() > crate::gameplay::MAX_WORLD_OBJECTS || w.next_id == u32::MAX {
+            return Err(OpeningBudget::exceeded());
+        }
+    }
     Ok(w)
+}
+
+/// Direct map and starting placements precede the first simulation step.
+/// Count even creation sets discarded after a failed placement.
+#[derive(Default)]
+pub(crate) struct OpeningBudget {
+    created: usize,
+}
+
+impl OpeningBudget {
+    fn exceeded() -> LoadError {
+        LoadError::ModActions("Opening placements exceed the mod action object budget".into())
+    }
+
+    pub(crate) fn create(
+        &mut self,
+        w: &mut World,
+        kind: Kind,
+        index: u32,
+        owner: Option<HouseId>,
+    ) -> Result<crate::world::ObjectId, LoadError> {
+        if w.object_cap_active() {
+            // nocite: design: #632 allows one full set of replacement attempts at load.
+            const MAX_OPENING_CREATIONS: usize = 2 * crate::gameplay::MAX_WORLD_OBJECTS;
+            let cost = objects::creation_set_size(w, kind, index);
+            if !w.has_id_headroom(cost, 0)
+                || w.objects.len().saturating_add(cost) > crate::gameplay::MAX_WORLD_OBJECTS
+                || self.created.saturating_add(cost) > MAX_OPENING_CREATIONS
+            {
+                return Err(Self::exceeded());
+            }
+            self.created += cost;
+        }
+        Ok(objects::create(w, kind, index, owner))
+    }
 }
 
 /// The unused-house cleanup (S-0009 claim 28). It runs when the game has

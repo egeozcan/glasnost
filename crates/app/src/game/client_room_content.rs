@@ -1157,7 +1157,11 @@ impl Client {
             if s.play.game.has_unbound_named_ai() {
                 return Err("Named mod AI requires shared mod scripts.".into());
             }
-            return Ok(());
+            return s
+                .play
+                .game
+                .validate_action_scripts()
+                .map_err(|e| e.to_string());
         };
         if s.map_id != b.map.hash || Some(shared.offer.id) != b.content {
             return Err(CHANGED.into());
@@ -1181,6 +1185,10 @@ impl Client {
         } else if s.play.game.has_unbound_named_ai() {
             return Err("Named mod AI requires shared mod scripts.".into());
         }
+        s.play
+            .game
+            .validate_action_scripts()
+            .map_err(|e| e.to_string())?;
         if let Some(saved) = &shared.saved {
             let file = &saved.file;
             file.core.check_start(&s.play.game)?;

@@ -14,6 +14,7 @@ use crate::combat::area::{Detonation, detonate};
 use crate::combat::data::WeaponId;
 use crate::econ::TypeRef;
 use crate::econ::placement::{Test, WallRule};
+use crate::mod_actions::ModTarget;
 use crate::orders::Order;
 use crate::rules::{Behaviour, Kind, Locomotor};
 use crate::superweapons::SwKind;
@@ -83,6 +84,8 @@ pub enum EventKind {
     HouseDefeated = 14, // nocite: design: gameplay v2 event bit
     /// The match outcome was determined by the simulation.
     Victory = 15, // nocite: design: gameplay v2 event bit
+    /// A house committed a mod-defined action in the order phase.
+    ModAction = 16, // nocite: design: #632 gameplay v2 event bit
 }
 
 impl EventKind {
@@ -105,6 +108,7 @@ impl EventKind {
             Self::SuperweaponLaunched => "superweapon_launched",
             Self::HouseDefeated => "house_defeated",
             Self::Victory => "victory",
+            Self::ModAction => "mod_action",
         }
     }
 
@@ -117,7 +121,7 @@ impl EventKind {
         Self::Destroyed,
     ];
 
-    /// Extended v2 subscriptions, in stable bit order.
+    /// Original v2 subscriptions in digest order. Later opt-ins have separate tags.
     // nocite: design: gameplay v2 event API
     pub const V2: [Self; 12] = [
         Self::BuildingConstructed,
@@ -136,7 +140,7 @@ impl EventKind {
 
     /// All subscriptions, in stable bit order.
     // nocite: design: gameplay event API
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Entered,
         Self::Captured,
         Self::Damaged,
@@ -153,6 +157,7 @@ impl EventKind {
         Self::SuperweaponLaunched,
         Self::HouseDefeated,
         Self::Victory,
+        Self::ModAction,
     ];
 }
 
@@ -232,6 +237,17 @@ pub enum EventExtra {
         losers: [u64; 4],
         /// True when no player house won.
         draw: bool,
+    },
+    /// Snapshot at commitment, before the effect can move or kill an object.
+    ModAction {
+        /// Canonical index in the match's immutable action definitions.
+        action_id: u8,
+        /// Actor for a unit or building ability.
+        source: Option<ObjectId>,
+        /// Validated target, preserving the distinction between self and unit.
+        target: ModTarget,
+        /// Resolved target cell, absent for untargeted actions.
+        target_cell: Option<CellXY>,
     },
 }
 
@@ -315,11 +331,31 @@ impl Events {
             .fold(0, u32::saturating_add)
     }
 
-    /// The first matching facts in tick order.
+    /// Keep all subscribed action commits and the earliest remaining matches
+    /// in tick order. Reservation is per listener and uses actual commits.
+    // nocite: design: #632 at most 16 action commits fit within EVENT_LIMIT
     pub fn matching(&self, interests: Interests) -> impl Iterator<Item = &Event> {
+        let reserved = if interests.contains(EventKind::ModAction) {
+            self.counts[EventKind::ModAction as usize] as usize
+        } else {
+            0
+        };
+        let mut ordinary = EVENT_LIMIT.saturating_sub(reserved);
         self.facts
             .iter()
-            .filter(move |e| interests.contains(e.kind))
+            .filter(move |e| {
+                if !interests.contains(e.kind) {
+                    return false;
+                }
+                if e.kind == EventKind::ModAction {
+                    return true;
+                }
+                if ordinary == 0 {
+                    return false;
+                }
+                ordinary -= 1;
+                true
+            })
             .take(EVENT_LIMIT)
     }
 
@@ -331,6 +367,51 @@ impl Events {
             }
             *count = count.saturating_add(1);
         }
+    }
+}
+
+/// Only listeners still active after the start batch arm this tick's journal.
+pub(crate) fn wants_mod_action(w: &World) -> bool {
+    w.gameplay_events
+        .as_ref()
+        .is_some_and(|events| events.interests.contains(EventKind::ModAction))
+}
+
+// spec: S-0213, S-0203 order phase. The broadcast itself is design #632.
+pub(crate) fn mod_action(
+    w: &mut World,
+    h: HouseId,
+    action_id: u8,
+    source: Option<ObjectId>,
+    target: ModTarget,
+) {
+    if !wants_mod_action(w) {
+        return;
+    }
+    let target_cell = match target {
+        ModTarget::None => None,
+        ModTarget::Cell(cell) => Some(cell),
+        ModTarget::SelfActor => source.and_then(|id| w.obj(id)).map(|o| o.pos.cell()),
+        ModTarget::Unit(id) => w.obj(id).map(|o| o.pos.cell()),
+    };
+    if let Some(events) = &mut w.gameplay_events {
+        events.record(Event {
+            kind: EventKind::ModAction,
+            id: ObjectId(0),
+            of: TypeRef {
+                kind: Kind::Building,
+                index: 0,
+            },
+            owner: Some(h),
+            pos: Pos::default(),
+            health: 0,
+            extra: EventExtra::ModAction {
+                action_id,
+                source,
+                target,
+                target_cell,
+            },
+        });
     }
 }
 
@@ -1112,29 +1193,7 @@ pub fn type_speed_supported(w: &World, kind: Kind, type_index: u32) -> bool {
 /// type (rejecting `Locomotor::Rocket`, non-`Fly` aircraft, and spawner-only
 /// aircraft).
 pub fn is_spawnable_mobile(w: &World, kind: Kind, type_index: u32) -> bool {
-    if !kind.is_mobile() {
-        return false;
-    }
-    let Some(u) = w.rules().unit(kind, type_index) else {
-        return false;
-    };
-    if u.locomotor == Locomotor::Rocket {
-        return false;
-    }
-    if kind == Kind::Aircraft {
-        if u.locomotor != Locomotor::Fly {
-            return false;
-        }
-        if w.rules()
-            .missiles
-            .spawners
-            .values()
-            .any(|s| s.spawned == type_index)
-        {
-            return false;
-        }
-    }
-    u.strength > 0
+    w.rules().is_spawnable_mobile(kind, type_index)
 }
 
 /// Whether `type_index` is a valid spawnable/transformable building type
@@ -2124,26 +2183,7 @@ impl Action {
 /// `bomb_disarm` is supported on `trigger_weapon_on` (`has_target = true`) and
 /// disarms the target's planted bomb without dealing ordinary area damage.
 pub fn trigger_weapon_supported(w: &World, weapon: WeaponId, has_target: bool) -> bool {
-    let Some(h) = w.rules().combat.warhead_of(weapon) else {
-        return true;
-    };
-    if h.mind_control
-        || h.ivan_bomb
-        || h.electric_assault
-        || h.parasite
-        || h.temporal
-        || h.is_locomotor
-        || h.airstrike
-        || h.direct_rocker
-        || h.makes_disguise
-        || h.nuke_maker
-    {
-        return false;
-    }
-    if h.bomb_disarm {
-        return has_target;
-    }
-    true
+    w.rules().trigger_weapon_supported(weapon, has_target)
 }
 
 fn trigger_weapon_inner(
@@ -2744,4 +2784,46 @@ fn clear_terrain_in_world(w: &mut World, cell: CellXY) {
     for id in ids {
         crate::objects::remove(w, id);
     }
+}
+
+// nocite: design #632 synthetic journal stress, including all 16 action slots.
+#[test]
+fn full_action_batch_preserves_interleaving_and_the_earliest_other_matches() {
+    let mut w = crate::testkit::combat_game(632);
+    let mut interests = Interests::default();
+    interests.add(EventKind::ProductionCancelled);
+    interests.add(EventKind::ModAction);
+    let mut journal = Box::<Events>::default();
+    journal.begin(interests);
+    w.gameplay_events = Some(journal);
+    let of = TypeRef {
+        kind: Kind::Vehicle,
+        index: 0,
+    };
+    for i in 0..160 {
+        production_cancelled(&mut w, HouseId(0), of, i);
+        if i % 10 == 9 {
+            mod_action(&mut w, HouseId(0), (i / 10) as u8, None, ModTarget::None);
+        }
+    }
+    let events = w.gameplay_events.as_ref().unwrap();
+    assert_eq!(events.count(interests), 176);
+    let mut delivered = events.matching(interests);
+    for i in 0..160 {
+        if i < 112 {
+            assert_eq!(delivered.next().unwrap().extra, EventExtra::Refund(i));
+        }
+        if i % 10 == 9 {
+            assert_eq!(
+                delivered.next().unwrap().extra,
+                EventExtra::ModAction {
+                    action_id: (i / 10) as u8,
+                    source: None,
+                    target: ModTarget::None,
+                    target_cell: None,
+                }
+            );
+        }
+    }
+    assert_eq!(delivered.next(), None);
 }

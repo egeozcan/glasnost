@@ -1663,6 +1663,43 @@ mod tests {
     }
 
     #[test]
+    fn mod_action_packages_require_a_matching_listener_and_valid_tree() {
+        let manifest = json!({
+            "schema": 1, "name": "Field Survey", "rules": ["survey.jsonc"],
+            "scripts": [{"file":"survey.lua","events":["mod_action"]}]
+        });
+        let mut rules = json!({
+            "schema":1,"mode":"patch","sim":{"general":{"mod_actions":{
+                "resources":[{"id":"ink","label":"Ink","cap":5}],
+                "actions":[
+                    {"id":"chart","label":"Chart","kind":"doctrine","target":"none",
+                     "effect":{"grant":{"id":"ink","amount":2}}},
+                    {"id":"report","label":"Report","kind":"ability","target":"none",
+                     "requires":["chart"],"cost":{"resource":{"id":"ink","amount":1}},
+                     "effect":"custom"}
+                ]
+            }}}
+        });
+        let run = |manifest: &serde_json::Value, rules: &serde_json::Value| {
+            sample(&[
+                ("mod.json", manifest.to_string().as_bytes()),
+                ("survey.jsonc", rules.to_string().as_bytes()),
+                ("survey.lua", b"game.notify(game.events[1].action_id)"),
+            ])
+        };
+        let report = run(&manifest, &rules).unwrap();
+        assert_eq!(report[0].scripts, 1);
+        assert_eq!(report[0].script_activations, [0]);
+        let mut wrong = manifest.clone();
+        wrong["scripts"][0]["events"][0] = json!("entered");
+        let err = run(&wrong, &rules).unwrap_err();
+        assert!(err.contains("mod_action"), "{err}");
+        rules["sim"]["general"]["mod_actions"]["actions"][1]["requires"] = json!(["absent"]);
+        let err = run(&manifest, &rules).unwrap_err();
+        assert!(err.contains("mod_actions"), "{err}");
+    }
+
+    #[test]
     fn animation_fallbacks_warn_and_all_invalid_entries_fail_in_primary_and_named_games() {
         let ai = package(&[
             ("mod.json", br#"{"schema":1,"name":"Players","ai":"main.lua","ais":[{"name":"Scout","file":"scout.lua"}]}"#),

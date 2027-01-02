@@ -60,7 +60,7 @@ If both players have the same [signaling service](../signaling/README.md) config
 
 ## Relay rooms
 
-A **relay** (`glasnost-relay`) manages rooms and forwards messages for desktop and browser clients. It forwards any shared files and needs no install. Use protocol **19** on the relay and all clients. Version 18 cannot join, even without mods. Optional direct WebRTC links can deliver orders sooner. The relay continues to carry every message if a direct link fails.
+A **relay** (`glasnost-relay`) manages rooms and forwards messages for desktop and browser clients. It forwards any shared files and needs no install. Use protocol **20** on the relay and all clients. Version 19 cannot join, even without mods. Optional direct WebRTC links can deliver orders sooner. The relay continues to carry every message if a direct link fails.
 
 What you need:
 

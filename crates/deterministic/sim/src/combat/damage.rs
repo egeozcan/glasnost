@@ -137,13 +137,29 @@ pub fn shot_e1(w: &World, firer: ObjectId, weapon: WeaponId) -> i32 {
         .mul(d(i64::from(dmg), mode), mode)
         .to_i32_common();
     // spec: S-0302 F1 (E₁ = trunc(RZ₅₃(E₀ × V_c)) for a firer with the veteran firepower bonus)
-    if has_ability(w, firer, Ability::Firepower) {
+    let e1 = if has_ability(w, firer, Ability::Firepower) {
         d(i64::from(e0), mode)
             .mul(r.combat.general.veteran_combat, mode)
             .to_i32_common()
     } else {
         e0
+    };
+    // nocite: design #632: add a whole percentage after the veteran
+    // multiplier, before the shared expected and actual damage paths split.
+    if e1 > 0
+        && let Some(h) = o.owner
+        && let Some(percent) = crate::mod_actions::percent(
+            w,
+            h,
+            crate::econ::tech::type_of(o),
+            crate::mod_actions::Modifier::Firepower,
+            None,
+        )
+    {
+        let boosted = i64::from(e1) * (100 + i64::from(percent)) / 100;
+        return boosted.min(i64::from(i32::MAX)) as i32;
     }
+    e1
 }
 
 /// The house armour factor A_h for a target (S-0302 claim 5): the factor of

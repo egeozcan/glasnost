@@ -312,10 +312,19 @@ impl ModChoice {
             .as_ref()
             .map(|p| p.rules.clone())
             .unwrap_or_default();
+        let subscribed = package.as_ref().is_some_and(|p| {
+            p.scripts
+                .iter()
+                .any(glasnost_ai::gameplay::Program::subscribes_mod_action)
+        });
         let menu = match work.check() {
-            Ok(()) => Box::pin(install::prepare_with_rules(&mut vfs, &rules))
-                .await
-                .map(Box::new),
+            Ok(()) => Box::pin(install::prepare_with_listener(
+                &mut vfs,
+                &rules,
+                Some(subscribed),
+            ))
+            .await
+            .map(Box::new),
             Err(why) => Err(why),
         };
         Done::Mod {
@@ -668,6 +677,7 @@ impl Client {
         if let Some(m) = package.filter(|m| !m.scripts.is_empty()) {
             game.set_gameplay_scripts(&m.scripts)?;
         }
+        game.validate_action_scripts()?;
         if default_ai.is_some() || has_named_seat || game.gameplay_script_count() != 0 {
             session.play.capture.refresh_start(game);
         }

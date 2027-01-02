@@ -50,7 +50,12 @@ fn beside(map: Rect, right: i32) -> Option<Rect> {
 /// Remaining vertical space between touch banners or radar at the top
 /// and command pills at the bottom. Use their actual hit rectangles, which
 /// already account for insets, orientation, groups and the More row.
-fn available(map: Rect, countdowns: Rect, targets: &Targets<HudHit>, full_height: i32) -> Rect {
+pub(crate) fn available(
+    map: Rect,
+    countdowns: Rect,
+    targets: &Targets<HudHit>,
+    full_height: i32,
+) -> Rect {
     let area = map.inset(7);
     let mut width = area.w.min(MAX_PANEL_WIDTH);
     // Leave room for chat and captions even on a narrow map.
@@ -88,12 +93,24 @@ fn available(map: Rect, countdowns: Rect, targets: &Targets<HudHit>, full_height
 /// Leave chat and announcements beside the panel on wide battlefields
 /// and above it on narrower ones. Use the same targets as pointer input.
 pub fn notice_area(map: Rect, countdowns: Rect, targets: &Targets<HudHit>) -> Option<Rect> {
+    if let Some(panel) = crate::mod_actions::bounds(targets) {
+        return Some(free_space(map, countdowns, panel.y, panel.right()));
+    }
     let badge = targets.rect_of(&HudHit::Upgrade(Action::Toggle))?;
     let panel = targets
         .rect_of(&HudHit::Upgrade(Action::Panel))
         .unwrap_or(badge);
-    let mut space = beside(map, panel.right().max(badge.right()))
-        .unwrap_or_else(|| Rect::new(map.x, map.y, map.w, panel.y - map.y - 4));
+    Some(free_space(
+        map,
+        countdowns,
+        panel.y,
+        badge.right().max(panel.right()),
+    ))
+}
+
+fn free_space(map: Rect, countdowns: Rect, top: i32, right: i32) -> Rect {
+    let mut space =
+        beside(map, right).unwrap_or_else(|| Rect::new(map.x, map.y, map.w, top - map.y - 4));
     if !space.intersect(&countdowns).is_empty() {
         let below = space.bottom() - countdowns.bottom();
         let left = countdowns.x - space.x - 4;
@@ -104,7 +121,7 @@ pub fn notice_area(map: Rect, countdowns: Rect, targets: &Targets<HudHit>) -> Op
             space.w = left;
         }
     }
-    Some(space)
+    space
 }
 
 fn chevron(d: &mut DrawList, x: i32, y: i32, up: bool, ink: Rgba) {
@@ -138,7 +155,7 @@ fn insignia(d: &mut DrawList, at: Point, effect: Effect, ink: Rgba) {
     }
 }
 
-fn label(effect: Effect, percent: u8) -> String {
+pub(crate) fn label(effect: Effect, percent: u8) -> String {
     match effect {
         Effect::TankSpeed => format!("Tank speed +{percent}%"),
         Effect::InfantryDiscount => format!("Infantry cost -{percent}%"),
@@ -163,7 +180,9 @@ pub fn view(
     if safe.w < SIDE_BY_SIDE || !upgrades::active_for(w, h) {
         return d;
     }
-    let rules = upgrades::rules(w).unwrap();
+    let Some(rules) = upgrades::rules(w) else {
+        return d;
+    };
     let a = upgrades::account(w, h).unwrap();
     let n = rules.offers.len() as i32;
     let full_height = BADGE_HEIGHT + 32 + 6 + n * 44;

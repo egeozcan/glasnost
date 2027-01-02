@@ -893,6 +893,10 @@ pub struct General {
     /// Optional per-player experience and upgrades for standard skirmishes.
     #[serde(default)]
     pub upgrades: Option<Upgrades>,
+    /// Optional doctrines and abilities for standard skirmishes (#632).
+    #[serde(default, deserialize_with = "crate::mod_actions::deserialize")]
+    #[schemars(with = "Option<crate::mod_actions::ModActions>")]
+    pub mod_actions: Option<crate::mod_actions::ModActions>,
     /// `CloseEnough`, cells (S-0209 F2).
     #[serde(default)]
     pub close_enough: Option<Decimal>,

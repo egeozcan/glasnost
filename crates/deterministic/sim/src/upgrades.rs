@@ -9,9 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::deathmatch::Mode;
 use crate::econ::{TypeRef, victory};
+use crate::mod_actions::{self, Modifier};
 use crate::orders::{self, Order};
 use crate::rules::Kind;
-use crate::world::{HouseId, HouseRole, ObjectId, World};
+use crate::world::{HouseId, ObjectId, World};
 
 // nocite: design: store sub-step movement in hundredths.
 const SCALE: u8 = 100;
@@ -49,7 +50,9 @@ pub struct Progress {
 }
 
 fn enabled(w: &World) -> bool {
-    w.rules().upgrades.is_some() && w.econ.end.active && w.econ.settings.mode == Mode::Standard
+    (w.rules().upgrades.is_some() || w.rules().action_catalog().is_some())
+        && w.econ.end.active
+        && w.econ.settings.mode == Mode::Standard
 }
 
 pub(crate) fn start(w: &mut World) {
@@ -73,15 +76,17 @@ pub fn account(w: &World, h: HouseId) -> Option<&Account> {
 }
 
 fn player(w: &World, h: HouseId) -> bool {
-    w.houses
-        .get(usize::from(h.0))
-        .is_some_and(|p| p.role == HouseRole::Player && !p.removed && !p.econ.setup.observer)
+    crate::gameplay::valid_player_house(w, h)
 }
 
 /// Whether this house still plays and can use the upgrade panel.
 pub fn active_for(w: &World, h: HouseId) -> bool {
-    w.upgrades.is_some()
-        && player(w, h)
+    rules(w).is_some() && contending(w, h)
+}
+
+// spec: S-0414 claims 5, 6 and 11. Shared by both purchase paths.
+pub(crate) fn contending(w: &World, h: HouseId) -> bool {
+    player(w, h)
         && victory::contender(w, h)
         && !w.houses[usize::from(h.0)].econ.result.doomed
         && !victory::ended(w)
@@ -106,9 +111,20 @@ pub(crate) fn destroyed(w: &mut World, victim: ObjectId, scorer: Option<HouseId>
     if h == enemy || !player(w, h) || !player(w, enemy) || w.allied(Some(h), owner) {
         return;
     }
-    let xp = w.rules().upgrades.as_ref().unwrap().rules.xp_per_kill;
-    let a = &mut w.upgrades.as_mut().unwrap().accounts[usize::from(h.0)];
-    a.xp = a.xp.saturating_add(u32::from(xp));
+    // A match has a single XP source even when it offers both systems.
+    if let Some(xp) = rules(w)
+        .map(|r| r.xp_per_kill)
+        .or_else(|| mod_actions::definitions(w)?.xp_per_kill)
+    {
+        let a = &mut w.upgrades.as_mut().unwrap().accounts[usize::from(h.0)];
+        a.xp = a.xp.saturating_add(u32::from(xp));
+    }
+    mod_actions::destroyed(w, h);
+}
+
+/// Apply an already checked debit against the shared XP account.
+pub(crate) fn spend(w: &mut World, h: HouseId, amount: u32) {
+    w.upgrades.as_mut().unwrap().accounts[usize::from(h.0)].xp -= amount;
 }
 
 pub(crate) fn end_tick(w: &mut World) {
@@ -149,9 +165,10 @@ pub(crate) fn buy(w: &mut World, h: HouseId, effect: Effect) {
     // At application the pending list has been drained. Check the house
     // and its funds again, including surrender earlier in the same list.
     if let Some(cost) = purchase_cost(w, h, effect) {
-        let a = &mut w.upgrades.as_mut().unwrap().accounts[usize::from(h.0)];
-        a.xp -= cost;
-        a.owned.insert(effect);
+        spend(w, h, cost);
+        w.upgrades.as_mut().unwrap().accounts[usize::from(h.0)]
+            .owned
+            .insert(effect);
     }
 }
 
@@ -165,26 +182,51 @@ fn tank(w: &World, t: TypeRef) -> bool {
 
 pub(crate) fn discount(w: &World, h: HouseId, t: TypeRef) -> Option<u8> {
     let a = account(w, h)?;
-    let effect = if t.kind == Kind::Infantry {
-        Effect::InfantryDiscount
-    } else if tank(w, t) {
-        Effect::TankDiscount
-    } else {
-        return None;
-    };
-    if !a.owns(effect) {
+    // spec: S-0402 claim 18, S-0404 claim 2. A bundle keeps its full
+    // start price, grant threshold and refund, including its components.
+    if w.mod_actions.is_some()
+        && t.kind == Kind::Building
+        && crate::econ::production::free_unit(w, t.index).is_some()
+    {
         return None;
     }
-    Some(offer(w, effect)?.percent)
+    let effect = if t.kind == Kind::Infantry {
+        Some(Effect::InfantryDiscount)
+    } else if tank(w, t) {
+        Some(Effect::TankDiscount)
+    } else {
+        None
+    };
+    let legacy = effect
+        .filter(|&e| a.owns(e))
+        .and_then(|e| offer(w, e))
+        .map(|o| o.percent);
+    mod_actions::percent(w, h, t, Modifier::Discount, legacy)
 }
 
 fn speed_percent(w: &World, id: ObjectId) -> Option<u8> {
     w.upgrades.as_ref()?;
     let o = w.obj(id)?;
-    if !tank(w, crate::econ::tech::type_of(o)) || !account(w, o.owner?)?.owns(Effect::TankSpeed) {
-        return None;
+    let owner = o.owner?;
+    let t = crate::econ::tech::type_of(o);
+    let legacy = if tank(w, t) && account(w, owner)?.owns(Effect::TankSpeed) {
+        Some(offer(w, Effect::TankSpeed)?.percent)
+    } else {
+        None
+    };
+    mod_actions::percent(w, owner, t, Modifier::Speed, legacy)
+}
+
+// Removal and capture clear carry immediately. A script can also change
+// the type under an existing ID between ticks.
+pub(crate) fn maintain_carry(w: &mut World) {
+    let Some(p) = &mut w.upgrades else { return };
+    if p.carry.is_empty() {
+        return;
     }
-    Some(offer(w, Effect::TankSpeed)?.percent)
+    let mut carry = std::mem::take(&mut p.carry);
+    carry.retain(|&id, _| speed_percent(w, id).is_some());
+    w.upgrades.as_mut().unwrap().carry = carry;
 }
 
 /// A preview is side-effect free. Hover can reconsider its heading or
@@ -241,7 +283,10 @@ pub(crate) fn validate(w: &World) -> Result<(), String> {
         return Err("upgrade state does not match the game mode and rules".into());
     }
     if let Some(p) = &w.upgrades {
+        let earns_xp = rules(w).is_some()
+            || mod_actions::definitions(w).is_some_and(|defs| defs.xp_per_kill.is_some());
         if p.accounts.len() != w.houses.len()
+            || (!earns_xp && p.accounts.iter().any(|a| a.xp != 0))
             || p.accounts
                 .iter()
                 .flat_map(|a| &a.owned)
@@ -302,6 +347,131 @@ mod tests {
         w.econ.end.active = true;
         start(&mut w);
         w
+    }
+
+    // spec: S-0414 claim 22, S-0404 claim 2. Design #632: the full
+    // legacy type list can be expressed by a single node per offer.
+    #[test]
+    fn maximal_preset_matches_doctrine_prices_and_fractional_steps() {
+        use crate::mod_actions::ModTarget;
+        use glasnost_rules::mod_actions::{
+            Action, ActionKind, Actor, ActorKind, Cost, Effect as Bonus, ModActions, TargetKind,
+        };
+        let mut r = testkit::ruleset();
+        let cart = r.sim.vehicles["CART"].clone();
+        let names: Vec<_> = (0..64).map(|i| format!("SLED{i}")).collect();
+        for name in &names {
+            r.registries.get_mut("vehicles").unwrap().push(name.clone());
+            r.sim.vehicles.insert(name.clone(), cart.clone());
+        }
+        let types: Vec<_> = names
+            .iter()
+            .map(|name| Actor {
+                kind: ActorKind::Vehicle,
+                type_name: name.clone(),
+            })
+            .collect();
+        let old = [
+            Effect::TankSpeed,
+            Effect::TankDiscount,
+            Effect::InfantryDiscount,
+        ];
+        let new = [
+            Bonus::Speed {
+                types: types.clone(),
+                percent: 13,
+            },
+            Bonus::Discount {
+                types,
+                kind: None,
+                percent: 13,
+            },
+            Bonus::Discount {
+                types: vec![],
+                kind: Some(ActorKind::Infantry),
+                percent: 13,
+            },
+        ];
+        r.sim.general.upgrades = Some(Upgrades {
+            tanks: names.clone(),
+            xp_per_kill: 1,
+            offers: old
+                .iter()
+                .map(|&effect| UpgradeOffer {
+                    effect,
+                    cost: 1,
+                    percent: 13,
+                })
+                .collect(),
+        });
+        let mut legacy = testkit::game_with(&r, 32, 7);
+        r.sim.general.upgrades = None;
+        r.sim.general.mod_actions = Some(ModActions {
+            resources: vec![],
+            xp_per_kill: Some(1),
+            actions: new
+                .into_iter()
+                .enumerate()
+                .map(|(i, effect)| Action {
+                    id: format!("d{i}"),
+                    label: format!("Offer {i}"),
+                    tooltip: None,
+                    icon: None,
+                    hotkey: None,
+                    kind: ActionKind::Doctrine,
+                    actors: vec![],
+                    requires: vec![],
+                    exclusive_group: None,
+                    cost: Some(Cost::Xp(1)),
+                    cooldown_ticks: 0,
+                    charges: None,
+                    target: TargetKind::None,
+                    relation: None,
+                    range: None,
+                    effect,
+                })
+                .collect(),
+        });
+        let mut custom = testkit::game_with(&r, 32, 7);
+        let h = HouseId(0);
+        for w in [&mut legacy, &mut custom] {
+            w.tick = 8;
+            w.econ.end.active = true;
+            start(w);
+            mod_actions::start(w);
+            for (i, &effect) in old.iter().enumerate() {
+                let v = testkit::spawn(w, Kind::Vehicle, "CART", 1, testkit::mid(32, 0, 0), 0);
+                destroyed(w, v, Some(h));
+                destroyed(w, v, Some(h));
+                assert_eq!(account(w, h).unwrap().xp, 1);
+                crate::objects::remove(w, v);
+                if rules(w).is_some() {
+                    buy(w, h, effect);
+                } else {
+                    assert!(mod_actions::apply(w, h, i as u8, None, ModTarget::None));
+                }
+                assert_eq!(account(w, h).unwrap().xp, 0);
+            }
+        }
+        for name in &names {
+            let ty = TypeRef {
+                kind: Kind::Vehicle,
+                index: legacy.rules().index_of(Kind::Vehicle, name).unwrap(),
+            };
+            assert_eq!(discount(&legacy, h, ty), Some(13));
+            assert_eq!(discount(&custom, h, ty), discount(&legacy, h, ty));
+            for w in [&mut legacy, &mut custom] {
+                let v = crate::objects::create(w, ty.kind, ty.index, Some(h));
+                assert_eq!(step(w, v, 7).commit(w, v), 7);
+                assert_eq!(step(w, v, 1).commit(w, v), 2);
+            }
+        }
+        let foot = TypeRef {
+            kind: Kind::Infantry,
+            index: 0,
+        };
+        assert_eq!(discount(&custom, h, foot), Some(13));
+        assert_eq!(discount(&custom, h, foot), discount(&legacy, h, foot));
     }
 
     #[test]

@@ -699,12 +699,17 @@ fn documented_gameplay_patterns_parse_via_production_manifest_validator() {
         "superweapon_launched",
         "house_defeated",
         "victory",
+        "mod_action",
     ] {
         assert!(
             schema_events.contains(ev),
             "mod.schema.json missing gameplay event {ev}"
         );
     }
+    assert_eq!(
+        script_props["events"]["maxItems"],
+        json!(schema_events.len())
+    );
     // The guard must require an explicit version. Omission permits v2 inference.
     assert_eq!(
         item["if"],

@@ -1089,6 +1089,17 @@ pub fn is_managed_replay(name: &str) -> bool {
 /// exactly this report's successful games. Other files in the folder are
 /// left alone.
 pub fn run_on(o: &Options, grounds: &[Ground]) -> Result<String, String> {
+    // The headless tournament resolves the packages without going through
+    // the client's Apply step. Validate every map before writing any output.
+    let subscribed = o
+        .mods
+        .as_ref()
+        .is_some_and(|m| m.scripts().iter().any(|s| s.subscribes_mod_action()));
+    for g in grounds {
+        g.rules.validate_mod_actions()?;
+        glasnost_ai::game::check_action_listener(g.rules.mod_action_definitions(), subscribed)
+            .map_err(|why| why.to_string())?;
+    }
     let jobs = jobs(o, grounds.len());
     let results = play_all(o, grounds, &jobs);
     let text = report(o, grounds, &results);
@@ -1317,6 +1328,40 @@ mod tests {
         }
         let mods = load_mod_set(&[ModInput::Dir(dir.clone())]).unwrap();
         (dir, mods)
+    }
+
+    #[test]
+    fn mod_action_listener_checked_for_all_grounds_before_output() {
+        let (dir, scripts) = temp_mod(
+            "action",
+            r#"{"schema":1,"name":"Radio","scripts":[{"file":"radio.lua","events":["mod_action"]}]}"#,
+            &[("radio.lua", "memory.calls = (memory.calls or 0) + 1")],
+        );
+        let mut grounds = fixture_grounds();
+        let mut r = fixture::ruleset();
+        let defs = glasnost_rules::jsonc::parse(r#"{
+            "actions":[{"id":"radio","label":"Radio","kind":"ability","target":"none","effect":"custom"}]
+        }"#).unwrap();
+        r.sim.general.mod_actions = Some(glasnost_rules::de::from_node(&defs).unwrap());
+        grounds[1].rules = Arc::new(SimRules::new(&r, "radio"));
+        let out = dir.join("results");
+        let mut options = Options {
+            out: out.to_str().unwrap().into(),
+            ticks: 2,
+            threads: 1,
+            ..Default::default()
+        };
+        options.entrants.truncate(2);
+        assert!(
+            run_on(&options, &grounds)
+                .unwrap_err()
+                .contains("mod_action")
+        );
+        assert!(!out.exists());
+        options.mods = Some(scripts);
+        run_on(&options, &grounds).unwrap();
+        assert!(out.join("report.txt").is_file());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

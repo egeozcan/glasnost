@@ -67,13 +67,16 @@ impl AnimWorld {
 }
 
 /// Ordinary and domination animations, infantry makers and burning walkers share one live ceiling.
-pub(crate) fn live_cap_reached(w: &World) -> bool {
+pub(crate) fn live_animation_count(w: &World) -> usize {
     w.anims
         .live_count()
         .saturating_add(w.domination.live_count())
         .saturating_add(w.mutation.live_count())
         .saturating_add(w.walkers.len())
-        >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
+}
+
+pub(crate) fn live_cap_reached(w: &World) -> bool {
+    live_animation_count(w) >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
 }
 
 /// The animation taking its turn.

@@ -37,6 +37,27 @@ use crate::gameplay::{self, Scripts};
 use crate::lua::{Fault, Program};
 use crate::scripts::{ScriptState, Seat};
 
+/// A custom effect broadcasts to the combined, explicitly installed programs.
+/// A listener that later faults still counts for restoring that same match.
+/// The simulation checks active interests again before charging an action.
+pub fn check_action_listener(
+    definitions: Option<&glasnost_rules::mod_actions::ModActions>,
+    subscribed: bool,
+) -> Result<(), SaveError> {
+    if !subscribed
+        && definitions.is_some_and(|defs| {
+            defs.actions
+                .iter()
+                .any(|a| matches!(a.effect, glasnost_rules::mod_actions::Effect::Custom))
+        })
+    {
+        return Err(SaveError::Format(
+            "Custom actions require a Gameplay Lua script subscribed to mod_action".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Format version of a game save (the world's own save inside it carries
 /// the simulation's version).
 // nocite: version number of our own save format
@@ -427,6 +448,9 @@ impl Game {
         if tick::ticks_run(&self.world) != 0 || self.gameplay.is_some() {
             return Err(SaveError::Format("room scripts changed after setup".into()));
         }
+        if programs.is_empty() {
+            self.validate_action_scripts()?;
+        }
         self.apply_strategies(ai, named_ais)?;
         if !programs.is_empty() {
             self.bind_gameplay_scripts(programs)?;
@@ -474,6 +498,10 @@ impl Game {
 
     fn bind_gameplay_scripts(&mut self, programs: &[gameplay::Program]) -> Result<(), SaveError> {
         let scripts = Box::new(Scripts::new(programs)?);
+        check_action_listener(
+            glasnost_sim::mod_actions::definitions(&self.world),
+            scripts.subscribes_mod_action(),
+        )?;
         Self::reserve_gameplay_ids(&mut self.world, &scripts)?;
         let override_v = scripts.override_victory();
         self.options_locked = true;
@@ -498,6 +526,16 @@ impl Game {
         }
         world.v2_id_reserve = reserve;
         Ok(())
+    }
+
+    /// Validate the complete program selection, including a rules-only mod.
+    pub fn validate_action_scripts(&self) -> Result<(), SaveError> {
+        check_action_listener(
+            glasnost_sim::mod_actions::definitions(&self.world),
+            self.gameplay
+                .as_deref()
+                .is_some_and(Scripts::subscribes_mod_action),
+        )
     }
 
     /// Number installed, including any programs stopped by faults.
@@ -686,6 +724,8 @@ impl Game {
         tick::step_with_continued_budget(&mut self.world, p);
         if let Some(scripts) = &mut self.gameplay {
             scripts.after_tick(&mut self.world, seed, &self.replay.mod_options);
+            // Commands can remove or transform an ability source between ticks.
+            glasnost_sim::mod_actions::maintain(&mut self.world);
         }
         self.replay.ticks = tick::ticks_run(&self.world);
     }
@@ -1074,8 +1114,9 @@ impl Game {
         // checking it against the world. Room restore still requires the
         // independently verified opening and its exact options.
         let saved = SavedGame::decode(bytes)?;
-        let network =
-            !saved.0.replay.mod_options.is_empty() && saved.0.replay.setup.skirmish.network;
+        let setup = &saved.0.replay.setup;
+        let network = setup.skirmish.network
+            && (!saved.0.replay.mod_options.is_empty() || Self::actions_enabled(&rules, setup));
         Self::load_selected(
             saved,
             rules,
@@ -1086,7 +1127,14 @@ impl Game {
             },
             &[],
             network,
-        )
+        )?
+        .check_pending()
+    }
+
+    fn actions_enabled(rules: &SimRules, setup: &GameSetup) -> bool {
+        rules.mod_action_definitions().is_some()
+            && !setup.sandbox
+            && setup.skirmish.mode == glasnost_sim::deathmatch::Mode::Standard
     }
 
     /// Load with the local strategy used at game start. A save supplies
@@ -1150,7 +1198,17 @@ impl Game {
             },
             scripts,
             network,
-        )
+        )?
+        .check_pending()
+    }
+
+    fn check_pending(self) -> Result<Self, SaveError> {
+        if self.world.mod_actions.is_some() && !self.replay.pending_matches(&self.world) {
+            return Err(SaveError::Format(
+                "pending orders and action game journal differ".into(),
+            ));
+        }
+        Ok(self)
     }
 
     /// Restore a peer's snapshot against this client's verified opening game.
@@ -1161,22 +1219,27 @@ impl Game {
         catalogue: Arc<TileCatalogue>,
     ) -> Result<Self, SaveError> {
         self.check_regular(true)?;
-        self.restore_matching(bytes, catalogue, true)
+        self.restore_matching(bytes, catalogue, true)?
+            .check_pending()
     }
 
     /// Load a snapshot with the map, rules, programs and seats already
     /// bound to this game. Neither a save nor a seek point selects code.
     pub fn restore_snapshot(&self, bytes: &[u8]) -> Result<Self, SaveError> {
+        self.restore_before_journal(bytes)?.check_pending()
+    }
+
+    fn restore_before_journal(&self, bytes: &[u8]) -> Result<Self, SaveError> {
         let catalogue = self
             .world
             .catalogue
             .clone()
             .ok_or_else(|| SaveError::Format("missing map catalogue".into()))?;
-        if self.replay.setup.skirmish.network {
-            self.restore_room(bytes, catalogue)
-        } else {
-            self.restore_matching(bytes, catalogue, false)
+        let network = self.replay.setup.skirmish.network;
+        if network {
+            self.check_regular(true)?;
         }
+        self.restore_matching(bytes, catalogue, network)
     }
 
     /// Attach exactly the recorded prefix to a compact checkpoint. Orders
@@ -1187,7 +1250,7 @@ impl Game {
         journal: &Replay,
         count: usize,
     ) -> Result<Self, SaveError> {
-        let mut game = self.restore_snapshot(bytes)?;
+        let mut game = self.restore_before_journal(bytes)?;
         let r = &mut game.replay;
         let t = r.ticks;
         if !r.orders.is_empty()
@@ -1205,7 +1268,7 @@ impl Game {
             return Err(SaveError::Format("checkpoint and journal differ".into()));
         }
         r.orders.extend_from_slice(&journal.orders[..count]);
-        Ok(game)
+        game.check_pending()
     }
 
     fn restore_matching(
@@ -1272,6 +1335,21 @@ impl Game {
             }
         };
         let mut world = save::load(s.world, rules, catalogue)?;
+        // Check the independently recorded setup. A world with its active
+        // flag and both progress sections stripped would otherwise pass
+        // the world's own consistency checks.
+        let actions = Self::actions_enabled(world.rules(), &s.replay.setup);
+        if actions != world.mod_actions.is_some() {
+            return Err(SaveError::Format(
+                "mod actions disagree with the replay setup".into(),
+            ));
+        }
+        check_action_listener(
+            glasnost_sim::mod_actions::definitions(&world),
+            gameplay
+                .as_deref()
+                .is_some_and(Scripts::subscribes_mod_action),
+        )?;
         // Validate the saved extension and restore the program-derived ID reservation.
         match &gameplay {
             None => {
@@ -1309,7 +1387,7 @@ impl Game {
         }
         // Start and the timer phase follow the simulation's completed ticks.
         // The script states above were validated against the replay's count.
-        if (gameplay.is_some() || !s.replay.mod_options.is_empty())
+        if (gameplay.is_some() || actions || !s.replay.mod_options.is_empty())
             && s.replay.ticks != tick::ticks_run(&world)
         {
             return Err(SaveError::Format(
@@ -1356,7 +1434,7 @@ impl Game {
             seat.reset_unbound_named();
         }
         let has_mod_ai = game.has_unbound_named_ai();
-        if network || lua_supply.has_custom() || has_mod_ai || game.gameplay.is_some() {
+        if network || lua_supply.has_custom() || has_mod_ai || game.gameplay.is_some() || actions {
             game.check_regular(network)?;
         }
         for seat in &mut game.seats {
@@ -1518,6 +1596,7 @@ impl Game {
                 g.set_gameplay_scripts(scripts)?;
             }
         }
+        g.validate_action_scripts()?;
         if g.replay.mod_options != replay.mod_options || g.replay.rules_hash != replay.rules_hash {
             return Err(SaveError::Format(
                 "mod options, Lua strategy, gameplay scripts or map preview mismatch".into(),
@@ -1532,6 +1611,14 @@ impl Game {
             // effects (presentation only, neither saved nor hashed) reach
             // `each` once and are then dropped
             g.world.effects.clear();
+        }
+        // A save between issue and step has a final, unexecuted batch.
+        // Leave it pending so the next step applies it exactly once.
+        if g.world.mod_actions.is_some()
+            && !g.world.econ.end.finished
+            && g.world.tick == replay.ticks
+        {
+            g.issue_recorded(replay);
         }
         Ok(g)
     }

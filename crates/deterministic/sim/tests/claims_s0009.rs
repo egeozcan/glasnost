@@ -656,7 +656,7 @@ fn failed_starts(bases: bool) -> (World, u32) {
     setup.bases = bases;
     let starts = [Some(glasnost_map::CellXY::new(40, 40)), None];
     let first = w.next_id;
-    glasnost_sim::starting::give(&mut w, &starts, &setup);
+    glasnost_sim::starting::give(&mut w, &starts, &setup).unwrap();
     w.cells = real;
     (w, first)
 }

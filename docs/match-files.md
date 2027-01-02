@@ -103,7 +103,7 @@ The optional receipt v1 hashes an explicitly ordered projection of tick counts, 
 
 Missing mods and skipped local versions leave slots free when you add replacements. The match selection and the ZIPs you pick manually must each fit the library limits. A manually picked ZIP still uses memory while switched off so you can select it again.
 
-A saved-room offer on protocol 19 binds the frozen setup, seed, original names, speed, absolute tick, state hash and files. Only the checked save, ZIPs and layout travel. The new connection begins at frame zero. An idle seat stays a human army in the simulation but contributes no lockstep input. Rejoin checks use the saved tick plus the new room's relative frame count. A large snapshot also needs room for reconnect history.
+A saved-room offer on protocol 20 binds the frozen setup, seed, original names, speed, absolute tick, state hash and files. Only the checked save, ZIPs and layout travel. The new connection begins at frame zero. An idle seat stays a human army in the simulation but contributes no lockstep input. Rejoin checks use the saved tick plus the new room's relative frame count. A large snapshot also needs room for reconnect history.
 
 ### Mod option compatibility
 

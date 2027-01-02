@@ -424,6 +424,7 @@ struct PressOrigin {
     menu: Option<MenuHit>,
     room: Option<SetupHit>,
     upgrade: Option<glasnost_ui::upgrades::Action>,
+    action: Option<super::session::ActionPress>,
 }
 
 /// A touch belongs to the build entry under the finger when it went down.
@@ -695,6 +696,10 @@ pub struct Client {
     pub group_fallback: bool,
     /// The make-group key is held.
     group_held: bool,
+    /// Letters and Space held or consumed by the focused action panel.
+    /// Keep releases paired even when activation hides the control.
+    action_keys: u32,
+    action_consumed: u32,
     /// The keyboard focus on the main menu.
     pub menu_focus: Focus<MenuHit>,
     /// The keyboard focus on the setup and room screens.
@@ -907,6 +912,8 @@ impl Client {
             // design: the web stand-in for Ctrl+digit (M8 A4 round 5 seams)
             group_fallback: cfg!(target_arch = "wasm32"),
             group_held: false,
+            action_keys: 0,
+            action_consumed: 0,
             menu_focus: Focus::new(),
             setup_focus: Focus::new(),
             options_open: false,
@@ -2686,6 +2693,9 @@ impl Client {
         // release just that ID. A recogniser Cancel would forget every finger.
         let contact_phase = if phase == touch::Phase::Cancel {
             self.touches.discard_gesture();
+            if let Some(s) = &mut self.session {
+                s.cancel_action();
+            }
             touch::Phase::End
         } else {
             phase
@@ -3002,14 +3012,19 @@ impl Client {
                     self.pointer_left();
                     return;
                 }
-                // The recognizer clicks the start coordinate. For purchases
-                // also require the original action and the actual lift to
-                // agree, even when crossing a row stays within touch slop.
+                // The recognizer clicks the start coordinate. Purchases and
+                // mod actions (including compact Cancel) must still match
+                // at both endpoints before synthesizing a fresh click.
                 if self.shell.screen == Screen::Game
-                    && let Some(s) = &self.session
+                    && let Some(s) = &mut self.session
                 {
                     let before = lifted.and_then(|origin| origin.upgrade);
-                    if before != s.upgrade_at(at) || before != s.upgrade_at(p) {
+                    let action = lifted.and_then(|origin| origin.action);
+                    if before != s.upgrade_at(at)
+                        || before != s.upgrade_at(p)
+                        || (b == Button::Left
+                            && (action != s.action_press_at(at) || action != s.action_press_at(p)))
+                    {
                         self.pointer_left();
                         return;
                     }
@@ -3070,7 +3085,7 @@ impl Client {
         self.shell.screen == Screen::Multiplayer && self.sharing_stage().is_some()
     }
 
-    fn press_origin(&self, at: Point, touch: bool) -> PressOrigin {
+    fn press_origin(&mut self, at: Point, touch: bool) -> PressOrigin {
         let ui = || self.ui_scale().to_ui(at);
         let (menu, net, room) = match self.shell.screen {
             _ if self.options_open => (None, None, self.setup_targets.hit(ui())),
@@ -3086,6 +3101,11 @@ impl Client {
             menu,
             room,
             upgrade: self.session.as_ref().and_then(|s| s.upgrade_at(at)),
+            action: self
+                .session
+                .as_mut()
+                .filter(|_| touch)
+                .and_then(|s| s.action_press_at(at)),
         }
     }
 
@@ -3439,6 +3459,22 @@ impl Client {
             }
             self.gesture();
         }
+        // nocite: design #632. Track physical edges before chat or modal
+        // dispatch so a held letter cannot become a fresh action later.
+        let bit = match k {
+            Key::Char(c @ 'a'..='z') => 1u32 << (c as u8 - b'a'),
+            Key::Space => 1u32 << 26,
+            _ => 0,
+        };
+        let fresh = !synthetic && self.action_keys & bit == 0;
+        if !down {
+            self.action_keys &= !bit;
+            self.action_consumed &= !bit;
+        } else if self.action_consumed & bit != 0 {
+            return;
+        } else {
+            self.action_keys |= bit;
+        }
         // The type-select role ends when its key comes up, wherever the
         // focus is (S-0214 claim 12: held).
         if !down
@@ -3496,6 +3532,37 @@ impl Client {
         }
         if matches!(k, Key::Char(_) | Key::Space) && self.typing() {
             return;
+        }
+        if self.shell.screen == Screen::Game
+            && down
+            && !self.typing()
+            && let Some(s) = self.session.as_mut()
+        {
+            if k == Key::Escape && s.cancel_action() {
+                return;
+            }
+            if k == Key::Space
+                && !s.paused
+                && !s.aiming()
+                && matches!(
+                    s.sidebar_focus(),
+                    Some(glasnost_ui::hud::HudHit::ModAction(_))
+                )
+            {
+                if !fresh {
+                    return;
+                }
+                self.action_consumed |= bit;
+            }
+            if self.mods == Modifiers::default()
+                && !self.group_held
+                && fresh
+                && let Key::Char(c @ 'a'..='z') = k
+                && s.action_hotkey(c)
+            {
+                self.action_consumed |= bit;
+                return;
+            }
         }
         if self.shell.screen != Screen::Game {
             if down && (!self.busy || self.editor.is_some() || self.remote_review.is_some()) {
@@ -3805,11 +3872,14 @@ impl Client {
             self.tick_wait = None;
             self.held = [false; 4];
             self.group_held = false;
+            self.action_keys = 0;
+            self.action_consumed = 0;
             // The key-up of a held type-select key may not come back: the
             // role ends without a tap (our design). A held route-mode key
             // is released, which commits (our design).
             if let Some(s) = self.session.as_mut() {
                 s.type_select_cancel();
+                s.cancel_action();
                 s.route_key(false);
             }
             // spec: S-0201 claim 16. A network pump can run immediately.
@@ -3878,6 +3948,9 @@ impl Client {
             return;
         };
         s.hold_toast = self.hold_toast.as_ref().map(|(t, _)| t.clone());
+        if s.orders_live && !orders_live && s.play.world().mod_actions.is_some() {
+            s.reset_actions();
+        }
         s.orders_live = orders_live;
         s.clock_ms = now_ms;
         s.focused = self.focused;
@@ -5026,6 +5099,10 @@ mod tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "client_net_tests.rs"]
 mod net_tests;
+
+#[cfg(test)]
+#[path = "client_mod_action_tests.rs"]
+mod mod_action_tests;
 
 #[cfg(test)]
 #[path = "client_upgrade_tests.rs"]

@@ -18,6 +18,7 @@ pub mod hud;
 pub mod mapgen;
 pub mod mappick;
 pub mod menu;
+pub mod mod_actions;
 pub mod modes;
 pub mod mods;
 pub mod netmenu;

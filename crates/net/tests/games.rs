@@ -383,3 +383,133 @@ fn upgrade_purchases_cross_the_network_once_for_the_issuing_house() {
     }
     assert_eq!(h.peers[0].hashes[..40], h.peers[1].hashes[..40]);
 }
+
+#[test]
+fn mod_actions_bind_the_issuing_seat_and_survive_snapshot_and_replay() {
+    use glasnost_ai::gameplay::Program;
+    use glasnost_rules::{de, jsonc};
+    use glasnost_sim::mod_actions::{self, ModTarget};
+    use glasnost_sim::mod_options::{Entry, ModOptions, Value};
+    use glasnost_sim::rules::SimRules;
+    use glasnost_sim::save::Replay;
+    use glasnost_sim::world::ObjectId;
+    use std::sync::Arc;
+
+    let mut r = fixture::ruleset();
+    let defs = jsonc::parse(
+        r#"{
+        "resources": [{"id":"signal","label":"Signal","cap":9,"initial":3}],
+        "actions": [
+            {"id":"relay","label":"Relay","kind":"doctrine","target":"none",
+             "effect":{"grant":{"id":"signal","amount":2}}},
+            {"id":"scan","label":"Scan","kind":"ability","target":"cell",
+             "requires":["relay"],"cooldown_ticks":8,"charges":2,
+             "cost":{"resource":{"id":"signal","amount":4}},"effect":{"reveal":{"radius":3}}},
+            {"id":"report","label":"Report","kind":"ability","target":"none",
+             "cost":{"resource":{"id":"signal","amount":1}},"effect":"custom"}
+        ]
+    }"#,
+    )
+    .unwrap();
+    r.sim.general.mod_actions = Some(de::from_node(&defs).unwrap());
+    let rules = Arc::new(SimRules::new(&r, "mod-action-room"));
+    let scripts = [Program::compile(
+        r#"for _, event in ipairs(game.events) do
+            if event.action_id == "report" then
+                house.add_credits(event.house, game.options.reward)
+            end
+        end"#,
+        &["mod_action"],
+        None,
+        false,
+    )
+    .unwrap()];
+    let mut setup = setup_of(&[Seat::Scripted, Seat::Scripted], 37);
+    setup.skirmish.network = true;
+    let make = |reward| {
+        let mut game = Game::new(
+            rules.clone(),
+            &fixture::map(),
+            "duel",
+            fixture::catalogue(),
+            setup.clone(),
+        )
+        .unwrap();
+        game.set_mod_options(
+            ModOptions::new(vec![Entry {
+                mod_id: "radio".into(),
+                key: "reward".into(),
+                value: Value::Int(reward),
+            }])
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(game.validate_action_scripts().is_err());
+        game.install_room_scripts(None, &scripts).unwrap();
+        game
+    };
+    let opening = make(15);
+    let other = make(16);
+    let info = StartInfo::for_game("test-build", &opening, "duel", params(), Some([7; 32]));
+    let wrong = StartInfo::for_game("test-build", &other, "duel", params(), Some([7; 32]));
+    assert!(info.mismatch(&wrong).is_some());
+    let a = HouseId(info.slots[0].house);
+    let b = HouseId(info.slots[1].house);
+    let mut h = Harness::new(
+        &info,
+        Config::new(TICK_MS),
+        37,
+        bad_link(&mut SplitMix::new(37)),
+        || make(15),
+    );
+    let relay = mod_actions::order(0, None, ModTarget::None);
+    let scan = mod_actions::order(1, None, ModTarget::Cell(fixture::at(0, 0)));
+    let report = mod_actions::order(2, None, ModTarget::None);
+    let clean = [relay.clone(), scan.clone(), report.clone()];
+    h.hash_every_tick = true;
+    h.run_ticks(60, 60_000, &mut |slot, _, tick| match (slot, tick) {
+        (0, 6) => vec![scan.clone(), relay.clone(), relay.clone()],
+        (0, 20) => vec![scan.clone(), scan.clone()],
+        (0, 34) => vec![report.clone()],
+        (1, 6) => vec![mod_actions::order(
+            0,
+            Some(ObjectId(u32::MAX)),
+            ModTarget::None,
+        )],
+        (1, 20) => vec![scan.clone()],
+        _ => Vec::new(),
+    });
+    h.assert_same_schedule();
+    h.assert_no_trouble();
+    assert_eq!(h.peers[0].hashes[..60], h.peers[1].hashes[..60]);
+    for peer in &h.peers {
+        let game = &peer.sim;
+        assert_eq!(mod_actions::resource(&game.world, a, "signal"), Some(0));
+        assert_eq!(mod_actions::resource(&game.world, b, "signal"), Some(3));
+        assert_eq!(
+            game.world.houses[a.0 as usize].credits,
+            opening.world.houses[a.0 as usize].credits + 15
+        );
+        assert!(game.gameplay_faults().next().is_none());
+        let replay = Replay::from_bytes(&game.replay().to_bytes()).unwrap();
+        assert_eq!(replay.orders.len(), clean.len());
+        for ((_, house, order), expected) in replay.orders.iter().zip(&clean) {
+            assert_eq!((*house, order), (a, expected));
+        }
+        let (save, hash) = game.save_and_state_hash();
+        assert!(save == game.save());
+        assert!(other.restore_snapshot(&save).is_err());
+        assert_eq!(opening.restore_snapshot(&save).unwrap().state_hash(), hash);
+        let played = Game::run_replay_with_scripts(
+            &replay,
+            rules.clone(),
+            &fixture::map(),
+            fixture::catalogue(),
+            None,
+            &scripts,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(played.state_hash(), hash);
+    }
+}

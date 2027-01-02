@@ -18,6 +18,7 @@ use glasnost_sim::gameplay::{
     resolve_building_type, resolve_mobile_type, resolve_superweapon, speed_supported,
     superweapon_kind_name, type_speed_supported, valid_house, valid_player_house,
 };
+use glasnost_sim::mod_actions::{self, ModTarget};
 use glasnost_sim::mod_options::{ModOptions, Value as OptionValue};
 use glasnost_sim::orders::{WINDOW_MAX, WINDOW_MIN};
 use glasnost_sim::rules::{Behaviour, Kind};
@@ -542,6 +543,53 @@ impl Handles {
                 self.set(rt, &t, "kind", event.kind.name())?;
                 if let Some(h) = event.owner {
                     self.set(rt, &t, "house", i32::from(h.0))?;
+                }
+                Ok(t)
+            }
+            EventKind::ModAction => {
+                let t = rt.create_table()?;
+                self.set(rt, &t, "kind", event.kind.name())?;
+                if let Some(h) = event.owner {
+                    self.set(rt, &t, "house", i32::from(h.0))?;
+                }
+                if let EventExtra::ModAction {
+                    action_id,
+                    source,
+                    target,
+                    target_cell,
+                } = event.extra
+                {
+                    if let Some(def) = mod_actions::definitions(w)
+                        .and_then(|defs| defs.actions.get(usize::from(action_id)))
+                    {
+                        self.set(rt, &t, "action_id", def.id.as_str())?;
+                    }
+                    let (kind, target_id) = match target {
+                        ModTarget::None => ("none", None),
+                        ModTarget::SelfActor => ("self", source),
+                        ModTarget::Cell(_) => ("cell", None),
+                        ModTarget::Unit(id) => ("unit", Some(id)),
+                    };
+                    self.set(rt, &t, "target_kind", kind)?;
+                    if let Some(cell) = target_cell {
+                        self.set(rt, &t, "x", cell.x)?;
+                        self.set(rt, &t, "y", cell.y)?;
+                    }
+                    // IDs are snapshots. Only the current batch's checked
+                    // handle tables can authorize writes, even for self.
+                    for (id, id_key, unit_key, building_key) in [
+                        (source, "source_id", "source", "source_building"),
+                        (target_id, "target_id", "target", "target_building"),
+                    ] {
+                        if let Some(id) = id {
+                            self.set(rt, &t, id_key, i64::from(id.0))?;
+                            if let Some(u) = self.unit(rt, w, id)? {
+                                self.set(rt, &t, unit_key, u)?;
+                            } else if let Some(b) = self.building(rt, w, id)? {
+                                self.set(rt, &t, building_key, b)?;
+                            }
+                        }
+                    }
                 }
                 Ok(t)
             }

@@ -574,6 +574,20 @@ fn room_maps(v: &RoomView, have: bool) -> Vec<MapEntry> {
     }]
 }
 
+// nocite: design #632. The network slot identifies the sender. Include
+// the source and target in the comparison, and resolve refusals too.
+pub(super) fn action_response(
+    me: u8,
+    house: HouseId,
+    order: &glasnost_sim::orders::Order,
+    applied: &[glasnost_net::Applied],
+) -> Option<bool> {
+    applied
+        .iter()
+        .find(|a| a.slot == me && a.house == house && a.order == *order)
+        .map(|a| a.taken)
+}
+
 impl Client {
     /// Opening a link is only an invitation. Wait for the player to choose
     /// their name and confirm before exchanging any connection details.
@@ -1587,6 +1601,7 @@ impl Client {
                 for bytes in net.early.drain(..) {
                     ls.receive(now, &bytes);
                 }
+                s.orders_live = ls.phase() == Phase::Running && !ls.catching_up();
                 net.lockstep = Some(ls);
                 net.evidence = Some(
                     evidence
@@ -1699,6 +1714,9 @@ impl Client {
                 out.clear();
             }
             s.upgrade_panel.in_flight = None;
+            if s.play.world().mod_actions.is_some() {
+                s.reset_actions();
+            }
             let mut blocked = false;
             // design: render (#138): the update's one frame shows the catch-up's ticks; theirs are put off to it
             let put_off = std::mem::replace(&mut s.put_off_frames, true);
@@ -1745,6 +1763,11 @@ impl Client {
             self.pacer.reset();
             return false;
         }
+        // The lockstep queue keeps overflow for later frames. A stopped
+        // session, however, cannot acknowledge any local action.
+        if (ls.phase() != Phase::Running || !s.orders_live) && s.pending_action().is_some() {
+            s.reset_actions();
+        }
         if let Some(out) = s.play.outbox.as_mut() {
             for o in out.drain(..) {
                 ls.submit(o);
@@ -1767,6 +1790,8 @@ impl Client {
         let mut changed_by = Vec::new();
         let mut surrendered = false;
         let mut purchase = s.upgrade_panel.in_flight;
+        let pending = s.play.local.zip(s.pending_action().cloned());
+        let mut resolved = None;
         let ran = s.step_by(|g| {
             if let Some(ev) = ev.as_mut() {
                 ev.before_tick(ls.ran(), g);
@@ -1792,6 +1817,9 @@ impl Client {
                 .orders
                 .iter()
                 .any(|a| a.slot == me && matches!(a.order, glasnost_sim::orders::Order::Surrender));
+            resolved = pending
+                .as_ref()
+                .and_then(|(house, order)| action_response(me, *house, order, &t.orders));
             // Accepted and rejected purchases both resolve the local
             // request. Another seat buying the same upgrade does not.
             if let Some(effect) = purchase && t.orders.iter().any(|a| {
@@ -1803,6 +1831,9 @@ impl Client {
             true
         });
         s.upgrade_panel.in_flight = purchase;
+        if let Some(admitted) = resolved {
+            s.resolve_action(admitted);
+        }
         let leave = surrendered && s.leave_after_surrender;
         // spec: S-0201 claim 17, Our engine (from the cycle after a speed order is carried out, the cycles and the lockstep's delay go by the new index's period)
         let tick_ms = net_period_ms(s.speed).max(1) as u32;

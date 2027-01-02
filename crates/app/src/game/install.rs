@@ -313,6 +313,16 @@ pub async fn prepare_with_rules(
     vfs: &mut Vfs,
     files: &super::RuleFiles,
 ) -> Result<Install, String> {
+    prepare_with_listener(vfs, files, None).await
+}
+
+/// Validate a complete package selection during Apply. For loose rules and
+/// record loading the programs are checked once the game has been bound.
+pub(super) async fn prepare_with_listener(
+    vfs: &mut Vfs,
+    files: &super::RuleFiles,
+    subscribed: Option<bool>,
+) -> Result<Install, String> {
     // spec: S-0015 claims 1 and 2, S-0005 claim 16 (the string table `ra2md.csf` is read once, when the program starts; one that cannot be resolved, or whose header fails claim 2's checks, stops the program from starting)
     let mut table = super::strings::read(vfs)
         .await
@@ -361,7 +371,17 @@ pub async fn prepare_with_rules(
         } = files
             .resolve_menu((tree, provenance), layers, opts)
             .map_err(|e| format!("the rules did not resolve: {e}"))?;
-        let setup = setup_rules(&ruleset, &SimRules::new(&ruleset, &sim_rules_hash));
+        let sim = SimRules::new(&ruleset, &sim_rules_hash);
+        sim.validate_mod_actions()
+            .map_err(|why| files.diagnostic_text(&why))?;
+        if let Some(subscribed) = subscribed {
+            glasnost_ai::game::check_action_listener(
+                ruleset.sim.general.mod_actions.as_ref(),
+                subscribed,
+            )
+            .map_err(|why| files.diagnostic_text(&why.to_string()))?;
+        }
+        let setup = setup_rules(&ruleset, &sim);
         if setup.countries.len() < 2 {
             return Err(files.diagnostic_text("the rules offer fewer than two countries"));
         }
