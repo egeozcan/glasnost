@@ -2397,6 +2397,16 @@ impl Client {
                     self.setup_targets
                         .list
                         .retain(|(_, hit)| *hit == SetupHit::OptionsDone);
+                } else if self.shell.screen == Screen::Setup && !self.shell.picker.open {
+                    let pinned = |hit| matches!(hit, SetupHit::Back | SetupHit::Start_);
+                    self.setup_targets.list.retain(|(_, hit)| pinned(*hit));
+                    // Repeated Tab events use the new logical coordinates
+                    // even before the next frame rebuilds pointer targets.
+                    for stop in &mut self.setup_targets.stops {
+                        if !pinned(stop.main) {
+                            stop.rect.y += before - self.screen_scroll;
+                        }
+                    }
                 } else if self.remote_review.is_some() {
                     self.menu_targets.list.clear();
                 } else if self.editor.is_some() {
@@ -3668,7 +3678,9 @@ impl Client {
                 let hit = self.setup_focus.nav(&self.setup_targets, nav);
                 self.picker_focus_moved();
                 self.setup_scroll_to_focus();
-                if let Some(hit) = hit {
+                if let Some(hit) = hit
+                    && (self.shell.picker.open || self.setup_targets.rect_of(&hit).is_some())
+                {
                     self.setup_press(hit);
                 }
             }

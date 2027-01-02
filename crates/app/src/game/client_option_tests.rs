@@ -54,6 +54,58 @@ impl crate::settings::Store for Full {
 }
 
 #[test]
+fn skirmish_reveals_the_map_after_options_before_keyboard_edits() {
+    use crate::game::client::generation_tests::files_with_titles;
+    on_stack(|| {
+        for size in [(320, 162), (1024, 768)] {
+            let mut c = scripted_client("Host");
+            c.mount(files_with_titles("", false, "North", Some("South")));
+            finish(&mut c);
+            c.shell.screen = Screen::Menu;
+            c.select_mod(ModChoice::Loaded(Arc::new(
+                ModPackage::parse(&package()).unwrap(),
+            )));
+            run_start(&mut c);
+            c.resize(size);
+            c.menu_press(MenuHit::Skirmish);
+            let _ = c.frame();
+            let map = SetupHit::Map(1);
+            let short = size.0 == 320;
+            assert_eq!(c.setup_targets.rect_of(&map).is_none(), short);
+            let options = c.setup_targets.rect_of(&SetupHit::ModOptions).unwrap();
+            if short {
+                c.key(Key::Tab, true);
+                c.key(Key::Tab, false);
+                assert_eq!(c.setup_focus.at, Some(SetupHit::ModOptions));
+                let _ = c.frame();
+            }
+            c.key(Key::Tab, true);
+            c.key(Key::Tab, false);
+            assert_eq!(c.setup_focus.at, Some(map));
+            if short {
+                // A second key can arrive before the first scrolled frame.
+                assert!(c.setup_targets.hit(options.centre()).is_none());
+                c.key(Key::Right, true);
+                c.key(Key::Right, false);
+                assert_eq!(c.shell.setup.as_ref().unwrap().map, 0);
+            }
+            let _ = c.frame();
+            let visible = c.setup_targets.rect_of(&map).unwrap();
+            let logical = c.setup_focus.rect(&c.setup_targets).unwrap();
+            assert_eq!((visible.y, visible.h), (logical.y, logical.h));
+            assert_eq!(c.setup_targets.hit(visible.centre()), Some(map));
+            c.key(Key::Right, true);
+            c.key(Key::Right, false);
+            assert_eq!(c.shell.setup.as_ref().unwrap().map, 1);
+            assert!(c.frame().0.texts().join(" ").contains("South"));
+            choose(&mut c, SetupHit::Map(-1), false);
+            assert_eq!(c.shell.setup.as_ref().unwrap().map, 0);
+            assert!(c.frame().0.texts().join(" ").contains("North"));
+        }
+    });
+}
+
+#[test]
 fn minimum_height_options_accept_keyboard_input_and_discard_held_arrows() {
     on_stack(|| {
         let mut c = local();
