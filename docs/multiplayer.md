@@ -36,6 +36,15 @@ Any connected player can open **Options → Save & replay → Save game** during
 
 The new room has its own invitation, network frames and reconnect tickets. The simulation continues at the saved tick and speed. **Reconnect** still applies to a running relay game. Loading a file creates a new room and works after a relay restart or a browser host leaving. Saves contain no reconnect ticket or chat.
 
+## Co-op campaign rooms
+
+Missions marked `"mode": "coop"` in a [scripted campaign](game/mod-packages.md#scripted-campaigns-campaign) are played in shared browser or relay rooms started from **Campaigns**.
+
+1. **Pre-room setup & consent.** Choose a co-op mission in **Campaigns**, optionally adjust [mod options](game/mod-packages.md#choose-mod-options) before hosting, then choose **Host co-op** (browser or relay). Hosting shares the exact enabled shared ZIPs (including all dependencies) with no private fallback.
+2. **Fixed seats & briefing.** The room pins the mission's map, authored player roster, countries, colours, teams, starts, AI opponents, options and rules. The host and joining guests are assigned to the fixed human rows in order; all map, seat, option, AI and idle edits are disabled (including for the host and on saved co-op mission resume). After downloading and verifying the ZIPs, each guest reviews the localized mission briefing (and may pick their own campaign language locally without clearing readiness) before choosing **Ready**. All human seats must be filled and ready before **Start game**.
+3. **Terminal agreement & unlocks.** At the end of a live co-op mission, every original human slot submits its final checkpoint chain, terminal state hash and outcome over the reliable lobby link. Campaign completion unlocks locally only when all original human slots reach unanimous agreement on a valid win with no human surrender, no mission controller fault and no desync/interruption mismatch (bounded by a 120-second confirmation window after the first terminal report). Leaving before confirmation forfeits local credit for that run.
+4. **Reconnects & disputed runs.** Relay reconnects preserve independent interruption evidence and suppress late readmission markers past a dropped player's frozen surrender tick so terminal-only vote delivery still succeeds when the match ends before tick `S`. If a desync, conflicting vote, missing interruption record or transfer mismatch occurs, the run is marked **disputed**: resumable campaign saves are disabled (earlier clean saves remain usable), only read-only diagnostic replay export is permitted, and no mission unlock is awarded.
+
 ## Browser rooms
 
 Two or more players can play straight from [the hosted game](https://egeozcan.github.io/glasnost/play/). The host tab manages the lobby and forwards orders between guests. No one needs to run a separate server or open a port.
@@ -60,7 +69,7 @@ If both players have the same [signaling service](../signaling/README.md) config
 
 ## Relay rooms
 
-A **relay** (`glasnost-relay`) manages rooms and forwards messages for desktop and browser clients. It forwards any shared files and needs no install. Use protocol **20** on the relay and all clients. Version 19 cannot join, even without mods. Optional direct WebRTC links can deliver orders sooner. The relay continues to carry every message if a direct link fails.
+A **relay** (`glasnost-relay`) manages rooms and forwards messages for desktop and browser clients. It forwards any shared files and needs no install. Use protocol **22** on the relay and all clients. Version 21 and earlier cannot join, even without mods. Optional direct WebRTC links can deliver orders sooner. The relay continues to carry every message if a direct link fails.
 
 What you need:
 

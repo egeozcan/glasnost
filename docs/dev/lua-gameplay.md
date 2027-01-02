@@ -48,6 +48,7 @@ Add up to four entries to `scripts` in [mod.json](../game/mod-packages.md). The 
 | `houses` | Optional boolean, default `false`. Include all house summaries (`game.houses`) on each invocation. |
 | `override_victory` | Optional boolean, default `false`. Suppresses default elimination checks so scripts control match outcomes via `game.declare_winner`, `game.declare_draw` and `game.defeat_house`. Explicit player surrender still defeats the surrendering house without auto-ending the match. |
 | `hud` | Optional boolean, default `false`. Enables declarative [mod HUD widgets and world indicators](../game/mod-hud.md) (`game.hud.set`, `game.hud.remove`, `game.hud.clear`) in API v2. Rejected with explicit `"api_version": 1`. |
+| `mission` | Optional boolean, default `false`. Marks this script as the sole [campaign mission controller](#campaign-mission-controllers-mission-true) for a ZIP declaring `"campaign"`. Requires `"api_version": 2`, `"hud": true`, and `"start"` in `events`. Rejected outside campaign ZIPs. |
 
 Supply at least one event or an interval.
 
@@ -135,6 +136,22 @@ game.notify("Starting guards equipped.")
 ```
 
 Read values again in later batches. Replacing `game.options`, writing or deleting a key through any alias, or saving the table anywhere in `memory` faults the script and discards the batch. Individual scalars can be copied. Reading a setting consumes no random draw.
+
+## Campaign mission controllers (`mission: true`)
+
+A mod ZIP that declares a [`campaign`](../game/mod-packages.md#scripted-campaigns-campaign) must include exactly one script entry with `"mission": true` (`"api_version": 2`, `"hud": true`, `"start"` in `events`).
+
+* **Strict mutual exclusion:** Ordinary skirmishes, Watch matches and non-campaign multiplayer rooms run only ordinary (`mission: false`) scripts, skipping every campaign controller. Campaign mission launches run **strictly** the selected campaign ZIP's mission-bound controller (publisher index `0` / script `1`)—zero ordinary gameplay scripts and zero other campaign controllers execute. This isolates `override_victory`, outcome calls, HUD rows and faults. All scripts (including dormant controllers) still count toward `MAX_SCRIPTS = 4`, linked script budgets and room consent counts.
+* **Read-only `game.mission` table:** Bound once onto the mission controller via typed checked inputs (never exposed to ordinary scripts). Uses the same read-only proxy metatable as `game.options`: mutating any field or aliasing `game.mission` or its nested `houses`, `waypoints`, or `zones` tables into persisted `memory` faults the script atomically. No UI strings, locales, media bytes, wall clock or player progression enter the VM.
+  * `game.mission.id` — declared mission ID string.
+  * `game.mission.houses` — map from declared scenario house ID string to zero-based `HouseId` integer.
+  * `game.mission.waypoints` — map from declared waypoint ID to read-only `{ x, y }` table.
+  * `game.mission.zones` — map from declared zone ID to read-only `{ x1, y1, x2, y2 }` table.
+* **Mission HUD helpers and reserved slots:**
+  * `game.mission.objective(id, status)` updates a declared public objective ID (`status`: `"active"`, `"complete"`, or `"failed"`). Counts toward normal HUD and command budgets.
+  * `game.mission.transmit(id, ticks)` posts one public radio/comm transmission banner for a declared transmission definition ID (`ticks` in `1..=1,000,000`; at most one transmission per batch; replaces any prior active transmission). A transmission posted during the tick-0 `start` batch records `posted_tick = 0` and retains its full duration through tick 1; a transmission posted after tick `T >= 1` records `posted_tick = T` and ages on subsequent ticks.
+  * **Reserved keys and ScreenRow budget:** All declared objective IDs and the literal slot key `"mission_comms"` are reserved on the mission controller (`"mission_comms"` cannot be used as an objective ID; a transmission definition ID is payload and may equal an objective ID). The engine reserves **`objectives.len() + 1` of the 16 `ScreenRow` slots** at bind time (up to 9 slots), leaving the remaining slots for generic `game.hud.set` widgets. Generic `game.hud.set` or `game.hud.remove` on any reserved key faults the batch atomically; `game.hud.clear()` clears generic records while preserving reserved mission rows; a controller fault retires all records (including reserved rows).
+* **`override_victory` and controller faults:** Mission success requires a final `Win` verdict for every declared human house, no human house defeated or surrendered (including accepted `Order::Surrender` recorded during pending results or grace expiry), and no AI winner. Under `override_victory`, if all human contenders are defeated or the mission controller faults (in `start` or `after_tick`, including on the final tick), the engine deterministically declares an outcome with no winners unless already committed so a disabled controller can never stall the mission indefinitely. Any controller fault always denies campaign completion and unlock, even if an outcome was already committed in the same step.
 
 ## Read the batch
 
