@@ -337,6 +337,8 @@ pub struct HudModel {
     pub view_box: Option<ViewBox>,
     /// Local map marker in logical radar pixels (S-0410 claim 11).
     pub beacon: Option<Point>,
+    /// Scripted mod HUD radar markers and timed alert pings (#634).
+    pub radar_overlays: crate::mod_hud::RadarOverlay,
     /// The install's button images the client draws (S-0411 claim 19).
     pub buttons: ButtonArt,
     /// The scroll button (0 up, 1 down) whose press is in progress with the
@@ -965,6 +967,8 @@ pub enum HudHit {
     Overdrive(glasnost_sim::deathmatch::Boost),
     /// A mod-defined action or its panel controls.
     ModAction(crate::mod_actions::Control),
+    /// A declarative mod HUD tracker or choice modal control (#634).
+    ModHud(crate::mod_hud::Control),
     /// An optional experience panel control.
     Upgrade(crate::upgrades::Action),
     /// A presentation control in an all-computer game.
@@ -1582,6 +1586,7 @@ pub fn view(
     match radar_image {
         Some(id) if m.radar => {
             d.image(id, l.radar);
+            crate::mod_hud::draw_radar_overlay(&mut d, l.radar, &m.radar_overlays);
             radar_marks(&mut d, l.radar, m);
             t.push_hit(l.radar, HudHit::Radar);
         }
@@ -2209,6 +2214,7 @@ fn draw_radar_overlay(
     match radar_image {
         Some(id) if m.radar => {
             d.image(id, r);
+            crate::mod_hud::draw_radar_overlay(d, r, &m.radar_overlays);
             radar_marks(d, r, m);
             t.push_hit(r, HudHit::Radar);
         }

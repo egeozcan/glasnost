@@ -168,6 +168,8 @@ pub struct WatchModel {
     pub profile: Option<Profile>,
     /// The battlefield view's outline on the radar (S-0410 claim 11).
     pub view_box: Option<ViewBox>,
+    /// Scripted mod HUD public radar markers and timed alert pings (#634).
+    pub radar_overlays: crate::mod_hud::RadarOverlay,
     /// The lines that say what the selected object is, empty with none.
     pub selected: Vec<String>,
 }

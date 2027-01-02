@@ -25,6 +25,10 @@ impl Binding {
     /// At most one binding per entry. Never choose a representative of a group.
     pub fn visible(w: &World, h: HouseId, selection: &[ObjectId], id: u8) -> Option<Self> {
         let action = mod_actions::definitions(w)?.actions.get(id as usize)?;
+        // nocite: design: #634 choice-only actions appear only in HUD choice cards
+        if action.choice_only {
+            return None;
+        }
         let source = if action.actors.is_empty() {
             None
         } else {
@@ -325,6 +329,10 @@ pub fn view(
         return (c.d, Vec::new());
     };
     if !mod_actions::active_for(w, h) {
+        return (c.d, Vec::new());
+    }
+    // nocite: design: #634 suppress empty Actions toggle when only choice_only actions exist
+    if defs.actions.iter().all(|a| a.choice_only) && upgrades::rules(w).is_none() {
         return (c.d, Vec::new());
     }
     // Keep the compact pill's footprint for layout, but stamp its hit as
