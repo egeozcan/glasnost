@@ -270,6 +270,7 @@ collection!(
 
 impl ModOptions {
     /// Stable binding, independent of host integer size, labels and user interface order.
+    // nocite: design: SHA-256 digest width in bytes
     pub fn digest(&self) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(b"glasnost mod options v1\0");
