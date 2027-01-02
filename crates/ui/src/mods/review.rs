@@ -41,6 +41,8 @@ pub struct ReviewMod<'a> {
     pub metadata_warning: Option<&'a str>,
     /// High-level content capabilities detected in the verified archive.
     pub contents: Contents,
+    /// The package is excluded from room offers and replay dependencies.
+    pub client_only: bool,
     /// Number of named Lua AI opponents bundled in the archive.
     pub named_ais: usize,
     /// Number of playable maps bundled in the archive.
@@ -185,6 +187,15 @@ impl ReviewMod<'_> {
         if self.contents.art {
             caps.push("Art".to_owned());
         }
+        if self.contents.animated_models {
+            caps.push("Animated models".to_owned());
+        }
+        if self.contents.vfx {
+            caps.push("VFX".to_owned());
+        }
+        if self.contents.tilesets {
+            caps.push("Tilesets".to_owned());
+        }
         if self.contents.audio {
             caps.push("Audio".to_owned());
         }
@@ -214,6 +225,12 @@ impl ReviewMod<'_> {
         }
         if !caps.is_empty() {
             details.push((format!("Capabilities: {}", caps.join(" / ")), colour::TEXT));
+        }
+        if self.client_only {
+            details.push((
+                "Client only. Excluded from room offers and replay requirements.".to_owned(),
+                colour::DIM,
+            ));
         }
         if self.contents.gameplay > 0 {
             details.push(("Gameplay Lua affects all sides.".to_owned(), colour::ACCENT));
@@ -436,7 +453,9 @@ mod tests {
                 art: true,
                 strings: true,
                 audio: true,
+                ..Contents::default()
             },
+            client_only: false,
             named_ais: 1,
             maps: 2,
             generators: 1,
@@ -579,6 +598,7 @@ mod tests {
                 rules: true,
                 ..Contents::default()
             },
+            client_only: false,
             named_ais: 0,
             maps: 0,
             generators: 0,

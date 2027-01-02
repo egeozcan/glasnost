@@ -97,6 +97,8 @@ fn vehicle(n: u32, attitude: Attitude) -> Mobile {
         turret_index: None,
         walk: Default::default(),
         deck: false,
+        allow_custom_model: true,
+        anim_pose: None,
     }
 }
 

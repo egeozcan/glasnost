@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use glasnost_ini::Document;
 use glasnost_mapgen::{
-    Pack, Palette, Recipe, SIZES, STARTS, THEATERS, generate_with_options, generators,
+    BiomeSlug, Pack, Palette, Recipe, SIZES, STARTS, THEATERS, generate_with_metadata_and_options,
+    generators,
 };
 use glasnost_net::lobby::content::FileInfo;
 use glasnost_sim::mod_options::ModOptions;
@@ -26,14 +27,17 @@ pub struct Generation {
     ticket: Arc<()>,
     recipe: Recipe,
     options: ModOptions,
+    theater_idx: usize,
     name: String,
     source: String,
     palette: Option<Palette>,
+    allow_biome_call: bool,
 }
 
 /// Result of a preview, with the small resolved palette even on Lua failure.
 pub struct Generated {
     ticket: Arc<()>,
+    theater_idx: usize,
     palette: Option<Palette>,
     result: Result<Preview, String>,
 }
@@ -43,7 +47,17 @@ pub struct Generated {
 pub(super) struct Preview {
     pub(super) options: ModOptions,
     pub(super) map: Arc<LocalMap>,
+    /// Projection metadata stays with this local draft or accepted preview.
+    /// Only the map itself is eligible for sharing.
+    pub(super) roles: glasnost_mapgen::PreviewRoles,
     pub(super) sharing: Result<FileInfo, String>,
+    /// Original automatic biome choice from standalone Lua `map.biome(...)`
+    /// or `tilesets.json` `generator_bindings`, kept separate from the UI's
+    /// manual override so toggling back to `"Auto"` restores it on the same
+    /// `.map` bytes.
+    pub(super) auto_biome: Option<BiomeSlug>,
+    /// Auto's declaration while editing, retained on acceptance only if it won.
+    pub(super) generator_binding: Option<crate::game::mod_tileset::GeneratorBinding>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) logs: Vec<String>,
 }
@@ -52,6 +66,7 @@ impl Generation {
     pub(crate) fn failed(self, reason: String) -> Generated {
         Generated {
             ticket: self.ticket,
+            theater_idx: self.theater_idx,
             palette: self.palette,
             result: Err(reason),
         }
@@ -67,38 +82,51 @@ impl Generation {
         let Some(palette) = &self.palette else {
             return self.failed("Load a game folder first".into());
         };
-        let result = generate_with_options(self.recipe, &self.source, palette, &self.options).map(
-            |(bytes, logs)| {
-                for line in &logs {
-                    log::info!("[mod-mapgen] {}: {line}", self.name);
+        let result = generate_with_metadata_and_options(
+            self.recipe,
+            &self.source,
+            palette,
+            self.allow_biome_call,
+            &self.options,
+        )
+        .map(|generated| {
+            let bytes = generated.bytes;
+            let logs = generated.logs;
+            let auto_biome = generated.biome;
+            for line in &logs {
+                log::info!("[mod-mapgen] {}: {line}", self.name);
+            }
+            let (info, starts, sharing) = match super::mod_package::check_layout(&bytes) {
+                Ok((info, starts)) => (info, starts, Ok(FileInfo::of(&bytes))),
+                Err(why) => {
+                    let doc = Document::parse(&bytes, Default::default(), &mut Vec::new());
+                    (map_info_of(&doc), u32::from(self.recipe.players), Err(why))
                 }
-                let (info, starts, sharing) = match super::mod_package::check_layout(&bytes) {
-                    Ok((info, starts)) => (info, starts, Ok(FileInfo::of(&bytes))),
-                    Err(why) => {
-                        let doc = Document::parse(&bytes, Default::default(), &mut Vec::new());
-                        (map_info_of(&doc), u32::from(self.recipe.players), Err(why))
-                    }
-                };
-                let map = Arc::new(LocalMap {
-                    hash: glasnost_net::start::content_hash(&bytes),
-                    info,
-                    entry: MapEntry {
-                        label: format!("{} #{}", self.name, self.recipe.seed),
-                        starts,
-                    },
-                    bytes,
-                });
-                Preview {
-                    options: self.options,
-                    map,
-                    sharing,
-                    #[cfg(not(target_arch = "wasm32"))]
-                    logs,
-                }
-            },
-        );
+            };
+            let map = Arc::new(LocalMap {
+                hash: glasnost_net::start::content_hash(&bytes),
+                info,
+                entry: MapEntry {
+                    label: format!("{} #{}", self.name, self.recipe.seed),
+                    starts,
+                },
+                bytes,
+                biome: auto_biome.clone(),
+            });
+            Preview {
+                options: self.options,
+                map,
+                roles: generated.preview_roles,
+                sharing,
+                auto_biome,
+                generator_binding: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                logs,
+            }
+        });
         Generated {
             ticket: self.ticket,
+            theater_idx: self.theater_idx,
             palette: self.palette,
             result,
         }
@@ -106,7 +134,7 @@ impl Generation {
 }
 
 pub(super) struct State {
-    maps: Arc<[Arc<LocalMap>]>,
+    pub(super) maps: Arc<[Arc<LocalMap>]>,
     designs: Arc<[Arc<Design>]>,
     pub(super) open: bool,
     picker_size: (i32, i32),
@@ -115,6 +143,10 @@ pub(super) struct State {
     players: u8,
     size: usize,
     theater: usize,
+    /// `0` = `"Auto"` (no manual override); `1..=biomes.len()` = manual biome override.
+    pub(super) biome: usize,
+    /// Monotonic counter bumped on every draft completion or `GenHit::Biome` change.
+    pub(super) draft_seq: u64,
     pub(super) seed: String,
     palettes: [Option<Palette>; THEATERS.len()],
     pending: Option<Arc<()>>,
@@ -135,6 +167,8 @@ impl Default for State {
             players: 4,
             size: 0,
             theater: 0,
+            biome: 0,
+            draft_seq: 0,
             seed: "42".into(),
             palettes: Default::default(),
             pending: None,
@@ -191,6 +225,7 @@ impl State {
     pub(super) fn view<'a>(
         &'a self,
         shown: Shown<'a>,
+        biome: Option<&'a str>,
         typing: bool,
         touch: bool,
     ) -> GeneratorView<'a> {
@@ -205,6 +240,7 @@ impl State {
             starts: self.players,
             size: SIZES[self.size],
             theater: theater_label(THEATERS[self.theater]),
+            biome,
             seed: &self.seed,
             typing,
             keyboard: touch && typing,
@@ -253,6 +289,12 @@ impl State {
             .seed
             .parse::<u32>()
             .map_err(|_| "Enter a seed from 0 to 4294967295")?;
+        let builtins = generators(self.pack);
+        let is_packaged_mod = self
+            .design
+            .checked_sub(builtins.len())
+            .is_some_and(|i| i < self.designs.len());
+        let allow_biome_call = !is_packaged_mod;
         let (name, _, source) = self.script();
         let name = name.to_owned();
         let source = match source {
@@ -261,20 +303,23 @@ impl State {
         };
         let ticket = Arc::new(());
         self.pending = Some(ticket.clone());
+        let theater_idx = self.theater;
         let recipe = Recipe {
             seed,
             pack: self.pack,
             players: self.players,
             size: SIZES[self.size],
-            theater: THEATERS[self.theater],
+            theater: THEATERS[theater_idx],
         };
         Ok(Generation {
             options,
             ticket,
             recipe,
+            theater_idx,
             name,
             source,
-            palette: self.palettes[self.theater].clone(),
+            palette: self.palettes[theater_idx].clone(),
+            allow_biome_call,
         })
     }
 }
@@ -423,11 +468,39 @@ impl Client {
         }
     }
 
+    /// Composed custom tilesets from the committed active mod set, if any.
+    pub(super) fn active_tilesets(&self) -> Option<Arc<crate::game::mod_tileset::ModTilesets>> {
+        self.active_mod().and_then(|m| m.tilesets().cloned())
+    }
+
+    /// Manual biome override selected in the generator UI (`None` for `"Auto"`).
+    pub(super) fn manual_biome(&self) -> Option<BiomeSlug> {
+        let idx = self.generation.biome.checked_sub(1)?;
+        self.active_tilesets()?.order.get(idx).map(|b| b.id.clone())
+    }
+
+    /// Display label for the generator UI's Biome row (`None` when no biomes are loaded).
+    pub(super) fn generation_biome_label(&self) -> Option<String> {
+        let tilesets = self.active_tilesets()?;
+        if tilesets.order.is_empty() {
+            return None;
+        }
+        if self.generation.biome == 0 {
+            return Some("Auto".into());
+        }
+        Some(
+            tilesets
+                .order
+                .get(self.generation.biome - 1)
+                .map_or_else(|| "Auto".into(), |b| b.name.clone()),
+        )
+    }
+
     /// The browser can deliver an old result after a folder change. Such
     /// a completion must not even clear the newer job's busy state.
     pub(super) fn generated(&mut self, done: Generated) {
-        let g = &mut self.generation;
-        if !g
+        if !self
+            .generation
             .pending
             .as_ref()
             .is_some_and(|p| Arc::ptr_eq(p, &done.ticket))
@@ -435,12 +508,40 @@ impl Client {
             return;
         }
         self.busy = false;
-        g.pending = None;
-        g.palettes[g.theater] = done.palette;
+        self.generation.pending = None;
+        if let Some(slot) = self.generation.palettes.get_mut(done.theater_idx) {
+            *slot = done.palette;
+        }
+        let design_name = self.generation.script().0.to_owned();
+        let tilesets = self.active_tilesets();
+        let manual = self.manual_biome();
         self.previews.forget(super::maps::DRAFT);
         match done.result {
-            Ok(m) => g.draft = Some(m),
-            Err(why) => g.error = Some(why),
+            Ok(mut m) => {
+                if m.auto_biome.is_none()
+                    && let Some(ts) = tilesets.as_ref()
+                    && let Some(binding) = ts.generator_binding(&design_name)
+                {
+                    m.auto_biome = Some(binding.biome_id.clone());
+                    m.generator_binding = Some(binding);
+                }
+                let effective = manual.or_else(|| m.auto_biome.clone());
+                if let Some(map) = Arc::get_mut(&mut m.map) {
+                    map.biome = effective;
+                } else {
+                    let old = m.map.as_ref();
+                    m.map = Arc::new(LocalMap {
+                        hash: old.hash.clone(),
+                        bytes: old.bytes.clone(),
+                        info: old.info.clone(),
+                        entry: old.entry.clone(),
+                        biome: effective,
+                    });
+                }
+                self.generation.draft_seq = self.generation.draft_seq.wrapping_add(1);
+                self.generation.draft = Some(m);
+            }
+            Err(why) => self.generation.error = Some(why),
         }
     }
 
@@ -458,12 +559,16 @@ impl Client {
         let Some(setup) = &mut self.shell.setup else {
             return;
         };
-        let Some(m) = self.generation.draft.take() else {
+        let Some(mut m) = self.generation.draft.take() else {
             return;
         };
         if m.options != setup.mod_options {
             self.generation.error = Some("Options changed. Generate a new preview.".into());
             return;
+        }
+        // A manual selection wins even if its slug equals the automatic one.
+        if self.generation.biome != 0 {
+            m.generator_binding = None;
         }
         let index = install.maps.len() + self.generation.maps.len();
         // Every generated map shares this slot. A previous map's rules
@@ -569,6 +674,32 @@ impl Client {
             }
             GenHit::Size(delta) => g.size = step(g.size, delta, SIZES.len()),
             GenHit::Theater(delta) => g.theater = step(g.theater, delta, THEATERS.len()),
+            GenHit::Biome(delta) => {
+                let count = self.active_tilesets().map_or(0, |t| t.order.len());
+                if count == 0 {
+                    return;
+                }
+                self.generation.biome = step(self.generation.biome, delta, count + 1);
+                let manual = self.manual_biome();
+                if let Some(draft) = self.generation.draft.as_mut() {
+                    let effective = manual.or_else(|| draft.auto_biome.clone());
+                    if let Some(map) = Arc::get_mut(&mut draft.map) {
+                        map.biome = effective;
+                    } else {
+                        let old = draft.map.as_ref();
+                        draft.map = Arc::new(LocalMap {
+                            hash: old.hash.clone(),
+                            bytes: old.bytes.clone(),
+                            info: old.info.clone(),
+                            entry: old.entry.clone(),
+                            biome: effective,
+                        });
+                    }
+                    self.generation.draft_seq = self.generation.draft_seq.wrapping_add(1);
+                    self.previews.forget(super::maps::DRAFT);
+                }
+                return;
+            }
         }
         g.invalidate();
     }

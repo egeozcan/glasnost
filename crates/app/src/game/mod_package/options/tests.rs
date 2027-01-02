@@ -68,6 +68,42 @@ fn published_schema_tracks_the_manifest_limits_and_option_only_payload() {
 }
 
 #[test]
+fn options_belong_to_shared_gameplay_even_with_a_local_cosmetic_alias() {
+    let owner = package("Wave Pack", examples());
+    assert!(owner.has_gameplay() && owner.is_shared_eligible());
+    for (field, value) in [
+        ("client_only", json!(true)),
+        ("vfx", json!("effects.json")),
+        ("tilesets", json!("tiles.json")),
+    ] {
+        let why = parse(json!({"schema":1,"name":"Mixed","options":examples(),(field):value}))
+            .unwrap_err();
+        assert!(why.contains("cannot be combined with gameplay"), "{why}");
+    }
+    let local = ModPackage::parse(&zip(&[
+        (
+            "mod.json",
+            br#"{"schema":1,"name":"Wave-Pack","client_only":true,"options":[],"vfx":"vfx.json"}"#,
+        ),
+        (
+            "vfx.json",
+            br#"{"schema":1,"beams":{"ray":{"duration_ms":150,"color":[255,100,0,255]}}}"#,
+        ),
+    ]))
+    .unwrap();
+    assert!(local.is_local_cosmetic_only());
+    assert_eq!(owner.effective_id(), local.effective_id());
+    let mut library = ModLibrary::single(owner);
+    library.add(Arc::new(local)).unwrap();
+    let mixed = library.resolve().unwrap().unwrap();
+    assert_eq!(mixed.packages.len(), 2);
+    let shared = mixed.compose_shared().unwrap().unwrap();
+    assert_eq!(shared.packages.len(), 1);
+    assert_eq!(mixed.option_defaults(), shared.option_defaults());
+    assert!(shared.shares_option_owners(&mixed));
+}
+
+#[test]
 fn option_only_zip_discloses_controls_and_reconstructs_from_verified_bytes() {
     let owner = package("Wave's End (II)", examples());
     assert_eq!(owner.contents().summary(None), "Options");

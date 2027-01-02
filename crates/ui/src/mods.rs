@@ -156,6 +156,12 @@ pub struct Contents {
     pub generators: bool,
     /// An art pack.
     pub art: bool,
+    /// Art declares one or more model animation bindings.
+    pub animated_models: bool,
+    /// Custom visual effects or unit status styles.
+    pub vfx: bool,
+    /// Custom terrain or biomes.
+    pub tilesets: bool,
     /// Custom strings, display names or tooltip overrides.
     pub strings: bool,
     /// Custom sound effects, voices, announcements or music.
@@ -172,6 +178,9 @@ impl Contents {
         self.maps |= row.maps;
         self.generators |= row.generators;
         self.art |= row.art;
+        self.animated_models |= row.animated_models;
+        self.vfx |= row.vfx;
+        self.tilesets |= row.tilesets;
         self.strings |= row.strings;
         self.audio |= row.audio;
     }
@@ -192,6 +201,9 @@ impl Contents {
             ("Maps", self.maps),
             ("Generators", self.generators),
             ("Art", self.art),
+            ("Animated models", self.animated_models),
+            ("VFX", self.vfx),
+            ("Tilesets", self.tilesets),
             ("Strings", self.strings),
             ("Audio", self.audio),
         ]
@@ -1055,6 +1067,7 @@ mod tests {
                         art: true,
                         strings: true,
                         audio: true,
+                        ..Contents::default()
                     },
                     bytes: 42,
                     enabled: i % 2 == 0,

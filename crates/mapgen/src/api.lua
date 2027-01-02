@@ -47,6 +47,9 @@ end
 function map.structure(x, y, role)
     emit("structure", x, y, role)
 end
+function map.biome(slug)
+    emit("biome", slug)
+end
 function map.has_trees()
     return caps ~= nil and caps.trees == true
 end

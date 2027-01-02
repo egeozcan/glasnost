@@ -26,6 +26,7 @@ fn custom() -> Settings {
         display_scale: 2,
         enhanced_visuals: true,
         sprite_filter: SpriteFilter::Sharp,
+        vfx_quality: VfxQuality::Low,
         captions: false,
         colour_blind: true,
         bindings: b,
@@ -617,6 +618,40 @@ fn enhanced_visuals_and_sprite_filter_default_step_and_round_trip() {
     let bad = Settings::from_text("enhanced_visuals=maybe\nsprite_filter=blurry\n");
     assert!(!bad.enhanced_visuals);
     assert_eq!(bad.sprite_filter, SpriteFilter::Crisp);
+}
+
+#[test]
+fn vfx_quality_defaults_steps_and_round_trips() {
+    let def = Settings::default();
+    assert_eq!(def.vfx_quality, VfxQuality::High);
+    assert!(!def.to_text().contains("vfx_quality="));
+
+    let mut s = Settings::default();
+    s.step_vfx_quality(-1);
+    assert_eq!(s.vfx_quality, VfxQuality::Medium);
+    s.step_vfx_quality(-1);
+    assert_eq!(s.vfx_quality, VfxQuality::Low);
+    s.step_vfx_quality(-1);
+    assert_eq!(s.vfx_quality, VfxQuality::Low);
+    s.step_vfx_quality(1);
+    assert_eq!(s.vfx_quality, VfxQuality::Medium);
+
+    let text = s.to_text();
+    assert!(text.contains("vfx_quality=medium\n"), "{text}");
+    assert_eq!(Settings::from_text(&text), s);
+
+    assert_eq!(
+        Settings::from_text("vfx_quality=low\n").vfx_quality,
+        VfxQuality::Low
+    );
+    assert_eq!(
+        Settings::from_text("vfx_quality=high\n").vfx_quality,
+        VfxQuality::High
+    );
+    assert_eq!(
+        Settings::from_text("vfx_quality=ultra\n").vfx_quality,
+        VfxQuality::default()
+    );
 }
 
 #[test]

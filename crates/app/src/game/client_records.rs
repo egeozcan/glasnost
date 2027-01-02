@@ -27,7 +27,7 @@ use super::{Client, Job, Session};
 use crate::game::{
     mod_package,
     recording::{Dependencies, Inputs, Kind, MatchFile, Origin, Playback, Roster, View, map_label},
-    session::SessionEvent,
+    session::{MapOrigin, SessionEvent},
 };
 use jobs::{Finished, Open, Staged, Task};
 pub use jobs::{MatchJob, MatchResult};
@@ -39,31 +39,52 @@ enum OpenAs {
     Host,
 }
 
+/// Whether a decoded `MatchFile` carries an explicit human map label or only
+/// the content-hash fingerprint sentinel (`map.label == map.hash`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::game) enum LabelProvenance {
+    Explicit(String),
+    FingerprintOnly,
+}
+
 #[derive(Clone)]
 struct Review {
     file: Arc<MatchFile>,
     legacy_map: Option<glasnost_vfs::FileRef>,
+    label_provenance: LabelProvenance,
+    /// Human-readable display title resolved strictly in UI view state for
+    /// `FingerprintOnly` files; NEVER written back into `file.core.map` or exports.
+    display_map_label: Option<String>,
     deps: Dependencies,
 }
 
 impl Review {
-    /// An older headless replay may carry just the map fingerprint.
-    /// A locally selected map ZIP can supply a readable title.
+    /// Display-only map choice for UI panels. For `FingerprintOnly` inputs,
+    /// resolves a readable title from a locally selected extra mod or the
+    /// mounted install without mutating `file.core.map` or serialized exports.
     fn map(&self) -> MapChoice {
         let map = &self.file.core.map;
-        if map.label == map.hash
-            && let Some(local) = self
+        if self.label_provenance == LabelProvenance::FingerprintOnly {
+            if let Some(local) = self
                 .deps
                 .extra
                 .iter()
                 .flat_map(|m| m.package.maps.iter())
                 .find(|m| m.hash == map.hash)
-        {
-            return MapChoice {
-                hash: map.hash.clone(),
-                label: map_label(local.entry.label.clone()),
-                starts: local.entry.starts,
-            };
+            {
+                return MapChoice {
+                    hash: map.hash.clone(),
+                    label: map_label(local.entry.label.clone()),
+                    starts: local.entry.starts,
+                };
+            }
+            if let Some(display) = &self.display_map_label {
+                return MapChoice {
+                    hash: map.hash.clone(),
+                    label: display.clone(),
+                    starts: map.starts,
+                };
+            }
         }
         map.clone()
     }
@@ -269,7 +290,7 @@ impl Client {
     pub(super) fn match_inputs(&self, s: &Session) -> Option<Inputs> {
         let hash = &s.map_id;
         let begin = self.net.as_ref().and_then(|n| n.begin.as_ref());
-        let (package, mut layout) = self.room_files(hash);
+        let (package, room_layout) = self.room_files();
         let resumed = self.resumed_game();
         if let Some(b) = begin {
             if b.setup.mod_options != s.play.game.replay().mod_options {
@@ -282,37 +303,30 @@ impl Client {
             {
                 return None;
             }
-            // A fresh shared layout with active options always has a binding.
-            // On resume only the recorded selection can supply a layout.
             if !b.setup.mod_options.is_empty() {
-                if !b.setup.option_layout_selected {
-                    if resumed.is_some() && layout.is_some() {
-                        return None;
-                    }
-                    layout = None;
-                } else if layout.as_ref().is_none_or(|m| {
-                    b.map.hash != m.hash
-                        || b.map.starts != m.entry.starts
-                        || b.map.label != "Generated map"
-                }) {
+                let generated = s.selected_map_origin == Some(MapOrigin::Generated);
+                if generated != b.setup.option_layout_selected
+                    || (resumed.is_some() && room_layout.is_some() != generated)
+                    || (generated
+                        && room_layout.is_none_or(|m| {
+                            b.map.hash != m.hash
+                                || b.map.starts != m.entry.starts
+                                || b.map.label != "Generated map"
+                        }))
+                {
                     return None;
                 }
             }
         }
-        if begin.is_none()
-            && let (Some(i), Some(setup)) = (&self.install, &self.shell.setup)
-            && setup.map == i.maps.len() + package.as_ref().map_or(0, |p| p.maps.len())
-        {
-            // Only the final, generated row carries a portable map. An
-            // identical hash on an installed or mod map is not consent
-            // to include that row's bytes.
-            layout = self
-                .generation
-                .selected
-                .as_ref()
-                .map(|p| p.map.clone())
-                .filter(|m| m.hash == *hash);
+        // An identical hash on an installed or packaged map is not consent
+        // to attach the generated layout, even when the room offered both.
+        let layout = match s.selected_map_origin {
+            Some(MapOrigin::Generated) if begin.is_some() => room_layout,
+            Some(MapOrigin::Generated) => self.generation.selected.as_ref().map(|p| &p.map),
+            _ => None,
         }
+        .filter(|m| m.hash == *hash)
+        .cloned();
         let entry = layout
             .as_ref()
             .map(|m| &m.entry)
@@ -331,7 +345,11 @@ impl Client {
             });
         let mut map = begin.map(|b| b.map.clone()).unwrap_or_else(|| MapChoice {
             hash: hash.clone(),
-            label: entry.map_or_else(|| "Skirmish".into(), |e| e.label.clone()),
+            label: s
+                .selected_map_label
+                .clone()
+                .or_else(|| entry.map(|e| e.label.clone()))
+                .unwrap_or_else(|| "Skirmish".into()),
             starts: entry.map_or(0, |e| e.starts),
         });
         map.label = map_label(map.label);
@@ -538,16 +556,23 @@ impl Client {
         self.busy = false;
         match done.result {
             Err(why) => self.files.fail(why),
-            Ok(Finished::Read(mut file, legacy_map)) => {
-                if file.core.origin == Origin::Unverified
-                    && file.core.map.label == file.core.map.hash
-                    && let Some(i) = &self.install
-                    && let Some(row) = i.map_hashes.iter().position(|h| *h == file.core.map.hash)
-                {
-                    let map = &mut Arc::make_mut(&mut file).core.map;
-                    map.label = map_label(i.maps[row].1.label.clone());
-                    map.starts = i.maps[row].1.starts;
-                }
+            Ok(Finished::Read(file, legacy_map)) => {
+                let (label_provenance, display_map_label) =
+                    if legacy_map.is_some() || file.core.map.label != file.core.map.hash {
+                        (
+                            LabelProvenance::Explicit(map_label(file.core.map.label.clone())),
+                            None,
+                        )
+                    } else {
+                        // FingerprintOnly: preserve `file.core.map.label == file.core.map.hash`
+                        // verbatim in `file.core.map`, `inputs.map`, `viewer.file`, and exports;
+                        // resolve any human-readable title strictly in UI view state.
+                        let display = self.install.as_ref().and_then(|i| {
+                            let row = i.map_hashes.iter().position(|h| *h == file.core.map.hash)?;
+                            Some(map_label(i.maps[row].1.label.clone()))
+                        });
+                        (LabelProvenance::FingerprintOnly, display)
+                    };
                 let active = self
                     .files
                     .active
@@ -558,6 +583,8 @@ impl Client {
                     file,
                     deps,
                     legacy_map,
+                    label_provenance,
+                    display_map_label,
                 });
                 self.files.set(Some(Page::Review));
             }
@@ -818,12 +845,22 @@ impl Client {
                     && r.deps.extra.is_empty()
                     && let Some(mounted) = self.package.as_ref()
                 {
-                    r.deps
-                        .extra
-                        .extend(mounted.packages.iter().cloned().map(Into::into));
-                    self.files.reset_controls();
-                    self.files
-                        .note("Review the enabled mods before continuing.");
+                    let shared: Vec<_> = mounted
+                        .packages
+                        .iter()
+                        .filter(|p| p.is_shared_eligible())
+                        .cloned()
+                        .collect();
+                    if shared.is_empty() {
+                        self.files.note(
+                            "Enabled mods are client-only visuals and already apply locally.",
+                        );
+                    } else {
+                        r.deps.extra.extend(shared.into_iter().map(Into::into));
+                        self.files.reset_controls();
+                        self.files
+                            .note("Review the enabled mods before continuing.");
+                    }
                 }
             }
             Hit::Changes => self.files.set(Some(Page::Changes)),

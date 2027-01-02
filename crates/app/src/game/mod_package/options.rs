@@ -212,7 +212,7 @@ impl Definitions {
             if let Some((_, other)) = packages
                 .iter()
                 .enumerate()
-                .find(|(j, p)| *j != i && p.effective_id() == owner)
+                .find(|(j, p)| *j != i && p.is_shared_eligible() && p.effective_id() == owner)
             {
                 return Err(format!(
                     "{} and {} share option owner '{owner}'. Give each a unique id.",

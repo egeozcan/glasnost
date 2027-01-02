@@ -12,7 +12,7 @@ use moonseed::{
 };
 
 use crate::field::{Brush, Field, Material, StructureRole};
-use crate::{MAX_VERSION, Palette, Recipe, VERSION};
+use crate::{BiomeSlug, MAX_VERSION, Palette, Recipe, VERSION};
 
 const FUEL: u64 = 8_000_000;
 const OPERATIONS: i64 = 32_768;
@@ -97,24 +97,26 @@ pub fn check_script(source: &str) -> Result<(), String> {
 
 #[cfg(test)]
 pub(super) fn draw(recipe: Recipe, source: &str) -> Result<Field, String> {
-    draw_inner(recipe, source, None, &ModOptions::default()).map(|(field, _)| field)
+    draw_inner(recipe, source, None, true, &ModOptions::default()).map(|(field, _, _)| field)
 }
 
-pub(super) fn draw_with_logs(
+pub(super) fn draw_with_metadata(
     recipe: Recipe,
     source: &str,
     palette: &Palette,
+    allow_biome_call: bool,
     options: &ModOptions,
-) -> Result<(Field, Vec<String>), String> {
-    draw_inner(recipe, source, Some(palette), options)
+) -> Result<(Field, Vec<String>, Option<BiomeSlug>), String> {
+    draw_inner(recipe, source, Some(palette), allow_biome_call, options)
 }
 
 fn draw_inner(
     recipe: Recipe,
     source: &str,
     palette: Option<&Palette>,
+    allow_biome_call: bool,
     options: &ModOptions,
-) -> Result<(Field, Vec<String>), String> {
+) -> Result<(Field, Vec<String>, Option<BiomeSlug>), String> {
     let chunk = script(source)?;
     let mut config = Config::default();
     config.fuel_limit = Some(FUEL);
@@ -155,17 +157,26 @@ fn draw_inner(
     }
     let ramp_mask = palette.map_or(u16::MAX, Palette::ramp_mask);
     let mut field = Field::new(recipe, ramp_mask);
+    let mut biome = None;
     if count == 0 {
         return Err("Begin with map.require_version(1) or map.require_version(2)".into());
     }
     for i in 1..=count {
         let op: Table = queue.raw_get(&mut rt, i).map_err(|_| MEMORY)?;
-        apply(&mut rt, &mut field, palette, op, i == 1)
-            .map_err(|why| format!("Map operation {i}: {why}"))?;
+        apply(
+            &mut rt,
+            &mut field,
+            &mut biome,
+            palette,
+            op,
+            i == 1,
+            allow_biome_call,
+        )
+        .map_err(|why| format!("Map operation {i}: {why}"))?;
     }
     field.validate()?;
     let logs = read_logs(&mut rt, &logs_table);
-    Ok((field, logs))
+    Ok((field, logs, biome))
 }
 
 fn read_logs(rt: &mut Runtime, logs: &Table) -> Vec<String> {
@@ -207,9 +218,11 @@ fn integer(value: Value) -> Result<i32, String> {
 fn apply(
     rt: &mut Runtime,
     field: &mut Field,
+    biome: &mut Option<BiomeSlug>,
     palette: Option<&Palette>,
     op: Table,
     first: bool,
+    allow_biome_call: bool,
 ) -> Result<(), String> {
     let mut arg = |i: i32| op.raw_get::<_, Value>(rt, i).map_err(|_| MEMORY);
     let Value::String(kind) = arg(1)? else {
@@ -241,6 +254,20 @@ fn apply(
     match kind {
         "version" => return Err("declare the API version only once".into()),
         "bad_range" => return Err("invalid map.rand interval".into()),
+        "biome" => {
+            if !allow_biome_call {
+                return Err(
+                    "map.biome() is not allowed in packaged mod generators; bind biomes via tilesets.json generator_bindings in a client-only cosmetic package"
+                        .into(),
+                );
+            }
+            let Value::String(slug_val) = x else {
+                return Err("map.biome() expects a biome slug string".into());
+            };
+            let slug_str = slug_val.to_str(rt).map_err(|_| "invalid biome slug")?;
+            *biome = Some(BiomeSlug::parse(slug_str)?);
+            return Ok(());
+        }
         _ => {}
     }
     if matches!(kind, "elevate" | "elevate_rect" | "tree" | "structure") && field.api_version < 2 {

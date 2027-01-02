@@ -58,6 +58,8 @@ the repository root after a release build, run
 target/release/glasnost --game --game-dir "GAME_FOLDER" --lua-map my-map.lua
 ```
 
+You can also combine `--lua-map` with one or more `client_only: true` cosmetic `--mod` or `--mod-dir` packages (for example a custom [tilesets](../game/mod-packages.md#custom-terrain-tilesets--biomes-tilesetsjson) pack providing the biome selected by `map.biome(slug)`). Gameplay mods (`rules`, `ai`, `maps`, `scripts`, `generators`) remain rejected alongside `--lua-map`.
+
 Open **Generate map**. It starts on **Custom** and previews your file.
 Try changing `width` to `2`, replacing `"pave"` with `"green"`,
 or moving the random draw inside the loop to
@@ -92,7 +94,14 @@ Declare `map.require_version(2)` to unlock elevation, trees and neutral structur
 | `map.has_trees()` | Whether the active theater palette provides trees |
 | `map.has_structure(role)` | Whether the active palette provides that neutral structure role |
 
-Both API versions also expose `map.log(value)` (up to 32 lines per preview, 160 printable ASCII bytes per line), surfaced in `mod_tool check` and `mod_tool map` JSON `logs` without affecting determinism.
+Both API versions also expose:
+
+| Call | Effect |
+| --- | --- |
+| `map.log(value)` | Emit up to 32 developer log lines per preview (160 printable ASCII bytes each), surfaced in `mod_tool check` and `mod_tool map` JSON `logs` without affecting determinism |
+| `map.biome(slug)` | Request a client-side cosmetic biome slug (`1–48` lowercase ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit) from active `tilesets.json` packs. Valid in standalone `--lua-map` / local scripts and built-in designs (last call wins). Purely visual: has **zero effect** on `.map` bytes, `map_id`, `map.theater` or simulation hashes. **Rejected in packaged mod generators** (`generators` in `mod.json`), which must bind biomes through `generator_bindings` in a client-only cosmetic package's [`tilesets.json`](../game/mod-packages.md#custom-terrain-tilesets--biomes-tilesetsjson). |
+
+In **Generate map**, the **Biome** selector defaults to **Auto** (honoring `map.biome(slug)` or `generator_bindings`), and switching to a manual biome updates the preview and match presentation without regenerating `.map` bytes.
 
 ### Inputs
 

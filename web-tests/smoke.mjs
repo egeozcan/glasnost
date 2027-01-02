@@ -3,7 +3,8 @@
 // Serves dist/web, opens it in a Playwright browser with a forced backend,
 // waits for the app to report its first presented frame, and checks that the
 // canvas shows the palette-indexed checkerboard (many distinct colours in
-// the middle, the clear colour in the corner).
+// the middle, the clear colour in the corner). The main WebGL2 pass also
+// runs a pair of skirmishes with an in-memory synthetic install.
 //
 // Usage: node smoke.mjs [--browser chromium|firefox|webkit] [--backend webgl2|webgpu|auto]
 //                       [--webgpu] [--expect WebGL2|WebGPU] [--dist ../dist/web] [--out out] [--headed]
@@ -196,6 +197,11 @@ try {
     } else if (stats.distinct < 2) {
       fail("the viewer canvas is blank");
     }
+  }
+  if (!failed && backend === "webgl2" && !viewer && !game) {
+    await page.close();
+    const { checkCosmetics } = await import("./cosmetics-webgl2.mjs");
+    await checkCosmetics(browser, { url: url + "&mode=game&probe=1", outDir, timeoutMs });
   }
   if (failed) console.error(logs.join("\n"));
 } finally {

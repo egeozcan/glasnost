@@ -30,6 +30,8 @@ pub struct Loaded {
     pub map: Map,
     /// Importer warnings about the map file.
     pub map_warnings: Vec<String>,
+    /// Index of the selected biome fallback, for the match-start message.
+    biome_warning: Option<usize>,
     /// The rules import with the map layer.
     pub import: Import,
     /// The theater's tile catalogue.
@@ -70,12 +72,24 @@ pub struct Loaded {
     /// The map's stored `[Basic]` `Theme` value, which names its map theme
     /// (S-0703 claim 11 and Import mapping); presentation only.
     pub theme: Option<Vec<u8>>,
+    /// Provenance trace of the active Pillar 4 biome resolved for this map, if any.
+    pub(crate) resolved_biome_trace: Option<crate::game::mod_tileset::ResolvedBiomeTrace>,
+    /// Per-cell custom biome minimap/radar RGB overrides (already merged into `tile_colours`).
+    pub custom_radar_colours: std::collections::BTreeMap<(i32, i32), [u8; 3]>,
+    /// Whether any custom presentation layer loaded HD (`scale > 1`) map art.
+    pub has_hd_custom_art: bool,
     /// The voxel buffer the scene's fresh voxel draws left, when no live
     /// game holds it (S-0105 claim 34, S2).
     canvas: VoxelCanvas,
 }
 
 impl Loaded {
+    pub(crate) fn biome_warning(&self) -> Option<&str> {
+        self.map_warnings
+            .get(self.biome_warning?)
+            .map(String::as_str)
+    }
+
     /// The voxel buffer and depth-buffered mode as this map's drawing left
     /// them, for the next map loaded in the program: S-0105 claim 34 and
     /// S2 keep both across games.
@@ -206,6 +220,7 @@ impl Loaded {
         Ok(Loaded {
             map,
             map_warnings: Vec::new(),
+            biome_warning: None,
             import,
             catalogue,
             palettes,
@@ -225,6 +240,9 @@ impl Loaded {
             cells,
             covers: CoverSprites::default(),
             theme: None,
+            resolved_biome_trace: None,
+            custom_radar_colours: std::collections::BTreeMap::new(),
+            has_hd_custom_art: false,
             canvas: VoxelCanvas::new(),
         })
     }
@@ -395,6 +413,7 @@ pub async fn load_with_rules(
             rules: rule_files,
             art: &[],
             bind_base_sounds: false,
+            presentation: None,
         },
     )
     .await
@@ -414,6 +433,7 @@ pub(crate) async fn load_with_content(
     content: crate::game::mod_package::Content<'_>,
 ) -> Loaded {
     let rule_files = content.rules;
+    let map_id = origin.clone();
     let diagnostics = make.is_none();
     let LoadedGame {
         inputs:
@@ -590,15 +610,73 @@ pub(crate) async fn load_with_content(
         options.unresolved_owners = owners.unresolved;
         map_warnings.extend(owners.warnings);
     }
-    assets.modern = crate::art::load(
-        vfs,
-        content.art,
-        &import,
-        &assets,
-        rules.as_deref(),
-        &mut map_warnings,
-    )
-    .await;
+    let art_bundles: &[(String, Arc<crate::art::Bundle>)] = if !content.art.is_empty() {
+        content.art
+    } else if let Some(pres) = content.presentation {
+        pres.art.as_slice()
+    } else {
+        &[]
+    };
+    let check_mode = content.presentation.is_some_and(|p| p.check_mode);
+    assets.modern = if check_mode && art_bundles.is_empty() {
+        crate::art::Pack::default()
+    } else {
+        crate::art::load(
+            vfs,
+            art_bundles,
+            &import,
+            &assets,
+            rules.as_deref(),
+            &mut map_warnings,
+        )
+        .await
+    };
+    // Resolve active Pillar 4 biome + provenance trace BEFORE building the scene.
+    let mut biome_warning = None;
+    let (active_biome, resolved_biome_trace) = if let Some(pres) = content.presentation
+        && (pres.tilesets.is_some() || pres.selected_biome.is_some())
+    {
+        // Standalone Lua can request a biome even with no cosmetic packs.
+        let empty = Default::default();
+        let tilesets = pres.tilesets.as_deref().unwrap_or(&empty);
+        let (resolved, warn) = tilesets.resolve_biome(
+            pres.selected_biome.as_ref(),
+            pres.map_label.as_deref(),
+            &map_id,
+            theater.identifier(),
+            pres.decline_ambiguous_biome,
+            None,
+        );
+        if let Some(w) = warn {
+            biome_warning = Some(map_warnings.len());
+            map_warnings.push(w);
+        }
+        match resolved {
+            Some((bio, mut trace)) => {
+                // Generation already chose between exact and aliased keys. Retain
+                // that declaration independently of the final definition's provider.
+                if let Some(binding) = &tilesets.selected_generator
+                    && pres.selected_biome.as_ref() == Some(&binding.biome_id)
+                {
+                    trace.declaring_provider = Some(binding.declaring_provider);
+                    trace.binding_kind_and_key = (
+                        crate::game::mod_tileset::BiomeBindingKind::GeneratorBinding,
+                        binding.key.clone(),
+                    );
+                }
+                (Some(bio), Some(trace))
+            }
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+    let initial_viewer = options.local.and_then(|choice| {
+        started
+            .as_ref()
+            .ok()
+            .and_then(|(_, _, setup, _)| live::local_of(setup, choice).ok().flatten())
+    });
     let inputs = Inputs {
         map: &map,
         import: &import,
@@ -609,10 +687,18 @@ pub(crate) async fn load_with_content(
         rules: rules.as_deref(),
         cells: cells.as_ref(),
     };
-    let (mut built, painter) = build::build_parts_with_art(&inputs, started.is_ok(), canvas, art);
+    let (mut built, painter) =
+        build::build_parts_with_biome(&inputs, started.is_ok(), canvas, art, active_biome.clone());
     let mut canvas = VoxelCanvas::new();
     let live = match started {
-        Ok(s) => Some(Live::new(&inputs, &mut built, painter, s)),
+        Ok(s) => Some(Live::new_with_presentation(
+            &inputs,
+            &mut built,
+            painter,
+            s,
+            content.presentation,
+            initial_viewer,
+        )),
         Err(e) => {
             if play {
                 problems.push(
@@ -634,11 +720,37 @@ pub(crate) async fn load_with_content(
     } else {
         CoverSprites::default()
     };
-    let tile_colours = build::tile_radar_colours(&built.shown_tiles, &assets);
+    let mut tile_colours = build::tile_radar_colours(&built.shown_tiles, &assets);
+    let mut custom_radar_colours = std::collections::BTreeMap::new();
+    for (&cell, &rgb) in &built.custom_radar_colours {
+        tile_colours.insert(cell, rgb);
+        custom_radar_colours.insert((cell.x, cell.y), rgb);
+    }
     let minimap = build::minimap(&map, &tile_colours);
+    let has_hd_custom_art = assets.modern.has_hd_map_art()
+        || active_biome.as_ref().is_some_and(|b| b.has_hd_art())
+        || content
+            .presentation
+            .and_then(|p| p.vfx.as_ref())
+            .is_some_and(|v| v.has_hd_art())
+        || content.presentation.is_some_and(|p| {
+            p.legacy_effects
+                .vehicle_destroyed
+                .as_ref()
+                .is_some_and(crate::art::Sheet::is_hd)
+                || p.legacy_effects
+                    .destroyed_by_type
+                    .values()
+                    .any(crate::art::Sheet::is_hd)
+                || p.legacy_effects
+                    .anims
+                    .values()
+                    .any(crate::art::Sheet::is_hd)
+        });
     Loaded {
         map,
         map_warnings,
+        biome_warning,
         import,
         catalogue,
         palettes,
@@ -657,6 +769,9 @@ pub(crate) async fn load_with_content(
         canvas,
         covers,
         theme,
+        resolved_biome_trace,
+        custom_radar_colours,
+        has_hd_custom_art,
     }
 }
 
@@ -1204,6 +1319,7 @@ mod session_palette_tests {
         let done = pollster::block_on(crate::game::client::run_job(
             crate::game::client::Job::Start {
                 package_art: crate::art::ArtLayers::default(),
+                presentation: Default::default(),
                 vfs: vfs_start,
                 rule_files: Default::default(),
                 file: file.into(),

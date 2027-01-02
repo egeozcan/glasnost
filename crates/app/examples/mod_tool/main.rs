@@ -53,7 +53,7 @@ mod native {
     use std::path::Path;
 
     pub(super) const USAGE: &str = concat!(
-        "Use pack DIR NEW.zip, check MOD.zip [GAME_DIR [YOU CPU]] [--mod EXTRA.zip]... [--mod-dir DIR]... [--ticks N] [--seed N], ",
+        "Use pack [--split-cosmetics] DIR NEW.zip, check MOD.zip [GAME_DIR [YOU CPU]] [--mod EXTRA.zip]... [--mod-dir DIR]... [--ticks N] [--seed N], ",
         "explain FIELD MOD.zip GAME_DIR [--mod EXTRA.zip]... [--mod-dir DIR]... or map GAME_DIR SCRIPT.lua NEW.map PLAYERS SIZE temperate|snow SEED. ",
         "For check and explain, the first input can use --mod or --mod-dir and the folder can use --game-dir. ",
         "Skirmishes default to --ticks 90 --seed 193."
@@ -63,6 +63,12 @@ mod native {
         match args {
             [cmd] if cmd == "--help" || cmd == "help" => Ok(json!({"ok":true, "usage":USAGE})),
             [cmd, dir, out] if cmd == "pack" => pack::pack(Path::new(dir), Path::new(out)),
+            [cmd, flag, dir, out] if cmd == "pack" && flag == "--split-cosmetics" => {
+                pack::pack_split_cosmetics(Path::new(dir), Path::new(out))
+            }
+            [cmd, dir, out, flag] if cmd == "pack" && flag == "--split-cosmetics" => {
+                pack::pack_split_cosmetics(Path::new(dir), Path::new(out))
+            }
             [cmd, args @ ..] if cmd == "check" => super::inspect::run(args, None),
             [cmd, query, args @ ..] if cmd == "explain" => super::inspect::run(args, Some(query)),
             [cmd, base, script, out, players, size, theater, seed] if cmd == "map" => {

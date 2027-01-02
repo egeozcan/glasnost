@@ -18,13 +18,15 @@
 //! hi-colour pixel; the display path here keeps the expanded channels).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use crate::compose::{ComposeQuirks, DepthTest, Paint, Profile, center_texel, expand565};
+use crate::compose::{
+    ComposeQuirks, DepthTest, Paint, Profile, StatusTint, center_texel, expand565,
+};
 use crate::scene::{Filter, ItemDepth, Scene, View};
 use crate::spots::{Spot, SpotGroup, SpotKind};
 
@@ -86,6 +88,8 @@ struct ViewUniform {
     flags: u32,
     /// Physical target dimensions (`size * render_scale`).
     target_size: [i32; 2],
+    /// Biome fog RGB in `0..3` and fog strength (`0..=204`) in `3`.
+    biome_fog: [u32; 4],
 }
 
 /// A spot's instance in the spot buffer (design: render (#117)): 24 bytes
@@ -392,6 +396,176 @@ fn grown_layers_for(layers: u32, max_layers: u32, gl: bool) -> u32 {
     }
 }
 
+/// Plans the array layer count for an atlas that packed into `packed_layers`
+/// layers of `layer_bytes` bytes each, trying with spare capacity first and
+/// retrying with zero spare if budget is tight.
+///
+/// Used identically across `preflight_new`, `preflight_scene`,
+/// `MapRenderer::with_side_and_budgets`, and `MapRenderer::grow`.
+pub(crate) fn plan_atlas_layers(
+    packed_layers: u32,
+    max_layers: u32,
+    gl_backend: bool,
+    layer_bytes: u64,
+    remaining_budget: u64,
+) -> Option<u32> {
+    if packed_layers > max_layers {
+        return None;
+    }
+    let spare = (packed_layers / 2).max(SPARE_LAYERS);
+    let with_spare = safe_layers(packed_layers.saturating_add(spare), max_layers, gl_backend);
+    if with_spare >= packed_layers
+        && u64::from(with_spare).saturating_mul(layer_bytes) <= remaining_budget
+    {
+        return Some(with_spare);
+    }
+    let no_spare = safe_layers(packed_layers.max(2), max_layers, gl_backend);
+    if no_spare >= packed_layers
+        && u64::from(no_spare).saturating_mul(layer_bytes) <= remaining_budget
+    {
+        return Some(no_spare);
+    }
+    None
+}
+
+/// Shared in-flight retired GPU atlas byte counters across renderer rebuilds,
+/// decremented when `queue.on_submitted_work_done` fires.
+///
+/// Also tracks a monotonic `completed_epoch` and optional wakeup callback so
+/// callers can detect retirement completion without busy-polling.
+pub struct RetiredAtlasBytes {
+    /// In-flight retired `Rgba8Uint` direct-colour atlas bytes.
+    pub rgba: AtomicU64,
+    /// In-flight retired `R8Uint` indexed atlas bytes.
+    pub indexed: AtomicU64,
+    /// Monotonic counter incremented every time a retired GPU allocation
+    /// finishes via `queue.on_submitted_work_done`.
+    pub completed_epoch: AtomicU64,
+    /// Optional wakeup callback invoked when a retired allocation finishes.
+    wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl RetiredAtlasBytes {
+    /// Creates zeroed retired byte counters.
+    pub fn new() -> Self {
+        Self {
+            rgba: AtomicU64::new(0),
+            indexed: AtomicU64::new(0),
+            completed_epoch: AtomicU64::new(0),
+            wake: Mutex::new(None),
+        }
+    }
+
+    /// Current in-flight retired `Rgba8Uint` atlas bytes.
+    pub fn rgba_bytes(&self) -> u64 {
+        self.rgba.load(Ordering::Relaxed)
+    }
+
+    /// Current in-flight retired `R8Uint` indexed atlas bytes.
+    pub fn indexed_bytes(&self) -> u64 {
+        self.indexed.load(Ordering::Relaxed)
+    }
+
+    /// Total in-flight retired bytes across both atlases.
+    pub fn total_bytes(&self) -> u64 {
+        self.rgba_bytes().saturating_add(self.indexed_bytes())
+    }
+
+    /// Current monotonic completion epoch.
+    pub fn completed_epoch(&self) -> u64 {
+        self.completed_epoch.load(Ordering::Acquire)
+    }
+
+    /// Installs or clears an optional wakeup callback invoked when a retired
+    /// allocation finishes on the GPU queue.
+    pub fn set_wake_callback(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut slot) = self.wake.lock() {
+            *slot = cb;
+        }
+    }
+
+    /// Charge an allocation until its queue completes. Register the returned
+    /// one-shot callback with `Queue::on_submitted_work_done`.
+    #[must_use = "register the returned retirement callback with the queue"]
+    pub fn begin_retire(
+        self: &Arc<Self>,
+        rgba_bytes: u64,
+        indexed_bytes: u64,
+    ) -> impl FnOnce() + Send + Sync + 'static + use<> {
+        if rgba_bytes > 0 {
+            self.rgba.fetch_add(rgba_bytes, Ordering::Relaxed);
+        }
+        if indexed_bytes > 0 {
+            self.indexed.fetch_add(indexed_bytes, Ordering::Relaxed);
+        }
+        let counter = Arc::clone(self);
+        move || counter.finish_retire(rgba_bytes, indexed_bytes)
+    }
+
+    fn finish_retire(&self, rgba_bytes: u64, indexed_bytes: u64) {
+        if rgba_bytes > 0 {
+            self.rgba.fetch_sub(rgba_bytes, Ordering::Relaxed);
+        }
+        if indexed_bytes > 0 {
+            self.indexed.fetch_sub(indexed_bytes, Ordering::Relaxed);
+        }
+        self.completed_epoch.fetch_add(1, Ordering::Release);
+        let cb = self.wake.lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+}
+
+impl Default for RetiredAtlasBytes {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for RetiredAtlasBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RetiredAtlasBytes")
+            .field("rgba", &self.rgba_bytes())
+            .field("indexed", &self.indexed_bytes())
+            .field("completed_epoch", &self.completed_epoch())
+            .finish()
+    }
+}
+
+/// Structured failure reason returned by [`MapRenderer::preflight_new`] and
+/// [`MapRenderer::preflight_scene`] when a scene cannot fit within GPU atlas
+/// budgets or device layer limits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AtlasCapacityError {
+    /// Whether the scene fits cold (with zero active and zero retired bytes),
+    /// meaning the shortage is transient while live or retired bytes drain.
+    pub transient_in_flight: bool,
+    /// Whether retiring the current renderer's live atlas(es) before
+    /// rebuilding is needed to reclaim budget.
+    pub needs_live_retire: bool,
+    /// Whether the `Rgba8Uint` direct-colour atlas exceeded its budget or
+    /// layer limit.
+    pub rgba_overflow: bool,
+    /// Whether the `R8Uint` indexed atlas exceeded its budget or layer limit.
+    pub indexed_overflow: bool,
+}
+
+impl std::fmt::Display for AtlasCapacityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "atlas capacity exceeded (rgba={}, indexed={}, transient={}, retire_live={})",
+            self.rgba_overflow,
+            self.indexed_overflow,
+            self.transient_in_flight,
+            self.needs_live_retire
+        )
+    }
+}
+
+impl std::error::Error for AtlasCapacityError {}
+
 /// Default GPU byte budget for the `Rgba8Uint` direct-colour map atlas.
 #[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_RGBA_ATLAS_BUDGET: u64 = 256 * 1024 * 1024;
@@ -401,6 +575,16 @@ pub const DEFAULT_RGBA_ATLAS_BUDGET: u64 = 256 * 1024 * 1024;
 pub const DEFAULT_RGBA_ATLAS_BUDGET: u64 = 96 * 1024 * 1024;
 
 const WEBGL_RGBA_ATLAS_BUDGET: u64 = 96 * 1024 * 1024;
+
+/// Default GPU byte budget for the `R8Uint` indexed map atlas.
+#[cfg(not(target_arch = "wasm32"))]
+pub const DEFAULT_INDEXED_ATLAS_BUDGET: u64 = 64 * 1024 * 1024;
+
+/// Default GPU byte budget for the `R8Uint` indexed map atlas on web.
+#[cfg(target_arch = "wasm32")]
+pub const DEFAULT_INDEXED_ATLAS_BUDGET: u64 = 32 * 1024 * 1024;
+
+const WEBGL_INDEXED_ATLAS_BUDGET: u64 = 32 * 1024 * 1024;
 
 /// GPU byte budget of the direct-colour map atlas on `device`: the web's on
 /// any OpenGL backend, native ones included.
@@ -412,9 +596,832 @@ fn rgba_atlas_budget(device: &wgpu::Device) -> u64 {
     }
 }
 
+/// GPU byte budget of the indexed map atlas on `device`: the web's on any
+/// OpenGL backend, native ones included.
+fn indexed_atlas_budget(device: &wgpu::Device) -> u64 {
+    if matches!(device.adapter_info().backend, wgpu::Backend::Gl) {
+        WEBGL_INDEXED_ATLAS_BUDGET
+    } else {
+        DEFAULT_INDEXED_ATLAS_BUDGET
+    }
+}
+
 /// Bytes consumed by a square `Rgba8Uint` 2D array texture.
 fn rgba_atlas_bytes(side: u32, layers: u32) -> u64 {
     u64::from(side) * u64::from(side) * u64::from(layers) * 4
+}
+
+/// Bytes consumed by a square `R8Uint` 2D array texture.
+fn indexed_atlas_bytes_for(side: u32, layers: u32) -> u64 {
+    u64::from(side) * u64::from(side) * u64::from(layers)
+}
+
+/// Planned cold layout of both atlases produced by [`plan_cold_scene`].
+struct ColdPlan {
+    rgba_dummy: bool,
+    rgba_side: u32,
+    rgba_layers: u32,
+    rgba_shelves: Shelves,
+    rgba_slots: BTreeMap<u32, RgbaResident>,
+    slots: Vec<Slot>,
+    signed_slots: Vec<Slot>,
+    sizes: Vec<(u32, u32)>,
+    logical_sizes: Vec<(u32, u32)>,
+    shelves: Shelves,
+    layers: u32,
+}
+
+/// Pure cold atlas planner shared by [`MapRenderer::with_side_and_budgets`],
+/// [`MapRenderer::preflight_new_with_budgets`], and [`MapRenderer::preflight_scene`].
+#[allow(clippy::too_many_arguments)]
+fn plan_cold_scene(
+    scene: &Scene,
+    side: u32,
+    max_layers: u32,
+    gl_backend: bool,
+    render_scale: u32,
+    rgba_budget: u64,
+    indexed_budget: u64,
+    in_flight_rgba: u64,
+    in_flight_indexed: u64,
+) -> Result<ColdPlan, (bool, bool)> {
+    let render_scale = render_scale.clamp(1, 4);
+    let rgba_ids: Vec<u32> = scene
+        .colours
+        .keys()
+        .copied()
+        .filter(|&id| {
+            scene
+                .images
+                .get(id as usize)
+                .is_some_and(|i| i.width() > 0 && i.height() > 0)
+        })
+        .collect();
+
+    let mut rgba_overflow = false;
+    let rem_rgba = rgba_budget.saturating_sub(in_flight_rgba);
+    let (rgba_dummy, rgba_side, rgba_layers, rgba_shelves, rgba_slots) = if rgba_ids.is_empty() {
+        (true, 1, 2, Shelves::new(1, 2), BTreeMap::new())
+    } else {
+        let mut chosen = None;
+        let mut caps = vec![4u8];
+        for c in (1..=render_scale as u8).rev() {
+            if !caps.contains(&c) {
+                caps.push(c);
+            }
+        }
+        'search: for &cap in &caps {
+            let mut planned = Vec::with_capacity(rgba_ids.len());
+            let mut max_dim = 1u32;
+            let mut ok = true;
+            for &id in &rgba_ids {
+                let Some(res) = desired_rgba_resident(scene, id, side, cap) else {
+                    ok = false;
+                    break;
+                };
+                // If reduced, cap at `render_scale` so CPU/GPU parity holds at S=1.
+                let res = if res.3 && res.2 > render_scale as u8 {
+                    match desired_rgba_resident(scene, id, side, render_scale as u8) {
+                        Some(r) => r,
+                        None => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    res
+                };
+                max_dim = max_dim.max(res.0).max(res.1);
+                planned.push((id, res));
+            }
+            if !ok {
+                continue;
+            }
+            let candidate_sides = candidate_rgba_sides(max_dim, side);
+            for &cside in &candidate_sides {
+                let rect_sizes: Vec<(u32, u32)> =
+                    planned.iter().map(|&(_, (w, h, _, _))| (w, h)).collect();
+                let (rslots, mut rshelves) = pack(&rect_sizes, cside, max_layers);
+                if rslots.iter().any(|s| !s.present()) {
+                    continue;
+                }
+                let used = rshelves.used_layers();
+                let layer_bytes = rgba_atlas_bytes(cside, 1);
+                if let Some(layers) =
+                    plan_atlas_layers(used, max_layers, gl_backend, layer_bytes, rem_rgba)
+                {
+                    rshelves.set_layers(layers);
+                    let mut map = BTreeMap::new();
+                    for ((id, (w, h, rs, reduced)), slot) in planned.into_iter().zip(rslots) {
+                        map.insert(
+                            id,
+                            RgbaResident {
+                                slot,
+                                tex_size: (w, h),
+                                scale: rs,
+                                reduced,
+                            },
+                        );
+                    }
+                    chosen = Some((cside, layers, rshelves, map));
+                    break 'search;
+                }
+            }
+        }
+        if let Some((rside, rlayers, rshelves, rmap)) = chosen {
+            (false, rside, rlayers, rshelves, rmap)
+        } else {
+            rgba_overflow = true;
+            (true, 1, 2, Shelves::new(1, 2), BTreeMap::new())
+        }
+    };
+
+    // Indexed images, RGBA coverage planes (at their resident size), and
+    // signed companion depth images. Colour companion indices (`id + 1`)
+    // stay `(0, 0)` so `signed_slots` splits cleanly at `scene.images.len()`.
+    let mut sizes: Vec<(u32, u32)> = Vec::with_capacity(scene.images.len() + scene.signed.len());
+    let mut logical_sizes: Vec<(u32, u32)> = Vec::with_capacity(scene.images.len());
+    for (i, img) in scene.images.iter().enumerate() {
+        if is_colour_companion(scene, i) {
+            sizes.push((0, 0));
+            logical_sizes.push((0, 0));
+        } else if let Some(res) = rgba_slots.get(&(i as u32)) {
+            sizes.push(res.tex_size);
+            logical_sizes.push(scene.logical_size(i as u32));
+        } else if rgba_overflow && scene.is_rgba(i as u32) {
+            // Still evaluate indexed capacity using minimal 1× coverage dimensions.
+            let cov = desired_rgba_resident(scene, i as u32, side, 1)
+                .map_or((img.width(), img.height()), |r| (r.0, r.1));
+            sizes.push(cov);
+            logical_sizes.push(scene.logical_size(i as u32));
+        } else {
+            sizes.push((img.width(), img.height()));
+            logical_sizes.push(scene.logical_size(i as u32));
+        }
+    }
+    sizes.extend(scene.signed.iter().map(|i| (i.width, i.height)));
+
+    let (mut slots, mut shelves) = pack(&sizes, side, max_layers);
+    let unplaced = sizes
+        .iter()
+        .zip(&slots)
+        .filter(|&(&(w, h), s)| w > 0 && h > 0 && !too_large(w, h, side) && !s.present())
+        .count();
+    let rgba_cov_unplaced = rgba_ids.iter().any(|&id| !slots[id as usize].present());
+    let used = shelves.used_layers();
+    let rem_indexed = indexed_budget.saturating_sub(in_flight_indexed);
+    let indexed_layer_bytes = indexed_atlas_bytes_for(side, 1);
+    let planned_layers = plan_atlas_layers(
+        used,
+        max_layers,
+        gl_backend,
+        indexed_layer_bytes,
+        rem_indexed,
+    );
+    let indexed_overflow = unplaced > 0 || rgba_cov_unplaced || planned_layers.is_none();
+
+    if rgba_overflow || indexed_overflow {
+        return Err((rgba_overflow, indexed_overflow));
+    }
+
+    let layers = planned_layers.expect("checked above");
+    shelves.set_layers(layers);
+    let signed_slots = slots.split_off(scene.images.len());
+    sizes.truncate(scene.images.len());
+
+    Ok(ColdPlan {
+        rgba_dummy,
+        rgba_side,
+        rgba_layers,
+        rgba_shelves,
+        rgba_slots,
+        slots,
+        signed_slots,
+        sizes,
+        logical_sizes,
+        shelves,
+        layers,
+    })
+}
+
+/// Pure CPU simulation of [`MapRenderer::sync_images`] used by
+/// [`MapRenderer::preflight_scene`] to check incremental capacity without
+/// allocating GPU resources or mutating the live renderer.
+struct SimAtlases {
+    shelves: Shelves,
+    slots: Vec<Slot>,
+    sizes: Vec<(u32, u32)>,
+    atlas_layers: u32,
+    rgba_dummy: bool,
+    rgba_side: u32,
+    rgba_max_side: u32,
+    rgba_layers: u32,
+    rgba_shelves: Shelves,
+    rgba_slots: BTreeMap<u32, RgbaResident>,
+    render_scale: u32,
+    max_layers: u32,
+    gl_backend: bool,
+    rgba_budget: u64,
+    indexed_budget: u64,
+    retired_rgba: u64,
+    retired_indexed: u64,
+}
+
+impl SimAtlases {
+    fn active_rgba_bytes(&self) -> u64 {
+        if self.rgba_dummy {
+            0
+        } else {
+            rgba_atlas_bytes(self.rgba_side, self.rgba_layers)
+        }
+    }
+
+    fn indexed_atlas_bytes(&self) -> u64 {
+        indexed_atlas_bytes_for(self.shelves.side, self.atlas_layers)
+    }
+
+    fn rem_rgba(&self) -> u64 {
+        self.rgba_budget
+            .saturating_sub(self.active_rgba_bytes().saturating_add(self.retired_rgba))
+    }
+
+    fn rem_indexed(&self) -> u64 {
+        self.indexed_budget.saturating_sub(
+            self.indexed_atlas_bytes()
+                .saturating_add(self.retired_indexed),
+        )
+    }
+
+    fn place_indexed(&mut self, (w, h): (u32, u32)) -> Result<Slot, (bool, bool)> {
+        let side = self.shelves.side;
+        if w == 0 || h == 0 || too_large(w, h, side) {
+            return Ok(Slot::ABSENT);
+        }
+        loop {
+            if let Some(slot) = self.shelves.place(w, h) {
+                return Ok(slot);
+            }
+            let old_bytes = self.indexed_atlas_bytes();
+            let layer_bytes = indexed_atlas_bytes_for(side, 1);
+            let remaining = self.rem_indexed();
+            let grown = grown_layers_for(self.atlas_layers, self.max_layers, self.gl_backend);
+            let layers = if grown > self.atlas_layers
+                && u64::from(grown).saturating_mul(layer_bytes) <= remaining
+            {
+                grown
+            } else if let Some(tight) = plan_atlas_layers(
+                self.atlas_layers.saturating_add(1),
+                self.max_layers,
+                self.gl_backend,
+                layer_bytes,
+                remaining,
+            ) && tight > self.atlas_layers
+            {
+                tight
+            } else {
+                return Err((false, true));
+            };
+            self.retired_indexed = self.retired_indexed.saturating_add(old_bytes);
+            self.atlas_layers = layers;
+            self.shelves.set_layers(layers);
+        }
+    }
+
+    fn prune_empty_rgba_residents(&mut self, scene: &Scene) {
+        let empty_ids: Vec<u32> = self
+            .rgba_slots
+            .keys()
+            .copied()
+            .filter(|&id| {
+                scene
+                    .images
+                    .get(id as usize)
+                    .is_none_or(|img| img.width() == 0 || img.height() == 0)
+            })
+            .collect();
+        for id in empty_ids {
+            if let Some(old_rgba) = self.rgba_slots.remove(&id)
+                && old_rgba.slot.present()
+                && !self.rgba_dummy
+            {
+                self.rgba_shelves.free(old_rgba.slot, old_rgba.tex_size.0);
+            }
+            let i = id as usize;
+            if let Some(&old_cov) = self.slots.get(i)
+                && old_cov.present()
+            {
+                self.shelves.free(old_cov, self.sizes[i].0);
+                self.slots[i] = Slot::ABSENT;
+                self.sizes[i] = (0, 0);
+            }
+        }
+    }
+
+    fn promote_rgba_dummy(
+        &mut self,
+        scene: &Scene,
+        id: u32,
+        initial: (u32, u32, u8, bool),
+    ) -> Result<(), (bool, bool)> {
+        let (mut rw, mut rh, mut rs, mut reduced) = initial;
+        let layers = safe_layers(2, self.max_layers, self.gl_backend);
+        let mut chosen_side = None;
+        loop {
+            let max_dim = rw.max(rh);
+            let min_pow2 = max_dim.next_power_of_two().min(self.rgba_max_side);
+            let preferred = min_pow2.max(1024u32.min(self.rgba_max_side));
+            let rem = self.rem_rgba();
+            for cside in [preferred, min_pow2] {
+                if cside >= max_dim && rgba_atlas_bytes(cside, layers) <= rem {
+                    chosen_side = Some(cside);
+                    break;
+                }
+            }
+            if chosen_side.is_some() {
+                break;
+            }
+            let next_cap = if rs > self.render_scale as u8 {
+                self.render_scale as u8
+            } else {
+                rs.saturating_sub(1)
+            };
+            if next_cap == 0 {
+                break;
+            }
+            let Some((nw, nh, nrs, nred)) =
+                desired_rgba_resident(scene, id, self.rgba_max_side, next_cap)
+            else {
+                break;
+            };
+            (rw, rh, rs, reduced) = (nw, nh, nrs, nred);
+        }
+        let Some(side) = chosen_side else {
+            return Err((true, false));
+        };
+        let mut shelves = Shelves::new(side, layers);
+        let Some(rgba_slot) = shelves.place(rw, rh) else {
+            return Err((true, false));
+        };
+        let cov_slot = self.place_indexed((rw, rh))?;
+        if !cov_slot.present() {
+            return Err((false, true));
+        }
+        self.rgba_dummy = false;
+        self.rgba_side = side;
+        self.rgba_layers = layers;
+        self.rgba_shelves = shelves;
+        self.slots[id as usize] = cov_slot;
+        self.sizes[id as usize] = (rw, rh);
+        self.rgba_slots.insert(
+            id,
+            RgbaResident {
+                slot: rgba_slot,
+                tex_size: (rw, rh),
+                scale: rs,
+                reduced,
+            },
+        );
+        Ok(())
+    }
+
+    fn try_place_or_grow_rgba(&mut self, scene: &Scene, (w, h): (u32, u32)) -> Option<Slot> {
+        if w <= self.rgba_side && h <= self.rgba_side {
+            if let Some(slot) = self.rgba_shelves.place(w, h) {
+                return Some(slot);
+            }
+            let remaining = self.rem_rgba();
+            let layer_bytes = rgba_atlas_bytes(self.rgba_side, 1);
+            let grown = grown_layers_for(self.rgba_layers, self.max_layers, self.gl_backend);
+            let next_layers = if grown > self.rgba_layers
+                && u64::from(grown).saturating_mul(layer_bytes) <= remaining
+            {
+                Some(grown)
+            } else {
+                plan_atlas_layers(
+                    self.rgba_layers.saturating_add(1),
+                    self.max_layers,
+                    self.gl_backend,
+                    layer_bytes,
+                    remaining,
+                )
+                .filter(|&l| l > self.rgba_layers)
+            };
+            if let Some(next_layers) = next_layers {
+                self.retired_rgba = self.retired_rgba.saturating_add(self.active_rgba_bytes());
+                self.rgba_layers = next_layers;
+                self.rgba_shelves.set_layers(next_layers);
+                return self.rgba_shelves.place(w, h);
+            }
+            return None;
+        }
+        let need_side = w.max(h).next_power_of_two().min(self.rgba_max_side);
+        if need_side < w.max(h) {
+            return None;
+        }
+        let entries: Vec<(u32, RgbaResident)> = self
+            .rgba_slots
+            .iter()
+            .filter(|&(&id, &r)| r.slot.present() && rgba_resident_valid(scene, id, r))
+            .map(|(&id, &r)| (id, r))
+            .collect();
+        let rect_sizes: Vec<(u32, u32)> = entries.iter().map(|(_, r)| r.tex_size).collect();
+        let (rslots, mut shelves) = pack(&rect_sizes, need_side, self.max_layers);
+        if rslots.iter().any(|s| !s.present()) {
+            return None;
+        }
+        let incoming_slot = shelves.place(w, h)?;
+        let used = shelves.used_layers();
+        let next_layers = plan_atlas_layers(
+            used,
+            self.max_layers,
+            self.gl_backend,
+            rgba_atlas_bytes(need_side, 1),
+            self.rem_rgba(),
+        )?;
+        shelves.set_layers(next_layers);
+        let mut updated = BTreeMap::new();
+        for ((id, mut res), slot) in entries.into_iter().zip(rslots) {
+            res.slot = slot;
+            updated.insert(id, res);
+        }
+        for &id in self.rgba_slots.keys() {
+            if !updated.contains_key(&id) {
+                let i = id as usize;
+                if let Some(&old_cov) = self.slots.get(i)
+                    && old_cov.present()
+                {
+                    self.shelves.free(old_cov, self.sizes[i].0);
+                    self.slots[i] = Slot::ABSENT;
+                    self.sizes[i] = (0, 0);
+                }
+            }
+        }
+        self.retired_rgba = self.retired_rgba.saturating_add(self.active_rgba_bytes());
+        self.rgba_slots = updated;
+        self.rgba_shelves = shelves;
+        self.rgba_side = need_side;
+        self.rgba_layers = next_layers;
+        Some(incoming_slot)
+    }
+
+    fn repack_rgba_in_place(&mut self, scene: &Scene, incoming: u32) -> Result<bool, (bool, bool)> {
+        self.prune_empty_rgba_residents(scene);
+        let mut all_ids: Vec<u32> = self.rgba_slots.keys().copied().collect();
+        if !all_ids.contains(&incoming)
+            && scene
+                .images
+                .get(incoming as usize)
+                .is_some_and(|img| img.width() > 0 && img.height() > 0)
+        {
+            all_ids.push(incoming);
+        }
+        if all_ids.is_empty() {
+            return Ok(true);
+        }
+        let max_cap = (self.render_scale as u8).clamp(1, 4);
+        for cap in (1..=max_cap).rev() {
+            let mut planned = Vec::with_capacity(all_ids.len());
+            let mut ok = true;
+            for &id in &all_ids {
+                let Some(res) = desired_rgba_resident(scene, id, self.rgba_side, cap) else {
+                    ok = false;
+                    break;
+                };
+                planned.push((id, res));
+            }
+            if !ok {
+                continue;
+            }
+            let rect_sizes: Vec<(u32, u32)> =
+                planned.iter().map(|&(_, (w, h, _, _))| (w, h)).collect();
+            let (rslots, mut shelves) = pack(&rect_sizes, self.rgba_side, self.rgba_layers);
+            if rslots.iter().any(|s| !s.present()) {
+                continue;
+            }
+            shelves.set_layers(self.rgba_layers);
+            for &id in &all_ids {
+                let old_cov = self.slots[id as usize];
+                if old_cov.present() {
+                    self.shelves.free(old_cov, self.sizes[id as usize].0);
+                }
+                self.slots[id as usize] = Slot::ABSENT;
+                self.sizes[id as usize] = (0, 0);
+            }
+            self.rgba_shelves = shelves;
+            self.rgba_slots.clear();
+            for ((id, (rw, rh, rs, reduced)), rgba_slot) in planned.into_iter().zip(rslots) {
+                let cov_slot = self.place_indexed((rw, rh))?;
+                if !cov_slot.present() {
+                    return Err((false, true));
+                }
+                let res = RgbaResident {
+                    slot: rgba_slot,
+                    tex_size: (rw, rh),
+                    scale: rs,
+                    reduced,
+                };
+                self.slots[id as usize] = cov_slot;
+                self.sizes[id as usize] = (rw, rh);
+                self.rgba_slots.insert(id, res);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn repack_rgba_fresh(&mut self, scene: &Scene, incoming: u32) -> Result<(), (bool, bool)> {
+        self.prune_empty_rgba_residents(scene);
+        let mut all_ids: Vec<u32> = self.rgba_slots.keys().copied().collect();
+        if !all_ids.contains(&incoming)
+            && scene
+                .images
+                .get(incoming as usize)
+                .is_some_and(|img| img.width() > 0 && img.height() > 0)
+        {
+            all_ids.push(incoming);
+        }
+        if all_ids.is_empty() {
+            return Ok(());
+        }
+        let mut planned = Vec::with_capacity(all_ids.len());
+        let mut max_dim = 1u32;
+        for &id in &all_ids {
+            let Some(res) = desired_rgba_resident(scene, id, self.rgba_max_side, 1) else {
+                return Err((true, false));
+            };
+            max_dim = max_dim.max(res.0).max(res.1);
+            planned.push((id, res));
+        }
+        let candidate_sides = candidate_rgba_sides(max_dim, self.rgba_max_side);
+        let rem = self.rem_rgba();
+        let mut chosen = None;
+        for &cside in &candidate_sides {
+            if cside < max_dim {
+                continue;
+            }
+            let rect_sizes: Vec<(u32, u32)> =
+                planned.iter().map(|&(_, (w, h, _, _))| (w, h)).collect();
+            let (rslots, mut shelves) = pack(&rect_sizes, cside, self.max_layers);
+            if rslots.iter().any(|s| !s.present()) {
+                continue;
+            }
+            if let Some(layers) = plan_atlas_layers(
+                shelves.used_layers(),
+                self.max_layers,
+                self.gl_backend,
+                rgba_atlas_bytes(cside, 1),
+                rem,
+            ) {
+                shelves.set_layers(layers);
+                chosen = Some((cside, layers, shelves, rslots));
+                break;
+            }
+        }
+        let Some((side, layers, shelves, rslots)) = chosen else {
+            return Err((true, false));
+        };
+        for &id in &all_ids {
+            let old_cov = self.slots[id as usize];
+            if old_cov.present() {
+                self.shelves.free(old_cov, self.sizes[id as usize].0);
+            }
+            self.slots[id as usize] = Slot::ABSENT;
+            self.sizes[id as usize] = (0, 0);
+        }
+        self.retired_rgba = self.retired_rgba.saturating_add(self.active_rgba_bytes());
+        self.rgba_side = side;
+        self.rgba_layers = layers;
+        self.rgba_shelves = shelves;
+        self.rgba_slots.clear();
+        for ((id, (rw, rh, rs, reduced)), rgba_slot) in planned.into_iter().zip(rslots) {
+            let cov_slot = self.place_indexed((rw, rh))?;
+            if !cov_slot.present() {
+                return Err((false, true));
+            }
+            let res = RgbaResident {
+                slot: rgba_slot,
+                tex_size: (rw, rh),
+                scale: rs,
+                reduced,
+            };
+            self.slots[id as usize] = cov_slot;
+            self.sizes[id as usize] = (rw, rh);
+            self.rgba_slots.insert(id, res);
+        }
+        Ok(())
+    }
+
+    fn sync_rgba_primary_with_cap(
+        &mut self,
+        scene: &Scene,
+        id: u32,
+        cap_scale: u8,
+    ) -> Result<bool, (bool, bool)> {
+        let i = id as usize;
+        let cov = &scene.images[i];
+        if cov.width() == 0 || cov.height() == 0 {
+            let old_cov = self.slots[i];
+            if old_cov.present() {
+                self.shelves.free(old_cov, self.sizes[i].0);
+            }
+            self.slots[i] = Slot::ABSENT;
+            self.sizes[i] = (0, 0);
+            if let Some(old_rgba) = self.rgba_slots.remove(&id)
+                && old_rgba.slot.present()
+                && !self.rgba_dummy
+            {
+                self.rgba_shelves.free(old_rgba.slot, old_rgba.tex_size.0);
+            }
+            return Ok(false);
+        }
+        let Some((rw, rh, rs, reduced)) =
+            desired_rgba_resident(scene, id, self.rgba_max_side, cap_scale).map(|r| {
+                if r.3 && r.2 > self.render_scale as u8 {
+                    desired_rgba_resident(scene, id, self.rgba_max_side, self.render_scale as u8)
+                        .unwrap_or(r)
+                } else {
+                    r
+                }
+            })
+        else {
+            return Err((true, false));
+        };
+        if let Some(existing) = self.rgba_slots.get_mut(&id)
+            && existing.tex_size == (rw, rh)
+            && existing.scale == rs
+            && self.slots[i].present()
+            && existing.slot.present()
+        {
+            existing.reduced = reduced;
+            return Ok(false);
+        }
+        let old_cov = self.slots[i];
+        if old_cov.present() {
+            self.shelves.free(old_cov, self.sizes[i].0);
+        }
+        self.slots[i] = Slot::ABSENT;
+        self.sizes[i] = (0, 0);
+        if let Some(old_rgba) = self.rgba_slots.remove(&id)
+            && old_rgba.slot.present()
+            && !self.rgba_dummy
+        {
+            self.rgba_shelves.free(old_rgba.slot, old_rgba.tex_size.0);
+        }
+        if self.rgba_dummy {
+            self.promote_rgba_dummy(scene, id, (rw, rh, rs, reduced))?;
+            return Ok(false);
+        }
+        if let Some(rgba_slot) = self.try_place_or_grow_rgba(scene, (rw, rh)) {
+            let cov_slot = match self.place_indexed((rw, rh)) {
+                Ok(slot) => slot,
+                Err(e) => {
+                    self.rgba_shelves.free(rgba_slot, rw);
+                    return Err(e);
+                }
+            };
+            if !cov_slot.present() {
+                self.rgba_shelves.free(rgba_slot, rw);
+                return Err((false, true));
+            }
+            self.slots[i] = cov_slot;
+            self.sizes[i] = (rw, rh);
+            self.rgba_slots.insert(
+                id,
+                RgbaResident {
+                    slot: rgba_slot,
+                    tex_size: (rw, rh),
+                    scale: rs,
+                    reduced,
+                },
+            );
+            return Ok(false);
+        }
+        if self.repack_rgba_in_place(scene, id)? {
+            return Ok(true);
+        }
+        self.repack_rgba_fresh(scene, id)?;
+        Ok(true)
+    }
+
+    fn simulate_sync(
+        &mut self,
+        scene: &Scene,
+        rewrites_seen: u64,
+        prev_scale: u32,
+        signed_len: usize,
+    ) -> Result<(), (bool, bool)> {
+        let scale_changed = self.render_scale != prev_scale;
+        let mut repacked_this_sync = false;
+        if scene.rewrites != rewrites_seen {
+            let rewritten = scene.rewritten_since(rewrites_seen);
+            for &id in &rewritten {
+                let i = id as usize;
+                if i >= self.slots.len() || is_colour_companion(scene, i) || !scene.is_rgba(id) {
+                    continue;
+                }
+                let Some(&res) = self.rgba_slots.get(&id) else {
+                    continue;
+                };
+                let cov = &scene.images[i];
+                let released = cov.width() == 0 || cov.height() == 0;
+                let changed = !rgba_resident_valid(scene, id, res)
+                    || res.tex_size != self.sizes[i]
+                    || (!res.reduced && res.scale != scene.image_scale(id));
+                if released || changed {
+                    self.rgba_slots.remove(&id);
+                    if res.slot.present() && !self.rgba_dummy {
+                        self.rgba_shelves.free(res.slot, res.tex_size.0);
+                    }
+                    let old_cov = self.slots[i];
+                    if old_cov.present() {
+                        self.shelves.free(old_cov, self.sizes[i].0);
+                    }
+                    self.slots[i] = Slot::ABSENT;
+                    self.sizes[i] = (0, 0);
+                }
+            }
+            for id in rewritten {
+                let i = id as usize;
+                if i >= self.slots.len() || is_colour_companion(scene, i) {
+                    continue;
+                }
+                if scene.is_rgba(id) {
+                    if self.sync_rgba_primary_with_cap(scene, id, 4)? {
+                        repacked_this_sync = true;
+                    }
+                    continue;
+                }
+                let (Some(&slot), Some(img)) = (self.slots.get(i), scene.images.get(i)) else {
+                    continue;
+                };
+                let size = (img.width(), img.height());
+                if size == self.sizes[i] {
+                    continue;
+                }
+                if slot.present() {
+                    self.shelves.free(slot, self.sizes[i].0);
+                }
+                self.slots[i] = Slot::ABSENT;
+                self.sizes[i] = size;
+                let new_slot = self.place_indexed(size)?;
+                self.slots[i] = new_slot;
+            }
+        }
+        let old_len = self.slots.len();
+        if old_len < scene.images.len() {
+            for _ in old_len..scene.images.len() {
+                self.slots.push(Slot::ABSENT);
+                self.sizes.push((0, 0));
+            }
+            for i in old_len..scene.images.len() {
+                if is_colour_companion(scene, i) {
+                    continue;
+                }
+                if scene.is_rgba(i as u32) {
+                    if self.sync_rgba_primary_with_cap(scene, i as u32, 4)? {
+                        repacked_this_sync = true;
+                    }
+                    continue;
+                }
+                let img = &scene.images[i];
+                let size = (img.width(), img.height());
+                self.sizes[i] = size;
+                let slot = self.place_indexed(size)?;
+                self.slots[i] = slot;
+            }
+        }
+        if scale_changed && !repacked_this_sync {
+            let scale = self.render_scale;
+            if scale < prev_scale {
+                let over_ids: Vec<u32> = self
+                    .rgba_slots
+                    .iter()
+                    .filter_map(|(&id, r)| (r.reduced && r.scale > scale as u8).then_some(id))
+                    .collect();
+                for id in over_ids {
+                    if self.sync_rgba_primary_with_cap(scene, id, scale as u8)? {
+                        break;
+                    }
+                }
+            } else {
+                let reduced_ids: Vec<u32> = self
+                    .rgba_slots
+                    .iter()
+                    .filter_map(|(&id, r)| r.reduced.then_some(id))
+                    .collect();
+                for id in reduced_ids {
+                    if self.sync_rgba_primary_with_cap(scene, id, 4)? {
+                        break;
+                    }
+                }
+            }
+        }
+        for i in signed_len..scene.signed.len() {
+            let img = &scene.signed[i];
+            let _ = self.place_indexed((img.width, img.height))?;
+        }
+        Ok(())
+    }
 }
 
 /// Whether `index` in `scene.images` is the colour companion plane (`id + 1`)
@@ -647,6 +1654,9 @@ impl Role {
             (Paint::Translucent(..), DepthTest::Tile) => Role::BlendTile,
             (Paint::Translucent(..), DepthTest::Writer) => Role::BlendWriter,
             (Paint::Translucent(..), DepthTest::Ignore) => Role::BlendIgnore,
+            // Paint::Additive never writes depth (Ignore -> BlendIgnore, all others -> BlendReader).
+            (Paint::Additive(..), DepthTest::Ignore) => Role::BlendIgnore,
+            (Paint::Additive(..), _) => Role::BlendReader,
             (_, DepthTest::Reader) => Role::Reader,
             (_, DepthTest::Tile) => Role::Tile,
             (_, DepthTest::Writer) => Role::Writer,
@@ -770,9 +1780,10 @@ pub struct MapRenderer {
     rgba_layers: u32,
     rgba_shelves: Shelves,
     rgba_budget: u64,
-    /// Shared in-flight retired RGBA atlas byte counter decremented on
-    /// `queue.on_submitted_work_done`.
-    retired_bytes: Arc<AtomicU64>,
+    indexed_budget: u64,
+    /// Shared in-flight retired RGBA + indexed atlas byte counters decremented
+    /// on `queue.on_submitted_work_done`.
+    retired_bytes: Arc<RetiredAtlasBytes>,
     peak_atlas_bytes: u64,
     /// Current target render density (`1..=4`) used when reducing oversized or
     /// over-budget HD residents.
@@ -1235,23 +2246,24 @@ impl MapRenderer {
         Self::with_side(device, queue, scene, target_format, ATLAS_SIDE)
     }
 
-    /// Like [`Self::new`], sharing an in-flight retired-byte counter across
-    /// rebuilds and targeting `render_scale` (`1..=4`).
+    /// Like [`Self::new`], sharing in-flight retired atlas byte counters
+    /// across rebuilds and targeting `render_scale` (`1..=4`).
     pub fn new_scaled(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scene: &Scene,
         target_format: wgpu::TextureFormat,
-        retired_bytes: Arc<AtomicU64>,
+        retired_bytes: Arc<RetiredAtlasBytes>,
         render_scale: u32,
     ) -> Result<Self, UploadError> {
-        Self::with_side_and_budget(
+        Self::with_side_and_budgets(
             device,
             queue,
             scene,
             target_format,
             ATLAS_SIDE,
             rgba_atlas_budget(device),
+            indexed_atlas_budget(device),
             retired_bytes,
             render_scale,
         )
@@ -1266,21 +2278,23 @@ impl MapRenderer {
         target_format: wgpu::TextureFormat,
         side: u32,
     ) -> Result<Self, UploadError> {
-        Self::with_side_and_budget(
+        Self::with_side_and_budgets(
             device,
             queue,
             scene,
             target_format,
             side,
             rgba_atlas_budget(device),
-            Arc::new(AtomicU64::new(0)),
+            indexed_atlas_budget(device),
+            Arc::new(RetiredAtlasBytes::new()),
             1,
         )
     }
 
-    /// Full constructor allowing the caller to share an in-flight retired-byte
-    /// counter across rebuilds, configure the RGBA atlas byte budget, and set
-    /// the initial target render density (`1..=4`).
+    /// Constructor allowing the caller to share in-flight retired atlas byte
+    /// counters across rebuilds, configure the RGBA atlas byte budget, and set
+    /// the initial target render density (`1..=4`). Uses the device's default
+    /// indexed atlas byte budget.
     #[allow(clippy::too_many_arguments)]
     pub fn with_side_and_budget(
         device: &wgpu::Device,
@@ -1289,7 +2303,35 @@ impl MapRenderer {
         target_format: wgpu::TextureFormat,
         side: u32,
         rgba_budget: u64,
-        retired_bytes: Arc<AtomicU64>,
+        retired_bytes: Arc<RetiredAtlasBytes>,
+        render_scale: u32,
+    ) -> Result<Self, UploadError> {
+        Self::with_side_and_budgets(
+            device,
+            queue,
+            scene,
+            target_format,
+            side,
+            rgba_budget,
+            indexed_atlas_budget(device),
+            retired_bytes,
+            render_scale,
+        )
+    }
+
+    /// Full constructor allowing the caller to share in-flight retired atlas
+    /// byte counters across rebuilds, configure both RGBA and indexed atlas
+    /// byte budgets, and set the initial target render density (`1..=4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_side_and_budgets(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: &Scene,
+        target_format: wgpu::TextureFormat,
+        side: u32,
+        rgba_budget: u64,
+        indexed_budget: u64,
+        retired_bytes: Arc<RetiredAtlasBytes>,
         render_scale: u32,
     ) -> Result<Self, UploadError> {
         // design: render (#531): the pass draws in COLOR_FORMAT, into a target of it or its sRGB form
@@ -1311,161 +2353,62 @@ impl MapRenderer {
         );
         let render_scale = render_scale.clamp(1, 4);
 
-        // Preflight RGBA primaries into the dedicated `Rgba8Uint` atlas:
-        // attempt canonical sizes first, stepping down reduced residents
-        // (capped at `<= render_scale`) if budget or layer limits require it.
-        let rgba_ids: Vec<u32> = scene
-            .colours
-            .keys()
-            .copied()
-            .filter(|&id| {
-                scene
-                    .images
-                    .get(id as usize)
-                    .is_some_and(|i| i.width() > 0 && i.height() > 0)
-            })
-            .collect();
+        let in_flight_rgba = retired_bytes.rgba_bytes();
+        let in_flight_indexed = retired_bytes.indexed_bytes();
+        let in_flight_total = in_flight_rgba.saturating_add(in_flight_indexed);
 
-        let in_flight = retired_bytes.load(Ordering::Relaxed);
-        let (rgba_atlas, rgba_dummy, rgba_side, rgba_layers, rgba_shelves, rgba_slots) = if rgba_ids
-            .is_empty()
-        {
-            (
-                rgba_atlas_texture(device, 1, 2, gpu_atlas_copy),
-                true,
-                1,
-                2,
-                Shelves::new(1, 2),
-                BTreeMap::new(),
-            )
-        } else {
-            let mut chosen = None;
-            let mut caps = vec![4u8];
-            for c in (1..=render_scale as u8).rev() {
-                if !caps.contains(&c) {
-                    caps.push(c);
-                }
-            }
-            'search: for &cap in &caps {
-                let mut planned = Vec::with_capacity(rgba_ids.len());
-                let mut max_dim = 1u32;
-                let mut ok = true;
-                for &id in &rgba_ids {
-                    let Some(res) = desired_rgba_resident(scene, id, side, cap) else {
-                        ok = false;
-                        break;
-                    };
-                    // If reduced, cap at `render_scale` so CPU/GPU parity holds at S=1.
-                    let res = if res.3 && res.2 > render_scale as u8 {
-                        match desired_rgba_resident(scene, id, side, render_scale as u8) {
-                            Some(r) => r,
-                            None => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    } else {
-                        res
-                    };
-                    max_dim = max_dim.max(res.0).max(res.1);
-                    planned.push((id, res));
-                }
-                if !ok {
-                    continue;
-                }
-                let candidate_sides = candidate_rgba_sides(max_dim, side);
-                for &cside in &candidate_sides {
-                    let rect_sizes: Vec<(u32, u32)> =
-                        planned.iter().map(|&(_, (w, h, _, _))| (w, h)).collect();
-                    let (rslots, mut rshelves) = pack(&rect_sizes, cside, max_layers);
-                    if rslots.iter().any(|s| !s.present()) {
-                        continue;
-                    }
-                    let used = rshelves.used_layers();
-                    let wanted = used.saturating_add((used / 2).max(SPARE_LAYERS));
-                    let mut layers = safe_layers(wanted, max_layers, gl_backend);
-                    if in_flight.saturating_add(rgba_atlas_bytes(cside, layers)) > rgba_budget {
-                        layers = safe_layers(used.max(2), max_layers, gl_backend);
-                    }
-                    if in_flight.saturating_add(rgba_atlas_bytes(cside, layers)) <= rgba_budget {
-                        rshelves.set_layers(layers);
-                        let mut map = BTreeMap::new();
-                        for ((id, (w, h, rs, reduced)), slot) in planned.into_iter().zip(rslots) {
-                            map.insert(
-                                id,
-                                RgbaResident {
-                                    slot,
-                                    tex_size: (w, h),
-                                    scale: rs,
-                                    reduced,
-                                },
-                            );
-                        }
-                        chosen = Some((cside, layers, rshelves, map));
-                        break 'search;
-                    }
-                }
-            }
-            let Some((rside, rlayers, rshelves, rmap)) = chosen else {
-                return Err(UploadError(
-                    "RGBA images exceed the GPU atlas layer or byte budget".into(),
-                ));
-            };
-            let tex = rgba_atlas_texture(device, rside, rlayers, gpu_atlas_copy);
-            (tex, false, rside, rlayers, rshelves, rmap)
-        };
-
-        // Indexed images, RGBA coverage planes (at their resident size), and
-        // signed companion depth images. Colour companion indices (`id + 1`)
-        // stay `(0, 0)` so `signed_slots` splits cleanly at `scene.images.len()`.
-        let mut sizes: Vec<(u32, u32)> =
-            Vec::with_capacity(scene.images.len() + scene.signed.len());
-        let mut logical_sizes: Vec<(u32, u32)> = Vec::with_capacity(scene.images.len());
-        for (i, img) in scene.images.iter().enumerate() {
-            if is_colour_companion(scene, i) {
-                sizes.push((0, 0));
-                logical_sizes.push((0, 0));
-            } else if let Some(res) = rgba_slots.get(&(i as u32)) {
-                sizes.push(res.tex_size);
-                logical_sizes.push(scene.logical_size(i as u32));
-            } else {
-                sizes.push((img.width(), img.height()));
-                logical_sizes.push(scene.logical_size(i as u32));
-            }
-        }
-        sizes.extend(scene.signed.iter().map(|i| (i.width, i.height)));
-
-        let (mut slots, mut shelves) = pack(&sizes, side, max_layers);
-        warn_absent(sizes.iter().copied().zip(slots.iter().copied()), side);
-        let unplaced = sizes
-            .iter()
-            .zip(&slots)
-            .filter(|&(&(w, h), s)| w > 0 && h > 0 && !too_large(w, h, side) && !s.present())
-            .count();
-        if unplaced > 0 {
-            return Err(UploadError(format!(
-                "{unplaced} images find no place in {max_layers} atlas layers"
-            )));
-        }
-        // Never allow a valid RGBA primary's coverage plane to go unplaced.
-        if rgba_slots.keys().any(|&id| !slots[id as usize].present()) {
-            return Err(UploadError(
-                "RGBA coverage plane could not be placed in the indexed atlas".into(),
-            ));
-        }
-        let signed_slots = slots.split_off(scene.images.len());
-        sizes.truncate(scene.images.len());
-
-        // On the GL backends a one-layer texture is a plain 2D texture and
-        // cannot be viewed as an array, and square multiples of 6 layers infer
-        // a cube texture, so normalize with `safe_layers`.
-        let used = shelves.used_layers();
-        let layers = safe_layers(
-            used.saturating_add((used / 2).max(SPARE_LAYERS)),
+        let plan = plan_cold_scene(
+            scene,
+            side,
             max_layers,
             gl_backend,
+            render_scale,
+            rgba_budget,
+            indexed_budget,
+            in_flight_rgba,
+            in_flight_indexed,
+        )
+        .map_err(|(rgba_ov, idx_ov)| {
+            if rgba_ov && idx_ov {
+                UploadError(
+                    "RGBA and indexed images exceed the GPU atlas layer or byte budget".into(),
+                )
+            } else if rgba_ov {
+                UploadError("RGBA images exceed the GPU atlas layer or byte budget".into())
+            } else {
+                UploadError("indexed images exceed the GPU atlas layer or byte budget".into())
+            }
+        })?;
+
+        let ColdPlan {
+            rgba_dummy,
+            rgba_side,
+            rgba_layers,
+            rgba_shelves,
+            rgba_slots,
+            slots,
+            signed_slots,
+            sizes,
+            logical_sizes,
+            shelves,
+            layers,
+        } = plan;
+
+        let rgba_atlas = if rgba_dummy {
+            rgba_atlas_texture(device, 1, 2, gpu_atlas_copy)
+        } else {
+            rgba_atlas_texture(device, rgba_side, rgba_layers, gpu_atlas_copy)
+        };
+        warn_absent(
+            sizes.iter().copied().zip(slots.iter().copied()).chain(
+                scene
+                    .signed
+                    .iter()
+                    .map(|i| (i.width, i.height))
+                    .zip(signed_slots.iter().copied()),
+            ),
+            side,
         );
-        shelves.set_layers(layers);
         let atlas_texture = atlas_texture(device, side, layers, gpu_atlas_copy);
         // Upload indexed images, RGBA coverage + colour planes, and signed depth images.
         for (i, &slot) in slots.iter().enumerate() {
@@ -1712,13 +2655,13 @@ impl MapRenderer {
         });
         let spot_capacity = 1024;
         let spot_buffer = Self::spot_buffer(device, spot_capacity);
-        let initial_bytes = (u64::from(side) * u64::from(side) * u64::from(layers))
+        let initial_bytes = indexed_atlas_bytes_for(side, layers)
             .saturating_add(if rgba_dummy {
                 0
             } else {
                 rgba_atlas_bytes(rgba_side, rgba_layers)
             })
-            .saturating_add(in_flight.max(retired_bytes.load(Ordering::Relaxed)));
+            .saturating_add(in_flight_total.max(retired_bytes.total_bytes()));
         Ok(Self {
             pipelines,
             bind_group,
@@ -1743,6 +2686,7 @@ impl MapRenderer {
             rgba_layers,
             rgba_shelves,
             rgba_budget,
+            indexed_budget,
             retired_bytes,
             peak_atlas_bytes: initial_bytes,
             render_scale,
@@ -1805,12 +2749,10 @@ impl MapRenderer {
 
     /// How full the atlas and the row texture are now.
     pub fn atlas_use(&self) -> AtlasUse {
-        let indexed_bytes = u64::from(self.shelves.side)
-            * u64::from(self.shelves.side)
-            * u64::from(self.atlas_layers);
+        let indexed_bytes = self.indexed_atlas_bytes();
         let rgba_bytes = self.active_rgba_bytes();
         let allocated_bytes = indexed_bytes + rgba_bytes;
-        let peak_now = allocated_bytes.saturating_add(self.retired_bytes.load(Ordering::Relaxed));
+        let peak_now = allocated_bytes.saturating_add(self.retired_bytes.total_bytes());
         AtlasUse {
             side: self.shelves.side,
             layers: self.atlas_layers,
@@ -1828,18 +2770,26 @@ impl MapRenderer {
         }
     }
 
-    /// Accounts for this renderer's active `Rgba8Uint` atlas bytes as
-    /// retired-in-flight until `queue` finishes submitted work (used before
-    /// dropping an old renderer during an immediate rebuild).
+    /// Accounts for this renderer's active `Rgba8Uint` and `R8Uint` atlas bytes
+    /// as retired-in-flight until `queue` finishes submitted work (used before
+    /// dropping an old renderer during an immediate rebuild). Safe to call
+    /// repeatedly: a second call charges zero additional bytes.
     pub fn retire_to_queue(&mut self, queue: &wgpu::Queue) {
-        let bytes = self.active_rgba_bytes();
-        if bytes > 0 {
-            self.retire_rgba_bytes(queue, bytes);
+        let rgba_bytes = self.active_rgba_bytes();
+        let indexed_bytes = self.indexed_atlas_bytes();
+        if rgba_bytes > 0 {
             self.rgba_dummy = true;
             self.rgba_side = 1;
             self.rgba_layers = 2;
             self.rgba_slots.clear();
             self.rgba_shelves = Shelves::new(1, 2);
+        }
+        if indexed_bytes > 0 {
+            self.atlas_layers = 0;
+            self.shelves = Shelves::new(self.shelves.side, 0);
+        }
+        if rgba_bytes > 0 || indexed_bytes > 0 {
+            self.retire_atlas_bytes(queue, rgba_bytes, indexed_bytes);
         }
     }
 
@@ -1856,36 +2806,250 @@ impl MapRenderer {
         self.rgba_budget
     }
 
+    /// Sampling grid for coverage of a synchronized RGBA image. A reduced
+    /// resident is center-sampled from the source, then magnified for drawing.
+    /// A native resident can instead be sampled directly at the render scale.
+    pub fn rgba_coverage_scale(&self, id: u32) -> Option<u8> {
+        self.rgba_slots
+            .get(&id)
+            .map(|r| r.scale.min(self.render_scale as u8))
+    }
+
+    /// The most bytes the indexed atlas may take on this device.
+    pub fn indexed_budget(&self) -> u64 {
+        self.indexed_budget
+    }
+
     fn indexed_atlas_bytes(&self) -> u64 {
-        u64::from(self.shelves.side) * u64::from(self.shelves.side) * u64::from(self.atlas_layers)
+        indexed_atlas_bytes_for(self.shelves.side, self.atlas_layers)
     }
 
     fn note_peak(&mut self, extra_bytes: u64) {
         let total = self
             .indexed_atlas_bytes()
             .saturating_add(self.active_rgba_bytes())
-            .saturating_add(self.retired_bytes.load(Ordering::Relaxed))
+            .saturating_add(self.retired_bytes.total_bytes())
             .saturating_add(extra_bytes);
         self.peak_atlas_bytes = self.peak_atlas_bytes.max(total);
     }
 
     fn can_allocate_rgba(&self, new_bytes: u64) -> bool {
-        let in_flight = self.retired_bytes.load(Ordering::Relaxed);
+        let in_flight = self.retired_bytes.rgba_bytes();
         self.active_rgba_bytes()
             .saturating_add(in_flight)
             .saturating_add(new_bytes)
             <= self.rgba_budget
     }
 
-    fn retire_rgba_bytes(&self, queue: &wgpu::Queue, bytes: u64) {
-        if bytes == 0 {
+    fn retire_atlas_bytes(&self, queue: &wgpu::Queue, rgba_bytes: u64, indexed_bytes: u64) {
+        if rgba_bytes == 0 && indexed_bytes == 0 {
             return;
         }
-        self.retired_bytes.fetch_add(bytes, Ordering::Relaxed);
-        let counter = Arc::clone(&self.retired_bytes);
-        queue.on_submitted_work_done(move || {
-            counter.fetch_sub(bytes, Ordering::Relaxed);
-        });
+        queue.on_submitted_work_done(self.retired_bytes.begin_retire(rgba_bytes, indexed_bytes));
+    }
+
+    fn retire_rgba_bytes(&self, queue: &wgpu::Queue, bytes: u64) {
+        self.retire_atlas_bytes(queue, bytes, 0);
+    }
+
+    fn retire_indexed_bytes(&self, queue: &wgpu::Queue, bytes: u64) {
+        self.retire_atlas_bytes(queue, 0, bytes);
+    }
+
+    /// Cold preflight checking whether a brand-new [`MapRenderer`] can be built
+    /// for `scene` on `device` at `render_scale` given in-flight `retired` bytes.
+    pub fn preflight_new(
+        device: &wgpu::Device,
+        scene: &Scene,
+        retired: &RetiredAtlasBytes,
+        render_scale: u32,
+    ) -> Result<(), AtlasCapacityError> {
+        Self::preflight_new_with_budgets(
+            device,
+            scene,
+            retired,
+            render_scale,
+            ATLAS_SIDE,
+            rgba_atlas_budget(device),
+            indexed_atlas_budget(device),
+        )
+    }
+
+    /// Cold preflight with explicit `side`, `rgba_budget`, and `indexed_budget`
+    /// (for tests and custom budget configurations).
+    #[allow(clippy::too_many_arguments)]
+    pub fn preflight_new_with_budgets(
+        device: &wgpu::Device,
+        scene: &Scene,
+        retired: &RetiredAtlasBytes,
+        render_scale: u32,
+        side: u32,
+        rgba_budget: u64,
+        indexed_budget: u64,
+    ) -> Result<(), AtlasCapacityError> {
+        if row_layout(scene.rows.len(), row_side(device)).is_none() {
+            return Err(AtlasCapacityError {
+                transient_in_flight: false,
+                needs_live_retire: false,
+                rgba_overflow: false,
+                indexed_overflow: true,
+            });
+        }
+        let limits = device.limits();
+        let side = limits.max_texture_dimension_2d.min(side).max(1);
+        let gl_backend = matches!(device.adapter_info().backend, wgpu::Backend::Gl);
+        let max_layers = safe_max_layers(limits.max_texture_array_layers, gl_backend);
+        let in_rgba = retired.rgba_bytes();
+        let in_idx = retired.indexed_bytes();
+        match plan_cold_scene(
+            scene,
+            side,
+            max_layers,
+            gl_backend,
+            render_scale,
+            rgba_budget,
+            indexed_budget,
+            in_rgba,
+            in_idx,
+        ) {
+            Ok(_) => Ok(()),
+            Err((rgba_overflow, indexed_overflow)) => {
+                let fits_cold = (in_rgba > 0 || in_idx > 0)
+                    && plan_cold_scene(
+                        scene,
+                        side,
+                        max_layers,
+                        gl_backend,
+                        render_scale,
+                        rgba_budget,
+                        indexed_budget,
+                        0,
+                        0,
+                    )
+                    .is_ok();
+                Err(AtlasCapacityError {
+                    transient_in_flight: fits_cold,
+                    needs_live_retire: false,
+                    rgba_overflow,
+                    indexed_overflow,
+                })
+            }
+        }
+    }
+
+    /// Incremental preflight checking whether [`Self::sync_for_scale_opts`]
+    /// will succeed for `scene` on this existing renderer without allocating
+    /// GPU resources or mutating `self`.
+    pub fn preflight_scene(
+        &self,
+        device: &wgpu::Device,
+        scene: &Scene,
+        retired: &RetiredAtlasBytes,
+        render_scale: u32,
+        _opts: RenderOptions,
+    ) -> Result<(), AtlasCapacityError> {
+        if row_layout(scene.rows.len(), row_side(device)).is_none() {
+            return Err(AtlasCapacityError {
+                transient_in_flight: false,
+                needs_live_retire: false,
+                rgba_overflow: false,
+                indexed_overflow: true,
+            });
+        }
+        let scale = render_scale.clamp(1, 4);
+        // Fast path: nothing in the scene's images, rewrites, or render_scale changed.
+        if scene.images.len() == self.slots.len()
+            && scene.signed.len() == self.signed_slots.len()
+            && scene.rewrites == self.rewrites_seen
+            && scale == self.render_scale
+            && self.atlas_layers > 0
+        {
+            return Ok(());
+        }
+        let has_live = self.active_rgba_bytes() > 0 || self.indexed_atlas_bytes() > 0;
+        let has_retired = retired.rgba_bytes() > 0 || retired.indexed_bytes() > 0;
+        // Scene shrank or renderer was already retired: evaluate cold rebuild.
+        if scene.images.len() < self.slots.len()
+            || scene.signed.len() < self.signed_slots.len()
+            || self.atlas_layers == 0
+        {
+            return match plan_cold_scene(
+                scene,
+                self.shelves.side,
+                self.max_layers,
+                self.gl_backend,
+                scale,
+                self.rgba_budget,
+                self.indexed_budget,
+                0,
+                0,
+            ) {
+                Ok(_) => Err(AtlasCapacityError {
+                    transient_in_flight: has_live || has_retired,
+                    needs_live_retire: has_live,
+                    rgba_overflow: false,
+                    indexed_overflow: true,
+                }),
+                Err((rgba_overflow, indexed_overflow)) => Err(AtlasCapacityError {
+                    transient_in_flight: false,
+                    needs_live_retire: false,
+                    rgba_overflow,
+                    indexed_overflow,
+                }),
+            };
+        }
+
+        let mut sim = SimAtlases {
+            shelves: self.shelves.clone(),
+            slots: self.slots.clone(),
+            sizes: self.sizes.clone(),
+            atlas_layers: self.atlas_layers,
+            rgba_dummy: self.rgba_dummy,
+            rgba_side: self.rgba_side,
+            rgba_max_side: self.rgba_max_side,
+            rgba_layers: self.rgba_layers,
+            rgba_shelves: self.rgba_shelves.clone(),
+            rgba_slots: self.rgba_slots.clone(),
+            render_scale: scale,
+            max_layers: self.max_layers,
+            gl_backend: self.gl_backend,
+            rgba_budget: self.rgba_budget,
+            indexed_budget: self.indexed_budget,
+            retired_rgba: retired.rgba_bytes(),
+            retired_indexed: retired.indexed_bytes(),
+        };
+        let sim_res = sim.simulate_sync(
+            scene,
+            self.rewrites_seen,
+            self.render_scale,
+            self.signed_slots.len(),
+        );
+        match sim_res {
+            Ok(()) => Ok(()),
+            Err((sim_rgba_ov, sim_idx_ov)) => {
+                let cold_zero = plan_cold_scene(
+                    scene,
+                    self.shelves.side,
+                    self.max_layers,
+                    self.gl_backend,
+                    scale,
+                    self.rgba_budget,
+                    self.indexed_budget,
+                    0,
+                    0,
+                );
+                let (fits_cold, rgba_overflow, indexed_overflow) = match cold_zero {
+                    Ok(_) => (true, sim_rgba_ov, sim_idx_ov),
+                    Err((cr, ci)) => (false, sim_rgba_ov || cr, sim_idx_ov || ci),
+                };
+                Err(AtlasCapacityError {
+                    transient_in_flight: fits_cold && (has_live || has_retired),
+                    needs_live_retire: fits_cold && has_live,
+                    rgba_overflow,
+                    indexed_overflow,
+                })
+            }
+        }
     }
 
     fn rebuild_bind_group(&mut self, device: &wgpu::Device) {
@@ -2463,10 +3627,27 @@ impl MapRenderer {
             if let Some(slot) = self.rgba_shelves.place(w, h) {
                 return Ok(Some(slot));
             }
-            let next_layers = grown_layers_for(self.rgba_layers, self.max_layers, self.gl_backend);
-            if next_layers > self.rgba_layers
-                && self.can_allocate_rgba(rgba_atlas_bytes(self.rgba_side, next_layers))
+            let remaining = self.rgba_budget.saturating_sub(
+                self.active_rgba_bytes()
+                    .saturating_add(self.retired_bytes.rgba_bytes()),
+            );
+            let layer_bytes = rgba_atlas_bytes(self.rgba_side, 1);
+            let grown = grown_layers_for(self.rgba_layers, self.max_layers, self.gl_backend);
+            let next_layers = if grown > self.rgba_layers
+                && u64::from(grown).saturating_mul(layer_bytes) <= remaining
             {
+                Some(grown)
+            } else {
+                plan_atlas_layers(
+                    self.rgba_layers.saturating_add(1),
+                    self.max_layers,
+                    self.gl_backend,
+                    layer_bytes,
+                    remaining,
+                )
+                .filter(|&l| l > self.rgba_layers)
+            };
+            if let Some(next_layers) = next_layers {
                 self.grow_rgba_layers(device, queue, scene, next_layers);
                 return Ok(self.rgba_shelves.place(w, h));
             }
@@ -2581,10 +3762,19 @@ impl MapRenderer {
             return Ok(None);
         };
         let used = shelves.used_layers();
-        let next_layers = safe_layers(used.max(2), self.max_layers, self.gl_backend);
-        if next_layers < used || !self.can_allocate_rgba(rgba_atlas_bytes(side, next_layers)) {
+        let remaining = self.rgba_budget.saturating_sub(
+            self.active_rgba_bytes()
+                .saturating_add(self.retired_bytes.rgba_bytes()),
+        );
+        let Some(next_layers) = plan_atlas_layers(
+            used,
+            self.max_layers,
+            self.gl_backend,
+            rgba_atlas_bytes(side, 1),
+            remaining,
+        ) else {
             return Ok(None);
-        }
+        };
         shelves.set_layers(next_layers);
         let old_bytes = self.active_rgba_bytes();
         let new_bytes = rgba_atlas_bytes(side, next_layers);
@@ -2788,12 +3978,17 @@ impl MapRenderer {
             if rslots.iter().any(|s| !s.present()) {
                 continue;
             }
-            let layers = safe_layers(
-                shelves.used_layers().max(2),
+            let remaining = self.rgba_budget.saturating_sub(
+                self.active_rgba_bytes()
+                    .saturating_add(self.retired_bytes.rgba_bytes()),
+            );
+            if let Some(layers) = plan_atlas_layers(
+                shelves.used_layers(),
                 self.max_layers,
                 self.gl_backend,
-            );
-            if self.can_allocate_rgba(rgba_atlas_bytes(cside, layers)) {
+                rgba_atlas_bytes(cside, 1),
+                remaining,
+            ) {
                 shelves.set_layers(layers);
                 chosen = Some((cside, layers, shelves, rslots));
                 break;
@@ -2935,15 +4130,33 @@ impl MapRenderer {
         scene: &Scene,
     ) -> Result<(), UploadError> {
         self.flush_atlas_uploads(device, queue);
-        let layers = grown_layers_for(self.atlas_layers, self.max_layers, self.gl_backend);
-        if layers <= self.atlas_layers {
-            return Err(UploadError(format!(
-                "the atlas is full at the device's limit of {} layers",
-                self.max_layers
-            )));
-        }
         let side = self.shelves.side;
-        self.note_peak(u64::from(side) * u64::from(side) * u64::from(layers));
+        let old_bytes = self.indexed_atlas_bytes();
+        let layer_bytes = indexed_atlas_bytes_for(side, 1);
+        let remaining = self
+            .indexed_budget
+            .saturating_sub(old_bytes.saturating_add(self.retired_bytes.indexed_bytes()));
+        let grown = grown_layers_for(self.atlas_layers, self.max_layers, self.gl_backend);
+        let layers = if grown > self.atlas_layers
+            && u64::from(grown).saturating_mul(layer_bytes) <= remaining
+        {
+            grown
+        } else if let Some(tight) = plan_atlas_layers(
+            self.atlas_layers.saturating_add(1),
+            self.max_layers,
+            self.gl_backend,
+            layer_bytes,
+            remaining,
+        ) && tight > self.atlas_layers
+        {
+            tight
+        } else {
+            return Err(UploadError(format!(
+                "the atlas is full at {} layers (limit {} / budget {} bytes)",
+                self.atlas_layers, self.max_layers, self.indexed_budget
+            )));
+        };
+        self.note_peak(indexed_atlas_bytes_for(side, layers));
         let atlas = atlas_texture(device, side, layers, self.gpu_atlas_copy);
         if self.gpu_atlas_copy {
             let copy_layers = self.shelves.used_layers().min(self.atlas_layers);
@@ -3025,6 +4238,7 @@ impl MapRenderer {
                 }
             }
         }
+        self.retire_indexed_bytes(queue, old_bytes);
         self.shelves.set_layers(layers);
         self.atlas = atlas;
         self.atlas_layers = layers;
@@ -3373,6 +4587,7 @@ impl MapRenderer {
             render_scale: scale as i32,
             flags: opts.flags(),
             target_size: [physical.0 as i32, physical.1 as i32],
+            biome_fog: scene.biome_fog.map(u32::from),
         };
         queue.write_buffer(&self.view_buffer, 0, bytemuck::bytes_of(&uniform));
         let (ox, oy) = view.origin;
@@ -3544,37 +4759,62 @@ impl MapRenderer {
             };
             // `diamond` holds the diamond flag in bit 0, the translucency
             // code in bits 1 and 2, the pixel-particle flag in bit 3, the
-            // shadow flag in bit 4 and the protection colour mask in bits 16
-            // to 31.
-            let (row, diamond, shade_rows, rho) = match item.paint {
-                Paint::Row(r) => (r as u32, 0, 0, 0),
+            // shadow flag in bit 4 (exclusively `Paint::Shadow`), and the
+            // protection colour mask in bits 16 to 31 (replaced by additive
+            // opacity when bit 15 is set).
+            let (row, diamond, shade_rows, rho, tint, styled, additive_opacity) = match item.paint {
+                Paint::Row(r) => (r as u32, 0u32, 0u32, 0u32, StatusTint::NONE, false, None),
                 // spec: S-0010 claim 22 (a diamond has no transparent index)
-                Paint::Diamond(r) => (r as u32, 1, 0, 0),
+                Paint::Diamond(r) => (r as u32, 1u32, 0u32, 0u32, StatusTint::NONE, false, None),
                 // spec: S-0102 claim 34, F9 (the opaque drawing's mask K)
                 Paint::Lit(s) => (
                     s.base,
                     u32::from(s.mask) << 16,
                     u32::from(s.rows),
                     u32::from(s.rho),
+                    s.tint,
+                    s.styled,
+                    None,
                 ),
                 Paint::LitDiamond(s) => (
                     s.base,
                     1 | (u32::from(s.mask) << 16),
                     u32::from(s.rows),
                     u32::from(s.rho),
+                    s.tint,
+                    s.styled,
+                    None,
                 ),
                 // spec: S-0102 claim 32 (codes 1 to 3 blend by F8)
-                Paint::Translucent(s, t) => {
-                    (s.base, t.code() << 1, u32::from(s.rows), u32::from(s.rho))
-                }
+                Paint::Translucent(s, t) => (
+                    s.base,
+                    t.code() << 1,
+                    u32::from(s.rows),
+                    u32::from(s.rho),
+                    s.tint,
+                    s.styled,
+                    None,
+                ),
+                Paint::Additive(s, opacity) => (
+                    s.base,
+                    0u32,
+                    u32::from(s.rows),
+                    u32::from(s.rho),
+                    s.tint,
+                    s.styled,
+                    Some(opacity),
+                ),
                 // design: render (#114): bit 4 marks a shadow
-                Paint::Shadow => (0, 1 << 4, 0, 0),
+                Paint::Shadow => (0, 1 << 4, 0, 0, StatusTint::NONE, false, None),
                 // spec: S-0616 claim 28 (a pixel particle's own colour, flagged by bit 3)
                 Paint::Pixel(c) => (
                     (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b),
                     1 << 3,
                     0,
                     0,
+                    StatusTint::NONE,
+                    false,
+                    None,
                 ),
             };
             if depth_slot.is_some_and(|s| !s.present()) {
@@ -3603,7 +4843,12 @@ impl MapRenderer {
                         None,
                     )
                 };
-            let flags = flags | ((u32::from(resident_scale.saturating_sub(1)) & 3) << 3);
+            let flags = flags
+                | ((u32::from(resident_scale.saturating_sub(1)) & 3) << 3)
+                | (u32::from(styled) << 5)
+                | (u32::from(tint.rgb[0]) << 8)
+                | (u32::from(tint.rgb[1]) << 16)
+                | (u32::from(tint.rgb[2]) << 24);
             if item.paint.uses_image_colour()
                 && let Some(&partial) = scene.colours.get(&item.image)
             {
@@ -3633,6 +4878,14 @@ impl MapRenderer {
                         other => other,
                     };
                 }
+            }
+            // Merge status tint mode (bits 7..=9), tint intensity (bits 10..=14),
+            // and additive flag (bit 15) + opacity (bits 16..=31) after both
+            // indexed and direct-RGBA branches. Bit 4 stays exclusively Paint::Shadow.
+            paint[1] |=
+                ((u32::from(tint.mode as u8) & 7) << 7) | (u32::from(tint.intensity.min(31)) << 10);
+            if let Some(opacity) = additive_opacity {
+                paint[1] = (paint[1] & 0xFFFF) | (1u32 << 15) | (u32::from(opacity) << 16);
             }
             out_list.push(Instance {
                 image: [slot.x, slot.y, slot.layer, tex_w | (tex_h << 16)],
@@ -4381,6 +5634,7 @@ const SPOT_FLASH: i32 = 3; // design: render (#117)
 const SPOT_WAVE: i32 = 4; // design: render (#117)
 const SPOT_STRIKE: i32 = 5; // design: render (#448)
 const SPOT_MARKER: i32 = 6; // design: render (#448)
+const SPOT_ALPHA_BLEND: i32 = 7;
 
 /// A spot's instance: its world pixel, bias, kind code, offset (a blended
 /// spot's light-alpha pixel, a wave's source pixel) and paint.
@@ -4412,6 +5666,9 @@ fn spot_instance(s: &Spot) -> SpotInstance {
             u32::from(over_shroud),
             (0, 0),
         ),
+        SpotKind::AlphaBlend { rgb, alpha } => {
+            (SPOT_ALPHA_BLEND, rgb_word(rgb), u32::from(alpha), (0, 0))
+        }
     };
     SpotInstance {
         place: [
@@ -4436,10 +5693,14 @@ impl SpotInstance {
         ((w << 16) >> 24, (w << 8) >> 24)
     }
 
-    /// Whether the spot reads the target (S-0518 F7 and F8, S-0519 F8); a
-    /// blended spot's offset reads the light-alpha values, not the target.
+    /// Whether the spot reads the target (S-0518 F7 and F8, S-0519 F8, and
+    /// AlphaBlend); a blended spot's offset reads the light-alpha values, not
+    /// the target.
     fn reads(&self) -> bool {
-        matches!(self.kind(), SPOT_ADDITIVE | SPOT_BLENDED | SPOT_STRIKE)
+        matches!(
+            self.kind(),
+            SPOT_ADDITIVE | SPOT_BLENDED | SPOT_STRIKE | SPOT_ALPHA_BLEND
+        )
     }
 
     /// Whether the spot draws its pixel in the world rectangle `v` of a
@@ -6155,11 +7416,12 @@ mod tests {
     }
 
     #[test]
-    fn view_uniform_is_48_bytes_with_wgsl_offsets() {
-        assert_eq!(std::mem::size_of::<ViewUniform>(), 48);
+    fn view_uniform_is_64_bytes_with_wgsl_offsets() {
+        assert_eq!(std::mem::size_of::<ViewUniform>(), 64);
         assert_eq!(std::mem::offset_of!(ViewUniform, render_scale), 32);
         assert_eq!(std::mem::offset_of!(ViewUniform, flags), 36);
         assert_eq!(std::mem::offset_of!(ViewUniform, target_size), 40);
+        assert_eq!(std::mem::offset_of!(ViewUniform, biome_fog), 48);
     }
 
     #[test]
@@ -6225,7 +7487,7 @@ mod tests {
             COLOR_FORMAT,
             64,
             16 * 1024 * 1024,
-            Arc::new(AtomicU64::new(0)),
+            Arc::new(RetiredAtlasBytes::new()),
             1,
         )
         .expect("scene uploads");
@@ -6416,6 +7678,71 @@ mod tests {
             (SPOT_BLENDED, (127, -128), [0x030201, 5 | (6 << 16)])
         );
         assert!(blended.reads());
+        let alpha_blend = spot_instance(&Spot {
+            x: 3,
+            y: 4,
+            bias: -2,
+            kind: SpotKind::AlphaBlend {
+                rgb: [10, 20, 30],
+                alpha: 180,
+            },
+        });
+        assert_eq!(
+            (alpha_blend.kind(), alpha_blend.offset(), alpha_blend.paint),
+            (SPOT_ALPHA_BLEND, (0, 0), [rgb_word([10, 20, 30]), 180])
+        );
+        assert!(alpha_blend.reads());
+    }
+
+    #[test]
+    fn plan_atlas_layers_cold_exact_fit_and_gl_multiple_of_six() {
+        let layer_16m = 4096u64 * 4096;
+        // Exact-fit 2 × 4096² = 32 MiB Wasm cap with 0 spare retry (F04 / L03).
+        assert_eq!(
+            plan_atlas_layers(2, 256, true, layer_16m, 32 * 1024 * 1024),
+            Some(2)
+        );
+        // 3 layers need 48 MiB > 32 MiB -> rejected.
+        assert_eq!(
+            plan_atlas_layers(3, 256, true, layer_16m, 32 * 1024 * 1024),
+            None
+        );
+        // Ample budget picks spare layers (2 + 1 = 3).
+        assert_eq!(
+            plan_atlas_layers(2, 256, true, layer_16m, 64 * 1024 * 1024),
+            Some(3)
+        );
+        // GL multiple-of-6 rounding: packed 6 rounds up to 7 on GL.
+        let mb = 1024u64 * 1024;
+        assert_eq!(plan_atlas_layers(6, 256, true, mb, 6 * mb), None);
+        assert_eq!(plan_atlas_layers(6, 256, true, mb, 7 * mb), Some(7));
+        // If max_layers is 6 on GL, safe_layers(6, 6, true) = 5 < packed 6 -> rejected.
+        assert_eq!(plan_atlas_layers(6, 6, true, mb, 100 * mb), None);
+        // Non-GL allows 6 layers cleanly.
+        assert_eq!(plan_atlas_layers(6, 256, false, mb, 6 * mb), Some(6));
+    }
+
+    #[test]
+    fn retired_atlas_bytes_tracks_dual_counters_epoch_and_wake() {
+        let retired = RetiredAtlasBytes::new();
+        let wakes = Arc::new(AtomicU64::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        retired.set_wake_callback(Some(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::Relaxed);
+        })));
+        retired.rgba.fetch_add(4096, Ordering::Relaxed);
+        retired.indexed.fetch_add(2048, Ordering::Relaxed);
+        assert_eq!(retired.rgba_bytes(), 4096);
+        assert_eq!(retired.indexed_bytes(), 2048);
+        assert_eq!(retired.total_bytes(), 6144);
+        assert_eq!(retired.completed_epoch(), 0);
+
+        retired.finish_retire(4096, 2048);
+        assert_eq!(retired.rgba_bytes(), 0);
+        assert_eq!(retired.indexed_bytes(), 0);
+        assert_eq!(retired.total_bytes(), 0);
+        assert_eq!(retired.completed_epoch(), 1);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
     }
 
     /// The HiDPI look rounds off the corners no other spot of the group

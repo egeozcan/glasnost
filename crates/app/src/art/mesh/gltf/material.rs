@@ -111,10 +111,35 @@ pub(super) async fn load(
     files: &mut Resources<'_>,
     arrays: &mut buffer::Arrays<'_>,
 ) -> Result<()> {
+    load_into(
+        &mut mesh.materials,
+        &doc.materials,
+        &doc.textures,
+        &doc.images,
+        &doc.samplers,
+        files,
+        arrays,
+    )
+    .await
+}
+
+pub(super) async fn load_into(
+    out: &mut Vec<Material>,
+    surfaces: &[Surface],
+    textures: &[Map],
+    images: &[Image],
+    samplers: &[Sampler],
+    files: &mut Resources<'_>,
+    arrays: &mut buffer::Arrays<'_>,
+) -> Result<()> {
     // Material 0 is used by primitives with no explicit material.
-    mesh.add_material(Material::default())?;
-    let mut decoded = vec![None; doc.images.len()];
-    for m in &doc.materials {
+    // 1 implicit default + up to 255 authored glTF materials = 256 total.
+    if out.len().saturating_add(1).saturating_add(surfaces.len()) > super::MATERIALS {
+        return Err("too many materials");
+    }
+    out.push(Material::default());
+    let mut decoded = vec![None; images.len()];
+    for m in surfaces {
         let pbr = &m.pbr_metallic_roughness;
         let colour = pbr.base_color_factor.map_or(Vec4::ONE, Vec4::from_array);
         if !colour.is_finite() || colour.min_element() < 0. || colour.max_element() > 1. {
@@ -136,14 +161,14 @@ pub(super) async fn load(
             if info.tex_coord != 0 {
                 return Err("expected TEXCOORD_0");
             }
-            let map = doc.textures.get(info.index).ok_or("unknown texture")?;
-            let source = doc.images.get(map.source).ok_or("unknown image")?;
+            let map = textures.get(info.index).ok_or("unknown texture")?;
+            let source = images.get(map.source).ok_or("unknown image")?;
             if decoded[map.source].is_none() {
                 decoded[map.source] = Some(source.read(files, arrays).await?);
             }
             let image = decoded[map.source].as_ref().unwrap().clone();
             let wrap = if let Some(id) = map.sampler {
-                let sampler = doc.samplers.get(id).ok_or("unknown texture sampler")?;
+                let sampler = samplers.get(id).ok_or("unknown texture sampler")?;
                 [wrap(sampler.wrap_s)?, wrap(sampler.wrap_t)?]
             } else {
                 [Wrap::Repeat; 2]
@@ -156,12 +181,12 @@ pub(super) async fn load(
             .name
             .as_ref()
             .is_some_and(|n| n.eq_ignore_ascii_case("team"));
-        mesh.add_material(Material {
+        out.push(Material {
             colour,
             texture,
             team,
             alpha,
-        })?;
+        });
     }
     Ok(())
 }

@@ -7,7 +7,10 @@ mod library;
 mod options;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pack;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pack_split;
 use library::Budget;
+pub(crate) use library::layer_presentation_content;
 pub use library::{
     LOCAL_MAX_BYTES, LOCAL_MAX_MODS, MAX_PROFILES, ModLibrary, ModMap, ModProfile, ModSet,
     ProfileEntry, RemoteMatch,
@@ -30,11 +33,42 @@ use glasnost_mapgen::Pack;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-use super::{RuleFiles, install::LocalMap, mod_audio, strings};
+use super::{RuleFiles, install::LocalMap, mod_audio, mod_tileset, mod_vfx, strings};
 use crate::art;
 pub use crate::art::{ArtLayers, Bundle as PackageArt};
 use archive::Files;
 pub use archive::MAX_BYTES;
+
+/// Identifies which ordered provider supplied a presentation asset or binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum ProviderId {
+    /// Index into the deduplicated `effective_providers` slice for a match.
+    Package(usize),
+    /// Loose local `glasnost-art/` directory outside packaged mods.
+    #[cfg(test)]
+    Loose,
+}
+
+/// Presentation-only cosmetic layers resolved for a match session.
+///
+/// Opaque outside this crate so [`crate::game::client::Job`] stays public
+/// without exposing internal presentation types.
+#[derive(Clone, Default)]
+pub struct PresentationContent {
+    pub(crate) art: ArtLayers,
+    pub(crate) art_summary: Option<String>,
+    pub(crate) vfx: Option<Arc<mod_vfx::ModVfx>>,
+    pub(crate) tilesets: Option<Arc<mod_tileset::ModTilesets>>,
+    pub(crate) selected_biome: Option<glasnost_mapgen::BiomeSlug>,
+    pub(crate) map_label: Option<String>,
+    pub(crate) decline_ambiguous_biome: bool,
+    pub(crate) legacy_effects: ModEffects,
+    pub(crate) strings: Option<Arc<strings::ModStrings>>,
+    pub(crate) audio: Option<Arc<mod_audio::ModAudio>>,
+    pub(crate) vfx_quality: crate::settings::VfxQuality,
+    /// When `true` (`mod_tool check`), omits ambient library packages and loose `glasnost-art/`.
+    pub(crate) check_mode: bool,
+}
 
 /// Maximum number of entries allowed in each dependency relation list.
 pub const MAX_RELATIONS: usize = 8;
@@ -65,6 +99,7 @@ pub(crate) struct ModEffects {
 }
 
 impl ModEffects {
+    #[allow(dead_code)] // called by mapview::Live::set_mod_effects
     pub(crate) fn is_empty(&self) -> bool {
         self.vehicle_destroyed.is_none()
             && self.destroyed_by_type.is_empty()
@@ -193,6 +228,8 @@ struct Manifest {
     description: Option<String>,
     #[serde(default, deserialize_with = "present")]
     target_game: Option<TargetGame>,
+    #[serde(default, deserialize_with = "present")]
+    client_only: Option<bool>,
     #[serde(default)]
     requires: Vec<String>,
     #[serde(default)]
@@ -223,12 +260,31 @@ struct Manifest {
     #[serde(default, deserialize_with = "present")]
     audio: Option<String>,
     #[serde(default, deserialize_with = "present")]
+    vfx: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    tilesets: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     vehicle_destroyed: Option<Box<RawValue>>,
     #[serde(default)]
     effects: Vec<Box<RawValue>>,
 }
 
 impl Manifest {
+    fn has_gameplay(&self) -> bool {
+        !self.options.is_empty()
+            || self.ai.is_some()
+            || !self.rules.is_empty()
+            || !self.ais.is_empty()
+            || !self.scripts.is_empty()
+            || !self.generators.is_empty()
+            || !self.maps.is_empty()
+    }
+
+    fn is_local_cosmetic_only(&self) -> bool {
+        !self.has_gameplay()
+            && (self.client_only.unwrap_or(false) || self.vfx.is_some() || self.tilesets.is_some())
+    }
+
     fn parse(manifest: &[u8], verified: Option<&ModInfo>) -> Result<Self, String> {
         let mut m: Self = object(manifest).map_err(|why| format!("mod.json: {why}"))?;
         if m.schema != 1 {
@@ -284,10 +340,23 @@ impl Manifest {
                 ));
             }
         }
+        if let Some(raw) = m.raw_options.take() {
+            m.options = options::parse(&raw, self_id)
+                .map_err(|why| format!("{} mod.json options: {why}", m.name))?;
+        }
+        if (m.client_only.unwrap_or(false) || m.vfx.is_some() || m.tilesets.is_some())
+            && m.has_gameplay()
+        {
+            return Err(
+                "mod.json: client_only, vfx and tilesets cannot be combined with gameplay fields (rules, ai, ais, scripts, options, generators or maps); place client-only visuals under visuals/ and run 'mod_tool pack --split-cosmetics' or ship a separate client_only: true ZIP"
+                    .into(),
+            );
+        }
         // A validated offer bounds the combined script count. Compare
         // declarations before parsing rules, compiling code or decoding maps.
         if verified.is_some_and(|info| {
-            m.name != info.name
+            m.is_local_cosmetic_only()
+                || m.name != info.name
                 || (m.ai.is_some() || !m.ais.is_empty()) != info.scripts.ai
                 || m.scripts.len() != usize::from(info.scripts.gameplay)
                 || m.generators.is_empty() == info.scripts.generators
@@ -303,10 +372,6 @@ impl Manifest {
         if m.effects.len() + usize::from(m.vehicle_destroyed.is_some()) > MAX_EFFECTS {
             return Err(format!("Use at most {MAX_EFFECTS} mod effects"));
         }
-        if let Some(raw) = m.raw_options.take() {
-            m.options = options::parse(&raw, self_id)
-                .map_err(|why| format!("{} mod.json options: {why}", m.name))?;
-        }
         if m.rules.is_empty()
             && m.ai.is_none()
             && m.ais.is_empty()
@@ -317,11 +382,13 @@ impl Manifest {
             && m.art.is_none()
             && m.strings.is_none()
             && m.audio.is_none()
+            && m.vfx.is_none()
+            && m.tilesets.is_none()
             && m.vehicle_destroyed.is_none()
             && m.effects.is_empty()
         {
             return Err(
-                "mod.json: declare rules, ai, ais, scripts, options, generators, maps, art, strings, audio, vehicle_destroyed or effects"
+                "mod.json: declare rules, ai, ais, scripts, options, generators, maps, art, strings, audio, vfx, tilesets, vehicle_destroyed or effects"
                     .into(),
             );
         }
@@ -461,6 +528,8 @@ pub(crate) struct Content<'a> {
     pub art: &'a [(String, Arc<PackageArt>)],
     /// A separately opened file need not use the installed menu's rules.
     pub bind_base_sounds: bool,
+    /// Optional resolved presentation-only cosmetic layers for this match.
+    pub presentation: Option<&'a PresentationContent>,
 }
 
 /// A checked, immutable snapshot. No VM, handles or host file names.
@@ -474,6 +543,7 @@ pub struct ModPackage {
     fallback_id: String,
     metadata: Metadata,
     options: Vec<ModOption>,
+    client_only: bool,
     pub(super) rules: RuleFiles,
     pub(super) ai: Option<Program>,
     pub(super) ais: Vec<Arc<NamedAi>>,
@@ -483,6 +553,8 @@ pub struct ModPackage {
     pub(super) art: Option<Arc<art::Bundle>>,
     pub(super) strings: Option<strings::ModStrings>,
     pub(super) audio: Option<mod_audio::ModAudio>,
+    pub(super) vfx: Option<Arc<mod_vfx::VfxLayer>>,
+    pub(super) tilesets: Option<Arc<mod_tileset::TilesetLayer>>,
     pub(super) vehicle_destroyed: Option<art::Sheet>,
     pub(super) effects: Vec<(EffectTrigger, art::Sheet)>,
 }
@@ -521,7 +593,7 @@ fn valid_metadata_text(s: &str, max: usize) -> bool {
         && bytes.iter().all(|b| (0x20..=0x7E).contains(b))
 }
 
-fn fallback_id(name: &str) -> String {
+pub(super) fn fallback_id(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     let mut dash = false;
     for b in name.bytes() {
@@ -813,7 +885,46 @@ impl ModPackage {
         &self.options
     }
 
-    /// Total number of declared visual effect entries in this package.
+    /// Whether this package declares any gameplay-affecting content
+    /// (rules, AI, gameplay scripts, options, generators, or maps).
+    pub fn has_gameplay(&self) -> bool {
+        !self.options.is_empty()
+            || self.ai.is_some()
+            || !self.rules.is_empty()
+            || !self.ais.is_empty()
+            || !self.scripts.is_empty()
+            || !self.generators.is_empty()
+            || !self.maps.is_empty()
+    }
+
+    /// Whether this package is strictly a local client-only cosmetic package
+    /// (`!has_gameplay && (client_only || vfx || tilesets)`).
+    ///
+    /// Client-only cosmetic packages never enter multiplayer offers, shared
+    /// room transfers, or replay/save dependency slots.
+    pub fn is_local_cosmetic_only(&self) -> bool {
+        !self.has_gameplay() && (self.client_only || self.vfx.is_some() || self.tilesets.is_some())
+    }
+
+    /// Complement of [`Self::is_local_cosmetic_only`]: whether this package is
+    /// eligible to participate in shared multiplayer offers and replay/save dependencies.
+    pub fn is_shared_eligible(&self) -> bool {
+        !self.is_local_cosmetic_only()
+    }
+
+    /// Total decoded pixels retained across unique VFX textures in this package.
+    pub(super) fn unique_vfx_pixels(&self) -> u64 {
+        self.vfx.as_ref().map_or(0, |layer| layer.unique_pixels())
+    }
+
+    /// Total decoded pixels retained across unique tileset textures in this package.
+    pub(super) fn unique_tileset_pixels(&self) -> u64 {
+        self.tilesets
+            .as_ref()
+            .map_or(0, |layer| layer.unique_pixels())
+    }
+
+    /// Legacy sprite-sheet effects. VFX manifests have their own capability.
     pub(in crate::game) fn effect_count(&self) -> usize {
         self.effects.len() + usize::from(self.vehicle_destroyed.is_some())
     }
@@ -851,7 +962,14 @@ impl ModPackage {
             ai: self.ai.is_some() || !self.ais.is_empty(),
             maps: !self.maps.is_empty(),
             generators: !self.generators.is_empty(),
-            art: self.art.is_some() || self.vehicle_destroyed.is_some() || !self.effects.is_empty(),
+            art: self.art.is_some()
+                || self.vehicle_destroyed.is_some()
+                || !self.effects.is_empty()
+                || self.vfx.is_some()
+                || self.tilesets.is_some(),
+            animated_models: self.art.as_ref().is_some_and(|art| art.has_animations()),
+            vfx: self.vfx.is_some(),
+            tilesets: self.tilesets.is_some(),
             strings: self.strings.is_some(),
             audio: self.audio.is_some(),
         }
@@ -980,6 +1098,11 @@ impl ModPackage {
             .take("mod.json", ".json")
             .map_err(|_| "Put mod.json at the root of the ZIP")?;
         let m = Manifest::parse(&manifest, verified)?;
+        let is_local_cosmetic_only = m.is_local_cosmetic_only();
+        let client_only = m.client_only.unwrap_or(false);
+        if verified.is_some() && is_local_cosmetic_only {
+            return Err("The received mod does not match its description.".into());
+        }
         let mut rules = RuleFiles::default();
         for (i, path) in m.rules.iter().enumerate() {
             let file = path
@@ -1132,11 +1255,52 @@ impl ModPackage {
         } else {
             None
         };
+        let vfx = if let Some(path) = m.vfx {
+            let data = files
+                .take(&path, ".json")
+                .map_err(|why| format!("VFX: {why}"))?;
+            work.checkpoint(data.len()).await?;
+            Some(Arc::new(
+                Box::pin(mod_vfx::load_from_archive(
+                    &data,
+                    &mut files,
+                    prior.vfx_pixels,
+                    prior.vfx_pixel_limit,
+                    work,
+                ))
+                .await
+                .map_err(|why| format!("VFX: {why}"))?,
+            ))
+        } else {
+            None
+        };
+        let tilesets = if let Some(path) = m.tilesets {
+            let data = files
+                .take(&path, ".json")
+                .map_err(|why| format!("Tilesets: {why}"))?;
+            work.checkpoint(data.len()).await?;
+            Some(Arc::new(
+                Box::pin(mod_tileset::load_from_archive(
+                    &data,
+                    &mut files,
+                    prior.tileset_pixels,
+                    prior.tileset_pixel_limit,
+                    work,
+                ))
+                .await
+                .map_err(|why| format!("Tilesets: {why}"))?,
+            ))
+        } else {
+            None
+        };
         let art = if let Some(path) = m.art {
             if !path.eq_ignore_ascii_case("glasnost-art/pack.json") {
                 return Err("Set art to glasnost-art/pack.json".into());
             }
-            Some(Arc::new(art::Bundle::new(files.art())?))
+            Some(Arc::new(art::Bundle::new_zip(
+                files.art(),
+                is_local_cosmetic_only,
+            )?))
         } else {
             None
         };
@@ -1151,7 +1315,7 @@ impl ModPackage {
             conflicts: m.conflicts,
             load_after: m.load_after,
         };
-        Ok(Self {
+        let package = Self {
             archive: bytes,
             file,
             usage,
@@ -1160,6 +1324,7 @@ impl ModPackage {
             fallback_id,
             metadata,
             options: m.options,
+            client_only,
             rules,
             ai,
             ais,
@@ -1169,9 +1334,15 @@ impl ModPackage {
             art,
             strings: mod_strings,
             audio,
+            vfx,
+            tilesets,
             vehicle_destroyed,
             effects,
-        })
+        };
+        if verified.is_some() && !package.is_shared_eligible() {
+            return Err("The received mod does not match its description.".into());
+        }
+        Ok(package)
     }
 }
 

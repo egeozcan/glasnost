@@ -25,7 +25,6 @@ pub(crate) enum Composite {
     Fallback,
 }
 
-#[derive(Default)]
 pub(crate) struct Composites {
     // A partially covered palette pixel may contribute to literal RGB.
     // Include the owner's neutral palette row, revision, part image
@@ -33,9 +32,23 @@ pub(crate) struct Composites {
     cache: BTreeMap<Key, (Part, u64)>,
     free: Vec<u32>,
     pixels: usize,
+    tier_max_density: u8,
     warned: BTreeSet<usize>,
     /// One representative fallback for the current drawing's notes.
     pub(crate) warning: Option<String>,
+}
+
+impl Default for Composites {
+    fn default() -> Self {
+        Self {
+            cache: BTreeMap::new(),
+            free: Vec::new(),
+            pixels: 0,
+            tier_max_density: 4,
+            warned: BTreeSet::new(),
+            warning: None,
+        }
+    }
 }
 
 impl Composites {
@@ -57,6 +70,7 @@ impl Composites {
         Composite::Fallback
     }
 
+    #[cfg(test)]
     pub(crate) fn get(
         &mut self,
         scene: &mut Scene,
@@ -65,6 +79,28 @@ impl Composites {
         now: u64,
         sheet: &Sheet,
         visible: bool,
+    ) -> Composite {
+        self.get_with_tier(
+            scene,
+            parts,
+            row,
+            now,
+            sheet,
+            visible,
+            self.tier_max_density,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_with_tier(
+        &mut self,
+        scene: &mut Scene,
+        parts: &[Part],
+        row: Shade,
+        now: u64,
+        sheet: &Sheet,
+        visible: bool,
+        tier_max_density: u8,
     ) -> Composite {
         use Composite::{Culled, Draw, Fallback};
         if let [part] = parts {
@@ -82,11 +118,13 @@ impl Composites {
             return Fallback;
         };
         let (lw, lh) = ((r - l) as u32, (b - t) as u32);
+        let cap = tier_max_density.min(self.tier_max_density).clamp(1, 4);
         let max_scale = parts
             .iter()
             .map(|&(id, _)| scene.image_scale(id))
             .max()
             .unwrap_or(1)
+            .min(cap)
             .clamp(1, 4);
         let pixel_budget = if max_scale > 1 || scene.has_scaled_images() {
             MAX_COMPOSITE_PIXELS
@@ -236,6 +274,36 @@ impl Composites {
         self.cache.insert(lookup, (part, now));
         self.pixels += (w * h) as usize;
         Draw(part)
+    }
+
+    /// Immediately evicts HD composites (`out_scale > max_scale`) and any
+    /// composites referencing rewritten source frames on a GPU tier transition,
+    /// releasing BOTH RGBA and indexed companion images while preserving exact
+    /// `self.pixels` and `self.free`.
+    pub(crate) fn evict_for_tier(&mut self, scene: &mut Scene, max_scale: u8) -> usize {
+        let cap = max_scale.clamp(1, 4);
+        self.tier_max_density = cap;
+        let mut evicted = 0usize;
+        self.cache.retain(|key, &mut ((id, _), _)| {
+            let out_scale = key.3;
+            let source_stale = key
+                .2
+                .iter()
+                .any(|&(part_id, part_gen, _)| scene.image_generation(part_id) != part_gen);
+            if out_scale <= cap && !source_stale {
+                return true;
+            }
+            self.pixels = self
+                .pixels
+                .saturating_sub(scene.images[id as usize].pixels().len());
+            scene
+                .put_rgba_scaled(Some(id), 0, 0, 1, Vec::new(), None)
+                .expect("a composite pair");
+            self.free.push(id);
+            evicted += 1;
+            false
+        });
+        evicted
     }
 
     /// Retire poses with the other transient images (including any barrel
@@ -539,5 +607,68 @@ mod tests {
             panic!("expected 1x composite to succeed under 16M mixed HD budget");
         };
         assert_eq!(scene.image_scale(mixed), 1);
+    }
+
+    #[test]
+    fn evict_for_tier_releases_hd_composites_immediately_and_caps_future_scale() {
+        let mut scene = Scene::default();
+        let base = scene.add_row([0x07e0; 256]);
+        let row = Shade::new(base, 1, 1000);
+        let sheet = Sheet::for_test(0, None, 1);
+        let body2 = scene
+            .add_rgba_scaled(4, 4, 2, [200, 50, 10, 255].repeat(16), None)
+            .unwrap();
+        let turret1 = scene.add_image(IndexedImage::new(2, 2, vec![5; 4]).unwrap());
+        let body1 = scene
+            .add_rgba(2, 2, [10, 20, 30, 255].repeat(4), None)
+            .unwrap();
+
+        let mut cache = Composites::default();
+        let Composite::Draw((hd_id, _)) = cache.get(
+            &mut scene,
+            &[(body2, [0, 0]), (turret1, [0, 0])],
+            row,
+            0,
+            &sheet,
+            true,
+        ) else {
+            panic!("expected 2x composite");
+        };
+        let Composite::Draw((base_id, _)) = cache.get(
+            &mut scene,
+            &[(body1, [0, 0]), (turret1, [0, 0])],
+            row,
+            0,
+            &sheet,
+            true,
+        ) else {
+            panic!("expected 1x composite");
+        };
+        assert_eq!(scene.image_scale(hd_id), 2);
+        assert_eq!(scene.image_scale(base_id), 1);
+        assert_eq!(cache.pixels, 16 + 4);
+
+        let evicted = cache.evict_for_tier(&mut scene, 1);
+        assert_eq!(evicted, 1);
+        assert_eq!(cache.pixels, 4);
+        assert_eq!(cache.free, vec![hd_id]);
+        assert_eq!(scene.images[hd_id as usize].width(), 0);
+        assert!(scene.rgb_indices(hd_id).unwrap().is_empty());
+        assert_eq!(scene.images[base_id as usize].width(), 2);
+
+        // Subsequent request with 2x body input must stay capped at 1x and reuse freed slot.
+        let Composite::Draw((capped_id, _)) = cache.get(
+            &mut scene,
+            &[(body2, [0, 0]), (turret1, [0, 0])],
+            row,
+            1,
+            &sheet,
+            true,
+        ) else {
+            panic!("expected 1x capped composite");
+        };
+        assert_eq!(capped_id, hd_id);
+        assert_eq!(scene.image_scale(capped_id), 1);
+        assert_eq!(cache.pixels, 8);
     }
 }

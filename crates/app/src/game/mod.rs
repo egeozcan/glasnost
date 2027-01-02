@@ -44,7 +44,9 @@ pub mod mod_fetch;
 pub mod mod_fetch_native;
 pub mod mod_package;
 pub mod mod_store;
+pub(crate) mod mod_tileset;
 pub mod mod_url;
+pub(crate) mod mod_vfx;
 pub mod music_share;
 pub mod name_tip;
 #[cfg(not(target_arch = "wasm32"))]

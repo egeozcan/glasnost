@@ -855,6 +855,7 @@ fn paint_shown(scene: &Scene, paint: &Paint) -> String {
         Paint::Lit(s) => format!("lit {}", table(s)),
         Paint::LitDiamond(s) => format!("lit diamond {}", table(s)),
         Paint::Translucent(s, t) => format!("translucent {t:?} {}", table(s)),
+        Paint::Additive(s, a) => format!("additive {a} {}", table(s)),
         Paint::Shadow => "shadow".into(),
         Paint::Pixel(c) => format!("pixel {c:?}"),
     }

@@ -69,6 +69,7 @@ impl Budget {
                 label: format!("Mod {name}"),
                 starts,
             },
+            biome: None,
         })
     }
 

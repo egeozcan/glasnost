@@ -621,12 +621,12 @@ impl Client {
         String::new()
     }
 
-    /// The local install's index of a map by its content hash.
-    fn map_index(&self, hash: &str, selected: bool) -> Option<usize> {
+    /// The local install's index of a room map, including the selected layout source.
+    fn map_index(&self, map: &MapChoice, selected: bool) -> Option<usize> {
         self.net
             .as_ref()?
             .sharing
-            .index(self.install.as_ref()?, hash, selected)
+            .index(self.install.as_ref()?, map, selected)
     }
 
     // On small screens an error appears above the form. Reveal it once,
@@ -1447,7 +1447,7 @@ impl Client {
             c.net_leave();
             c.shell.screen = Screen::Multiplayer;
         };
-        let Some(index) = self.map_index(&b.map.hash, b.setup.option_layout_selected) else {
+        let Some(index) = self.map_index(&b.map, b.setup.option_layout_selected) else {
             return fail(self, "The room's map is not in your install.".into());
         };
         let (Some(install), Some(net)) = (self.install.as_ref(), self.net.as_ref()) else {
@@ -1476,10 +1476,22 @@ impl Client {
             return fail(self, "The room gave this client no human slot.".into());
         };
         let rule_files = self.match_rules();
-        let package_art = self
+        let decline_ambiguous_biome =
+            sharing.has_installed_and_packaged_collision(install, &b.map.hash, &b.map.label);
+        let selected_label = crate::game::recording::map_label(b.map.label.clone());
+        let selected_origin = sharing.map_origin(install, index);
+        let selected_biome = sharing.generated_biome(install, index);
+        // A layout-only offer keeps the guest's base, except when resuming a
+        // save. The presentation builder adds committed local cosmetics once.
+        let shared_owned = self
             .match_package()
-            .map(|m| m.art.clone())
-            .unwrap_or_default();
+            .and_then(|m| m.compose_shared().ok().flatten());
+        let presentation = self.build_presentation_content(
+            shared_owned.as_deref(),
+            selected_biome,
+            Some(selected_label.clone()),
+            decline_ambiguous_biome,
+        );
         let vfs = if sharing.active.is_some() {
             // A room load must never take the player's mounted install with it.
             self.room_start = Some(Arc::downgrade(&net.lifetime));
@@ -1490,10 +1502,12 @@ impl Client {
         let Some(vfs) = vfs else {
             return fail(self, "The install is busy.".into());
         };
+        let loading_audio = presentation.audio.clone();
         let job = Job::Start {
             vfs,
             rule_files,
-            package_art,
+            package_art: presentation.art.clone(),
+            presentation,
             file,
             lobby,
             offered: rules.countries.clone(),
@@ -1510,6 +1524,8 @@ impl Client {
             xbrz_upscale: self.loads_xbrz(),
             watch: false,
         };
+        self.loading_audio = loading_audio;
+        self.pending_map_origin = Some((selected_label, selected_origin));
         self.begun();
         self.close_session();
         self.status = "Loading the map...".into();
@@ -2029,7 +2045,7 @@ impl Client {
         let install = self.install.as_ref()?;
         let net = self.net.as_ref()?;
         let v = net.room.as_ref()?;
-        let local = self.map_index(&v.map.hash, v.setup.option_layout_selected);
+        let local = self.map_index(&v.map, v.setup.option_layout_selected);
         let map_hash = || {
             local
                 .map(|_| v.map.hash.clone())
@@ -2167,7 +2183,7 @@ impl Client {
         let Some(v) = net.room.as_ref() else {
             return DrawList::new();
         };
-        let local = self.map_index(&v.map.hash, v.setup.option_layout_selected);
+        let local = self.map_index(&v.map, v.setup.option_layout_selected);
         let host = v.you == v.host;
         let mut setup = v.setup.clone();
         setup.map = 0;

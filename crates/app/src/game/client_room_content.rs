@@ -26,9 +26,13 @@ use crate::game::session::MapSource;
 const CHANGED: &str = "The shared mod or map changed. Join again.";
 const INTERRUPTED: &str = "The download stopped. Check the connection and join again.";
 
-/// The disclosed list is exactly the one checked against the parsed files.
-fn descriptions(set: Option<&ModSet>) -> impl Iterator<Item = ModInfo> {
-    set.into_iter().flat_map(|p| &p.packages).map(|p| p.info())
+/// The disclosed list is exactly the one checked against the parsed files,
+/// containing only shared-eligible packages in `ModSet::compose_shared()` order.
+fn shared_descriptions(set: Option<&ModSet>) -> impl Iterator<Item = ModInfo> {
+    set.into_iter()
+        .flat_map(|p| &p.packages)
+        .filter(|p| p.is_shared_eligible())
+        .map(|p| p.info())
 }
 
 /// Immutable files approved for one room. No references to the local game folder.
@@ -46,8 +50,21 @@ impl Shared {
         inputs: Inputs,
         work: &mut mod_package::Work,
     ) -> Result<Arc<Self>, String> {
+        if inputs
+            .package
+            .as_ref()
+            .is_some_and(|set| !set.packages.iter().all(|p| p.is_shared_eligible()))
+        {
+            return Err("Client-only cosmetic mods cannot be shared in multiplayer rooms.".into());
+        }
+        let shared_package = inputs
+            .package
+            .as_deref()
+            .map(ModSet::compose_shared)
+            .transpose()?
+            .flatten();
         let (offer, saved) = SavedRoom::host(file, work).await?;
-        Self::new(offer, inputs.package, inputs.layout, Some(saved))
+        Self::new(offer, shared_package, inputs.layout, Some(saved))
     }
 
     fn new(
@@ -56,8 +73,14 @@ impl Shared {
         generated: Option<Arc<LocalMap>>,
         saved: Option<Arc<SavedRoom>>,
     ) -> Result<Arc<Self>, String> {
+        if package
+            .as_ref()
+            .is_some_and(|set| !set.packages.iter().all(|p| p.is_shared_eligible()))
+        {
+            return Err("The received mod does not match its description.".into());
+        }
         if saved.is_some() != offer.resume.is_some()
-            || descriptions(package.as_deref()).ne(offer.mods.iter().cloned())
+            || shared_descriptions(package.as_deref()).ne(offer.mods.iter().cloned())
             || generated.as_ref().map(|m| m.bytes.len()) != offer.layout.map(|m| m.len as usize)
         {
             return Err("The received mod does not match its description.".into());
@@ -372,23 +395,59 @@ impl Sharing {
         validate_options(self.package(), &setup.mod_options, None, false).is_ok()
     }
 
-    pub(super) fn index(&self, i: &Install, hash: &str, selected: bool) -> Option<usize> {
+    pub(super) fn index(&self, i: &Install, map: &MapChoice, selected: bool) -> Option<usize> {
         if selected {
             let last = self.extras().last()?;
-            return (last.hash == hash && self.active.as_ref()?.generated.is_some())
+            return (last == map && self.active.as_ref()?.generated.is_some())
                 .then(|| i.maps.len() + self.extras().len() - 1);
         }
+        let hash = &map.hash;
+        let extras = &self.extras()[..self.extras().len() - usize::from(self.has_binding())];
+        let canon = crate::game::recording::map_label(map.label.clone());
+        if let Some(extra) = extras.iter().position(|m| {
+            &m.hash == hash
+                && crate::game::recording::map_label(m.label.clone()).eq_ignore_ascii_case(&canon)
+        }) {
+            return Some(i.maps.len() + extra);
+        }
+        if let Some(row) = i.maps.iter().enumerate().position(|(idx, (_, entry))| {
+            i.map_hashes.get(idx).is_some_and(|h| h == hash)
+                && crate::game::recording::map_label(entry.label.clone())
+                    .eq_ignore_ascii_case(&canon)
+        }) {
+            return Some(row);
+        }
         // Prefer the immutable bytes if the same map is installed as well.
-        self.extras()
+        extras
             .iter()
-            .take(self.extras().len() - usize::from(self.has_binding()))
-            .position(|m| m.hash == hash)
+            .position(|m| &m.hash == hash)
             .map(|extra| i.maps.len() + extra)
             .or_else(|| i.map_hashes.iter().position(|h| h == hash))
     }
 
-    /// The room identifies maps by content. Skip aliases so selecting one
-    /// cannot keep moving the cursor back to the same entry indefinitely.
+    /// Returns whether both a packaged extra map and an installed map share
+    /// the exact `(hash, canonical_label)` pair.
+    pub(super) fn has_installed_and_packaged_collision(
+        &self,
+        i: &Install,
+        hash: &str,
+        label: &str,
+    ) -> bool {
+        let canon = crate::game::recording::map_label(label.to_owned());
+        let has_extra = self.extras().iter().any(|m| {
+            m.hash == hash
+                && crate::game::recording::map_label(m.label.clone()).eq_ignore_ascii_case(&canon)
+        });
+        let has_installed = i.maps.iter().enumerate().any(|(idx, (_, entry))| {
+            i.map_hashes.get(idx).is_some_and(|h| h == hash)
+                && crate::game::recording::map_label(entry.label.clone())
+                    .eq_ignore_ascii_case(&canon)
+        });
+        has_extra && has_installed
+    }
+
+    /// Skip aliases of the same hash and canonical label. Different labels
+    /// can select different biomes even when the layout bytes are identical.
     /// A smaller map must still include every occupied row (S-0412 claim 15).
     pub(super) fn next_map(
         &self,
@@ -405,7 +464,7 @@ impl Sharing {
             let bound = self.has_binding() && j + 1 == n as usize;
             (map.starts > u32::from(last_seat)
                 && Some(j) != at
-                && self.index(i, &map.hash, bound) == Some(j))
+                && self.index(i, &map, bound) == Some(j))
             .then_some((map, bound))
         })
     }
@@ -427,6 +486,45 @@ impl Sharing {
             Some(listing.file.into())
         } else {
             self.active.as_ref()?.source(index - i.maps.len())
+        }
+    }
+
+    pub(super) fn map_origin(&self, i: &Install, index: usize) -> crate::game::session::MapOrigin {
+        if index < i.maps.len() {
+            return crate::game::session::MapOrigin::Installed { row: index };
+        }
+        let extra = index - i.maps.len();
+        let pkg_len = self
+            .active
+            .as_ref()
+            .and_then(|s| s.package.as_ref())
+            .map_or(0, |p| p.maps.len());
+        if extra == pkg_len && self.active.as_ref().is_some_and(|s| s.generated.is_some()) {
+            crate::game::session::MapOrigin::Generated
+        } else {
+            crate::game::session::MapOrigin::Packaged { index: extra }
+        }
+    }
+
+    pub(super) fn generated_biome(
+        &self,
+        i: &Install,
+        index: usize,
+    ) -> Option<glasnost_mapgen::BiomeSlug> {
+        if index < i.maps.len() {
+            return None;
+        }
+        let extra = index - i.maps.len();
+        let active = self.active.as_ref()?;
+        let pkg_len = active.package.as_ref().map_or(0, |p| p.maps.len());
+        if extra == pkg_len {
+            active.generated.as_ref().and_then(|m| m.biome.clone())
+        } else {
+            active
+                .package
+                .as_ref()
+                .and_then(|p| p.maps.get(extra))
+                .and_then(|m| m.biome.clone())
         }
     }
 
@@ -570,22 +668,20 @@ impl Client {
 
     pub(in crate::game::client) fn room_files(
         &self,
-        hash: &str,
-    ) -> (Option<Arc<ModSet>>, Option<Arc<LocalMap>>) {
+    ) -> (Option<Arc<ModSet>>, Option<&Arc<LocalMap>>) {
         let shared = self.net.as_ref().and_then(|n| n.sharing.active.as_ref());
         let package = if let Some(shared) = shared
             && shared.saved.is_some()
         {
             shared.package.clone()
         } else {
-            shared
-                .and_then(|s| s.package.clone())
-                .or_else(|| self.package.clone())
+            shared.and_then(|s| s.package.clone()).or_else(|| {
+                self.package
+                    .as_deref()
+                    .and_then(|p| p.compose_shared().ok().flatten())
+            })
         };
-        let layout = shared
-            .and_then(|s| s.generated.clone())
-            .filter(|m| m.hash == hash);
-        (package, layout)
+        (package, shared.and_then(|s| s.generated.as_ref()))
     }
 
     /// The accepted list replaces local mod inputs for this match only.
@@ -629,7 +725,9 @@ impl Client {
     }
 
     pub(super) fn host_choice(&mut self, intent: Intent) {
-        if self.files.host.is_none() && self.package.is_none() && self.generation.selected.is_none()
+        if self.files.host.is_none()
+            && shared_descriptions(self.active_mod()).next().is_none()
+            && self.generation.selected.is_none()
         {
             return self.net_open(intent);
         }
@@ -651,10 +749,17 @@ impl Client {
         } else {
             (None, None)
         };
-        let mods = descriptions(self.active_mod()).collect();
-        let offer = if let (Some(file), Some(preview), Some(p)) =
-            (layout, self.generation.selected.as_ref(), self.active_mod())
-            && !p.options().is_empty()
+        let mods = shared_descriptions(self.active_mod()).collect();
+        let shared_package = self
+            .active_mod()
+            .map(ModSet::compose_shared)
+            .transpose()?
+            .flatten();
+        let offer = if let (Some(file), Some(preview), Some(p)) = (
+            layout,
+            self.generation.selected.as_ref(),
+            shared_package.as_deref(),
+        ) && !p.options().is_empty()
         {
             if preview.options != self.settings.mod_options.resolve(p) {
                 return Err("Options changed. Generate a new map.".into());
@@ -675,7 +780,7 @@ impl Client {
             Offer::new(mods, layout)
         }
         .ok_or("Cannot share these mods or map.")?;
-        Shared::new(offer, self.package.clone(), generated, None)
+        Shared::new(offer, shared_package, generated, None)
     }
 
     pub(super) fn sharing_action(&mut self, hit: NetHit) {
@@ -802,7 +907,7 @@ impl Client {
         }
         let local = n
             .sharing
-            .index(i, &info.map.hash, info.option_layout_selected)
+            .index(i, &info.map, info.option_layout_selected)
             .and_then(|index| n.sharing.choice(i, index))
             .filter(|m| m.starts == info.map.starts);
         if local.is_none() && (info.option_layout_selected || n.sharing.has_binding()) {
@@ -949,6 +1054,7 @@ impl Client {
             choice,
             vfs,
             pack: self.active_pack(),
+            cosmetic_only_required: false,
             ticket,
             lifetime: Some(lifetime),
         });
@@ -1107,7 +1213,12 @@ impl Client {
         }
     }
 
-    pub(super) fn content_dialog(&self) -> Option<Dialog> {
+    #[cfg(test)]
+    pub(in crate::game::client) fn shared_offer(&self) -> Option<&Offer> {
+        self.net.as_ref()?.sharing.active.as_ref().map(|s| &s.offer)
+    }
+
+    pub(in crate::game::client) fn content_dialog(&self) -> Option<Dialog> {
         let (mods, layout, stage, saved) = if self.share_host.is_some() && self.files.host.is_some()
         {
             let offer = &self.files.host.as_ref()?.shared.offer;
@@ -1118,7 +1229,7 @@ impl Client {
                 offer.resume.as_deref(),
             )
         } else if self.share_host.is_some() {
-            let mods = descriptions(self.active_mod()).collect();
+            let mods = shared_descriptions(self.active_mod()).collect();
             let layout = self
                 .generation
                 .selected
@@ -1232,7 +1343,7 @@ fn sharing_strips_mod_ais_when_resumed_room_disables_shared_scripts() {
     ]);
     let pkg = Arc::new(ModPackage::parse(&bytes).unwrap());
     let set = ModLibrary::single(pkg).resolve().unwrap().unwrap();
-    let mut offer = Offer::new(descriptions(Some(&set)).collect(), None).unwrap();
+    let mut offer = Offer::new(shared_descriptions(Some(&set)).collect(), None).unwrap();
     let fallback = SetupRules {
         money: 10000,
         money_range: (0, 10000, 500),
