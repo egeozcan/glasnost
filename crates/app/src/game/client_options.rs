@@ -13,6 +13,25 @@ use super::{BrowserRole, Client, Intent, Net};
 use crate::game::client::Key;
 use crate::game::mod_package::ModSet;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::game::client) enum OptionNote {
+    Refused,
+    Regenerate,
+    NotSaved,
+    RegenerateAndNotSaved,
+}
+
+impl OptionNote {
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            Self::Refused => "The room refused that option.",
+            Self::Regenerate => "Options changed. Generate a new map.",
+            Self::NotSaved => "Could not save options on this device.",
+            Self::RegenerateAndNotSaved => "Could not save options. Generate a new map.",
+        }
+    }
+}
+
 pub(super) fn ticket_digest(setup: &Setup) -> Option<[u8; 32]> {
     (!setup.mod_options.is_empty()).then(|| {
         Sha256::new()
@@ -152,11 +171,20 @@ impl Client {
             package.options(),
             &values,
             lock.map_or(
-                options::Access::Edit(self.option_note.as_deref()),
+                options::Access::Edit(self.option_note.map(OptionNote::message)),
                 options::Access::Locked,
             ),
         );
         self.setup_targets = targets;
+        // A host can close the panel before the first frame after an
+        // acknowledgement. Only retire feedback the panel actually shows.
+        if lock.is_none()
+            && self.screen_scroll == 0
+            && let Some(net) = &mut self.net
+            && net.option_notice == self.option_note
+        {
+            net.option_notice = None;
+        }
         self.setup_focus.mark(&mut draw, &self.setup_targets);
         self.update_scroll_metrics(metrics);
         draw
@@ -254,24 +282,29 @@ impl Client {
         if let Some(s) = &mut self.shell.setup {
             s.mod_options = values;
         }
-        let old_note = self.option_note.clone();
-        if self.invalidate_option_maps() {
-            self.option_note = Some("Options changed. Generate a new map.".into());
-        }
-        if self
+        let old_note = self.option_note;
+        let regenerate = self.invalidate_option_maps()
+            || matches!(
+                old_note,
+                Some(OptionNote::Regenerate | OptionNote::RegenerateAndNotSaved)
+            );
+        let unsaved = self
             .store
             .as_ref()
-            .is_none_or(|store| store.write(&self.settings.to_text()).is_err())
-        {
-            self.option_note = Some("Could not save options on this device.".into());
+            .is_none_or(|store| store.write(&self.settings.to_text()).is_err());
+        let note = match (regenerate, unsaved) {
+            (true, true) => Some(OptionNote::RegenerateAndNotSaved),
+            (true, false) => Some(OptionNote::Regenerate),
+            (false, true) => Some(OptionNote::NotSaved),
+            (false, false) => None,
+        };
+        if let Some(net) = &mut self.net {
+            // Until presented in the panel or room, keep the notice
+            // independent of transient messages from the relay.
+            net.option_notice = note;
         }
-        if !self.options_open
-            && let Some(message) = self.option_note.take()
-            && let Some(net) = &mut self.net
-        {
-            // A host can leave the panel before the edit is acknowledged.
-            // Another broadcast in this same pump may clear net.note.
-            net.option_notice = Some(message);
+        if self.options_open {
+            self.option_note = note;
         }
         if self.options_open && self.option_note != old_note {
             self.setup_targets = Default::default();

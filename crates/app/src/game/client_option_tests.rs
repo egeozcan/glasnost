@@ -157,6 +157,42 @@ fn host_can_repeat_keyboard_steps_and_see_a_late_storage_failure() {
 }
 
 #[test]
+fn host_storage_warning_survives_panel_close_and_hidden_room_footer() {
+    on_stack(|| {
+        let mut host = local();
+        let (mut room, w) = create(&mut host, false);
+        host.store = Some(Box::new(Full));
+        choose(&mut host, SetupHit::ModOptions, false);
+        send_edit(&mut host, &w, &mut room, SetupHit::OptionEdit(0, 1));
+        // Close after the acknowledgement but before painting the panel.
+        host.key(Key::Escape, true);
+        host.key(Key::Escape, false);
+        host.resize((320, 280));
+        host.key(Key::Enter, true);
+        host.key(Key::Enter, false);
+        assert!(host.typing());
+        assert!(
+            !host
+                .frame()
+                .0
+                .texts()
+                .concat()
+                .contains("Could not save options")
+        );
+        tell(&w, &FromRelay::Room(room.view(member(0))));
+        host.update(host.clock + 1);
+        host.key(Key::Escape, true);
+        assert!(
+            host.frame()
+                .0
+                .texts()
+                .concat()
+                .contains("Could not save options")
+        );
+    });
+}
+
+#[test]
 fn removing_a_generated_map_trims_seats_only_for_the_actual_replacement() {
     use glasnost_ui::setup::SlotKind;
     on_stack(|| {
@@ -211,8 +247,11 @@ fn skirmish_edits_invalidate_generated_layouts_and_bind_the_started_game() {
         choose(&mut c, SetupHit::OptionEdit(0, 1), true);
         assert!(c.generation.selected.is_none());
         assert_eq!(c.shell.setup.as_ref().unwrap().map, 0);
-        assert!(c.frame().0.texts().concat().contains("Could not save"));
+        let text = c.frame().0.texts().join(" ");
+        assert!(text.contains("Could not save options"));
+        assert!(text.contains("Generate a new map"));
         choose(&mut c, SetupHit::OptionEdit(1, 1), false);
+        assert!(c.frame().0.texts().join(" ").contains("Generate a new map"));
         choose(&mut c, SetupHit::OptionEdit(2, 1), false);
         let mut expected = c.active_mod().unwrap().option_defaults();
         expected.set("tide", "waves", Value::Bool(false)).unwrap();
@@ -417,7 +456,24 @@ fn switching_back_to_a_generated_alias_needs_confirmation_and_restores_its_input
         choose(&mut host, SetupHit::ModOptions, false);
         send_edit(&mut host, &w, &mut room, SetupHit::OptionEdit(0, 1));
         choose(&mut host, SetupHit::OptionsDone, false);
+        host.resize((320, 280));
         choose(&mut host, SetupHit::Map(1), false);
+        host.key(Key::Enter, true);
+        host.key(Key::Enter, false);
+        assert!(host.typing());
+        assert!(
+            !host
+                .frame()
+                .0
+                .texts()
+                .concat()
+                .contains("Press again to restore")
+        );
+        host.key(Key::Right, true);
+        host.key(Key::Right, false);
+        assert!(!host.typing());
+        assert!(take_sent(&w).0.is_empty());
+        host.resize((1024, 768));
         host.room_press(SetupHit::Map(1));
         assert!(take_sent(&w).0.is_empty());
         assert!(

@@ -688,7 +688,7 @@ pub struct Client {
     /// The keyboard focus on the setup and room screens.
     pub setup_focus: Focus<SetupHit>,
     options_open: bool,
-    option_note: Option<String>,
+    option_note: Option<net::OptionNote>,
     /// The keyboard focus on the multiplayer screen.
     pub net_focus: Focus<NetHit>,
     /// The keyboard focus on the settings screen.

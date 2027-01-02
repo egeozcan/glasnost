@@ -36,6 +36,7 @@ mod content;
 #[path = "client_options.rs"]
 mod options;
 pub(super) use content::{Rules, Shared};
+pub(super) use options::OptionNote;
 
 use glasnost_net::desync::{Bundle, Evidence, Perturb};
 use glasnost_net::lobby::wire::{self as lobby_wire};
@@ -202,7 +203,7 @@ pub(super) struct Net {
     moving_seat: Option<usize>,
     pending_options: Option<(u64, glasnost_sim::mod_options::ModOptions)>,
     /// Local feedback awaiting a room frame, independent of relay notices.
-    option_notice: Option<String>,
+    option_notice: Option<OptionNote>,
     confirm_layout: Option<LayoutConfirmation>,
     /// Chat lines and notices with their host time of arrival.
     pub(super) chat: Vec<(i64, Line)>,
@@ -1310,7 +1311,7 @@ impl Client {
                     && net.pending_options.take().is_some()
                     && self.options_open
                 {
-                    self.option_note = Some("The room refused that option.".into());
+                    self.option_note = Some(OptionNote::Refused);
                 }
                 net.confirm_layout = None;
                 if net.room.is_none() && net.begin.is_none() {
@@ -2147,12 +2148,18 @@ impl Client {
     /// below it.
     pub(super) fn room_frame(&mut self, hover: Option<Point>) -> DrawList {
         let size = self.ui_size();
-        if let Some(net) = &mut self.net
+        // Compact chat replaces the entire room footer. Neither a warning
+        // nor a confirmation prompt has been presented while it is hidden.
+        let chat_hides_footer =
+            glasnost_ui::geom::is_compact(size) && self.net.as_ref().is_some_and(|net| net.typing);
+        let footer_visible = !self.busy && !chat_hides_footer;
+        if footer_visible
+            && let Some(net) = &mut self.net
             && net.confirm_layout.is_none()
             && net.note.is_none()
-            && let Some(message) = net.option_notice.take()
+            && let Some(notice) = net.option_notice.take()
         {
-            net.note = Some((message, true));
+            net.note = Some((notice.message().into(), true));
         }
         let (Some(install), Some(net)) = (self.install.as_ref(), self.net.as_ref()) else {
             return DrawList::new();
@@ -2313,7 +2320,7 @@ impl Client {
             };
         }
         if let Some(confirm) = self.net.as_mut().and_then(|n| n.confirm_layout.as_mut()) {
-            confirm.shown = true;
+            confirm.shown = footer_visible;
         }
         self.update_scroll_metrics(metrics);
         if std::mem::take(&mut self.pending_typing_scroll) && self.reveal_active_typing_rect() {
