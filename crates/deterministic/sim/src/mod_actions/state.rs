@@ -271,6 +271,7 @@ mod tests {
             tooltip: None,
             icon: None,
             hotkey: None,
+            choice_only: false,
             kind: ActionKind::Ability,
             actors: vec![Actor {
                 kind: ActorKind::Vehicle,

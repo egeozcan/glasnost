@@ -192,6 +192,7 @@ mod tests {
             tooltip: None,
             icon: None,
             hotkey: None,
+            choice_only: false,
             kind: if target == TargetKind::None {
                 ActionKind::Doctrine
             } else {

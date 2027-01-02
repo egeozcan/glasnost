@@ -87,6 +87,9 @@ pub struct Action {
     /// Unique single lowercase letter used while the panel has focus.
     #[schemars(regex(pattern = "^[a-z]$"))]
     pub hotkey: Option<String>,
+    /// Only selectable through a scripted HUD choice card, never the action panel (#634).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub choice_only: bool,
     /// Purchase or ability.
     pub kind: ActionKind,
     /// Omit for a house button. Otherwise select one of these types.

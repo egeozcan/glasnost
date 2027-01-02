@@ -36,6 +36,7 @@ fn ability(name: &str, effect: Effect) -> Action {
         tooltip: None,
         icon: None,
         hotkey: None,
+        choice_only: false,
         kind: ActionKind::Ability,
         actors: vec![],
         requires: vec![],

@@ -330,6 +330,7 @@ fn schema_advertises_the_same_sizes_and_sight_range() {
     assert_eq!(list["actions"]["maxItems"], 64);
     assert_eq!(list["resources"]["maxItems"], 8);
     let fields = &defs["Action"]["properties"];
+    assert_eq!(fields["choice_only"]["type"], "boolean");
     assert_eq!(fields["actors"]["maxItems"], 16);
     assert_eq!(fields["requires"]["maxItems"], 8);
     assert_eq!(fields["icon"]["maxItems"], 10);
@@ -342,4 +343,83 @@ fn schema_advertises_the_same_sizes_and_sight_range() {
     let radius = &reveal["properties"]["radius"];
     assert_eq!(radius["minimum"], 1);
     assert_eq!(radius["maximum"], 10);
+}
+
+#[test]
+fn choice_only_validation_and_serialization() {
+    // nocite: design: #634 choice_only actions must be global, untargeted, hotkey-free,
+    // and serialize omitting default false.
+    let mut perk = doctrine("perk");
+    perk["choice_only"] = json!(true);
+    let mut repeat = json!({
+        "id": "bonus",
+        "label": "Bonus",
+        "kind": "ability",
+        "choice_only": true,
+        "target": "none",
+        "effect": "custom"
+    });
+    let ordinary = doctrine("ordinary");
+    let resolved = check(&json!({"actions": [perk.clone(), repeat.clone(), ordinary]})).unwrap();
+    let defs = resolved.ruleset.sim.general.mod_actions.as_ref().unwrap();
+    assert!(defs.actions[0].choice_only);
+    assert!(defs.actions[1].choice_only);
+    assert!(!defs.actions[2].choice_only);
+
+    // Serialization omits choice_only when false and preserves it when true.
+    let ser_true = serde_json::to_value(&defs.actions[0]).unwrap();
+    assert_eq!(ser_true.get("choice_only"), Some(&json!(true)));
+    let ser_false = serde_json::to_value(&defs.actions[2]).unwrap();
+    assert_eq!(ser_false.get("choice_only"), None);
+
+    // Reject choice_only with hotkey.
+    let mut with_hotkey = perk.clone();
+    with_hotkey["hotkey"] = json!("p");
+    assert!(
+        check(&json!({"actions": [with_hotkey]}))
+            .unwrap_err()
+            .contains("choice_only")
+    );
+
+    // Reject choice_only with non-empty actors.
+    let mut with_actor = repeat.clone();
+    with_actor["actors"] = json!([{"kind": "vehicle", "type": "Rime"}]);
+    assert!(
+        check(&json!({"actions": [with_actor]}))
+            .unwrap_err()
+            .contains("choice_only")
+    );
+
+    // Reject choice_only with cell, unit, or self targets.
+    repeat["target"] = json!("cell");
+    repeat["effect"] = json!({"reveal": {"radius": 1}});
+    assert!(
+        check(&json!({"actions": [repeat.clone()]}))
+            .unwrap_err()
+            .contains("choice_only")
+    );
+
+    let mut unit_target = json!({
+        "id": "u",
+        "label": "U",
+        "kind": "ability",
+        "choice_only": true,
+        "target": "unit",
+        "relation": "own",
+        "effect": {"heal": {"amount": 5}}
+    });
+    assert!(
+        check(&json!({"actions": [unit_target.clone()]}))
+            .unwrap_err()
+            .contains("choice_only")
+    );
+
+    unit_target["target"] = json!("self");
+    unit_target["actors"] = json!([{"kind": "vehicle", "type": "Rime"}]);
+    unit_target.as_object_mut().unwrap().remove("relation");
+    assert!(
+        check(&json!({"actions": [unit_target]}))
+            .unwrap_err()
+            .contains("choice_only")
+    );
 }
