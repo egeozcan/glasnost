@@ -689,6 +689,7 @@ pub struct Client {
     pub setup_focus: Focus<SetupHit>,
     options_open: bool,
     option_note: Option<net::OptionNote>,
+    local_option_note_pending: bool,
     /// The keyboard focus on the multiplayer screen.
     pub net_focus: Focus<NetHit>,
     /// The keyboard focus on the settings screen.
@@ -889,6 +890,7 @@ impl Client {
             setup_focus: Focus::new(),
             options_open: false,
             option_note: None,
+            local_option_note_pending: false,
             net_focus: Focus::new(),
             settings_focus: Focus::new(),
             end_focus: Focus::new(),

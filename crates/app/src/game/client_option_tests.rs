@@ -234,6 +234,36 @@ fn removing_a_generated_map_trims_seats_only_for_the_actual_replacement() {
 }
 
 #[test]
+fn escape_before_redraw_cannot_hide_a_local_map_change() {
+    on_stack(|| {
+        for storage_fails in [false, true] {
+            let mut c = local();
+            c.store = Some(if storage_fails {
+                Box::new(Full)
+            } else {
+                Box::new(Kept::default())
+            });
+            c.menu_press(MenuHit::Skirmish);
+            c.setup_press(SetupHit::OpenMaps);
+            press(&mut c, GenHit::Open);
+            press(&mut c, GenHit::Use);
+            assert!(c.generation.selected.is_some());
+            choose(&mut c, SetupHit::ModOptions, false);
+            choose(&mut c, SetupHit::OptionEdit(0, 1), false);
+            c.key(Key::Escape, true);
+            c.key(Key::Escape, false);
+            assert!(c.generation.selected.is_none());
+            assert!(c.options_open);
+            let text = c.frame().0.texts().join(" ");
+            assert!(text.contains("Generate a new map"));
+            assert_eq!(text.contains("Could not save options"), storage_fails);
+            c.key(Key::Escape, true);
+            assert!(!c.options_open);
+        }
+    });
+}
+
+#[test]
 fn skirmish_edits_invalidate_generated_layouts_and_bind_the_started_game() {
     on_stack(|| {
         let mut c = local();

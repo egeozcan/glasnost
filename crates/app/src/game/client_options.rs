@@ -134,6 +134,7 @@ impl Client {
         self.setup_focus = Default::default();
         self.chat_field = None;
         self.option_note = None;
+        self.local_option_note_pending = false;
         self.pending_typing_scroll = false;
         if let Some(net) = &mut self.net {
             net.typing = false;
@@ -158,6 +159,16 @@ impl Client {
         }
     }
 
+    fn dismiss_options(&mut self) {
+        // Outside a room there is no footer to carry a warning after
+        // dismissal. Let the player see the change before closing.
+        if self.local_option_note_pending {
+            self.reset_scroll();
+        } else {
+            self.close_options();
+        }
+    }
+
     pub(in crate::game::client) fn option_frame(&mut self, hover: Option<Point>) -> DrawList {
         let Some((package, values, lock)) = self.option_values() else {
             self.close_options();
@@ -178,12 +189,13 @@ impl Client {
         self.setup_targets = targets;
         // A host can close the panel before the first frame after an
         // acknowledgement. Only retire feedback the panel actually shows.
-        if lock.is_none()
-            && self.screen_scroll == 0
-            && let Some(net) = &mut self.net
-            && net.option_notice == self.option_note
-        {
-            net.option_notice = None;
+        if lock.is_none() && self.screen_scroll == 0 {
+            self.local_option_note_pending = false;
+            if let Some(net) = &mut self.net
+                && net.option_notice == self.option_note
+            {
+                net.option_notice = None;
+            }
         }
         self.setup_focus.mark(&mut draw, &self.setup_targets);
         self.update_scroll_metrics(metrics);
@@ -192,7 +204,7 @@ impl Client {
 
     pub(in crate::game::client) fn option_key(&mut self, key: Key) {
         if key == Key::Escape {
-            self.close_options();
+            self.dismiss_options();
         } else if matches!(key, Key::PageUp | Key::PageDown) {
             let step = self.scroll_metrics.viewport.h.max(1);
             self.scroll_screen(if key == Key::PageUp { -step } else { step });
@@ -215,7 +227,7 @@ impl Client {
 
     pub(in crate::game::client) fn option_press(&mut self, hit: SetupHit) {
         if hit == SetupHit::OptionsDone {
-            return self.close_options();
+            return self.dismiss_options();
         }
         let Some((package, mut values, None)) = self.option_values() else {
             return;
@@ -307,6 +319,7 @@ impl Client {
             self.option_note = note;
         }
         if self.options_open && self.option_note != old_note {
+            self.local_option_note_pending = note.is_some() && self.shell.screen != Screen::Room;
             self.setup_targets = Default::default();
             self.cancel_game_gesture();
             self.reset_scroll();
