@@ -102,6 +102,47 @@ fn host_dialog_keeps_the_focused_options_button_visible_before_a_second_key() {
 }
 
 #[test]
+fn resizing_setup_rejects_queued_map_edits_until_redrawn() {
+    fn resize_with_options_focused(c: &mut Client) {
+        c.resize((320, 226));
+        let _ = c.frame();
+        c.key(Key::Tab, true);
+        c.key(Key::Tab, false);
+        let _ = c.frame();
+        assert_eq!(c.setup_focus.at, Some(SetupHit::ModOptions));
+        let map = SetupHit::Map(1);
+        assert!(c.setup_targets.rect_of(&map).is_some());
+
+        c.resize((320, 162));
+        for key in [Key::Tab, Key::Right] {
+            c.key(key, true);
+            c.key(key, false);
+        }
+        let _ = c.frame();
+        assert!(c.setup_targets.rect_of(&map).is_none());
+        assert_eq!(c.setup_focus.at, Some(SetupHit::ModOptions));
+        c.key(Key::Tab, true);
+        c.key(Key::Tab, false);
+        let _ = c.frame();
+        assert_eq!(c.setup_focus.at, Some(map));
+        assert!(c.setup_targets.rect_of(&map).is_some());
+    }
+
+    on_stack(|| {
+        let mut local = two_maps();
+        local.menu_press(MenuHit::Skirmish);
+        resize_with_options_focused(&mut local);
+        assert_eq!(local.shell.setup.as_ref().unwrap().map, 0);
+
+        let mut host = two_maps();
+        host.resize((1024, 768));
+        let (_room, wire) = create(&mut host, false);
+        resize_with_options_focused(&mut host);
+        assert!(take_sent(&wire).0.is_empty());
+    });
+}
+
+#[test]
 fn room_reveals_the_map_after_options_before_sending_an_edit() {
     on_stack(|| {
         let mut host = two_maps();

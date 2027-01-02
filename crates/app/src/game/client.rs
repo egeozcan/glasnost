@@ -2272,12 +2272,21 @@ impl Client {
         }
     }
 
+    fn uses_setup_scroll(&self) -> bool {
+        self.options_open
+            || self.shell.screen == Screen::Room
+            || (self.shell.screen == Screen::Setup && !self.shell.picker.open)
+    }
+
     fn invalidate_list_layout(&mut self) {
-        if self.options_open {
-            self.cancel_game_gesture();
+        if self.uses_setup_scroll() {
+            // A resize can move a visible choice behind the footer. Keep
+            // the cursor, but wait for fresh geometry before navigating.
             self.setup_targets = Default::default();
+            self.chat_field = None;
         }
         if self.cameo_press.is_some()
+            || self.uses_setup_scroll()
             || self.shell.screen == Screen::Menu
             || self.sharing_dialog_open()
         {
@@ -2393,10 +2402,7 @@ impl Client {
             if self.screen_scroll != before {
                 // Input can arrive before the next frame. Invalidate the
                 // moving targets now, keeping the focus order for Tab.
-                if self.options_open
-                    || self.shell.screen == Screen::Room
-                    || (self.shell.screen == Screen::Setup && !self.shell.picker.open)
-                {
+                if self.uses_setup_scroll() {
                     let saved = self.resumed_game().is_some();
                     self.chat_field = None;
                     self.setup_targets
@@ -3680,6 +3686,8 @@ impl Client {
                     self.menu_press(hit);
                 }
             }
+            Screen::Setup | Screen::Room
+                if self.setup_focus.shown && self.setup_targets.stops.is_empty() => {}
             Screen::Setup => {
                 let hit = self.setup_focus.nav(&self.setup_targets, nav);
                 self.picker_focus_moved();
