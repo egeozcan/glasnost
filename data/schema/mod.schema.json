@@ -14,11 +14,7 @@
     },
     "version": {
       "description": "Optional ASCII version string.",
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 32,
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9.+_-]{0,31}$",
-      "not": { "pattern": "[\\r\\n]" }
+      "$ref": "#/$defs/version"
     },
     "author": {
       "description": "Optional author name.",
@@ -58,6 +54,144 @@
     "load_after": {
       "description": "Mod IDs that, if also enabled, must load before this mod.",
       "$ref": "#/$defs/relations"
+    },
+    "dependencies": {
+      "description": "Direct providers in the enabled selection. Pin their exact manifest version, ZIP SHA-256 or both. The loader checks unique explicit IDs, self-references, overlaps with requires or conflicts, ordering and cycles.",
+      "type": "array",
+      "maxItems": 8,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "$ref": "#/$defs/slug" },
+          "version": { "$ref": "#/$defs/version" },
+          "sha256": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" }
+        },
+        "anyOf": [{ "required": ["version"] }, { "required": ["sha256"] }]
+      }
+    },
+    "modules": {
+      "description": "Private Lua sources, up to 64 KiB each and 512 KiB total. Names and files must be unique. Explicitly export public names.",
+      "type": "array",
+      "maxItems": 32,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "file"],
+        "properties": {
+          "name": { "$ref": "#/$defs/logicalName" },
+          "file": { "$ref": "#/$defs/lua" }
+        }
+      }
+    },
+    "exports": {
+      "description": "Public library content with unique names within each kind. Exporting a rule template or PNG sheet does not apply it.",
+      "type": "object",
+      "additionalProperties": false,
+      "$ref": "#/$defs/nonemptyGroup",
+      "properties": {
+        "modules": {
+          "description": "Subset of local module names. Imported aliases cannot be re-exported.",
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/logicalName" }
+        },
+        "rules": {
+          "description": "Dedicated rule templates share the package's 32-file and 16 MiB limits with local rules.",
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "file"],
+            "properties": {
+              "name": { "$ref": "#/$defs/logicalName" },
+              "file": { "$ref": "#/$defs/path", "pattern": "\\.[jJ][sS][oO][nN][cC]$" }
+            }
+          }
+        },
+        "assets": {
+          "description": "Named PNG effect grids. Each grid must have at most 64 frames in total.",
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "file", "columns", "rows"],
+            "properties": {
+              "name": { "$ref": "#/$defs/logicalName" },
+              "file": { "$ref": "#/properties/vehicle_destroyed/properties/file" },
+              "columns": { "$ref": "#/properties/vehicle_destroyed/properties/columns" },
+              "rows": { "$ref": "#/properties/vehicle_destroyed/properties/rows" },
+              "offset": { "$ref": "#/properties/vehicle_destroyed/properties/offset" },
+              "scale": { "$ref": "#/properties/vehicle_destroyed/properties/scale" }
+            }
+          }
+        }
+      }
+    },
+    "imports": {
+      "description": "Each from must name a direct dependency exporting that name and kind. The loader checks provider pins and references even for unused imports.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "modules": {
+          "description": "Local aliases must be unique and disjoint from local module names.",
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["from", "name", "as"],
+            "properties": {
+              "from": { "$ref": "#/$defs/slug" },
+              "name": { "$ref": "#/$defs/logicalName" },
+              "as": { "$ref": "#/$defs/logicalName" }
+            }
+          }
+        },
+        "rules": {
+          "description": "Apply each template once in this order before local rules.",
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["from", "name"],
+            "properties": {
+              "from": { "$ref": "#/$defs/slug" },
+              "name": { "$ref": "#/$defs/logicalName" }
+            }
+          }
+        },
+        "assets": {
+          "description": "Bind imported sheets here. Triggers must be unique ignoring case across imports, effects and vehicle_destroyed, with 32 bindings total across enabled mods.",
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["from", "name", "on"],
+            "properties": {
+              "from": { "$ref": "#/$defs/slug" },
+              "name": { "$ref": "#/$defs/logicalName" },
+              "on": { "$ref": "#/properties/effects/items/properties/on" },
+              "target": { "$ref": "#/properties/effects/items/properties/target" }
+            },
+            "if": { "properties": { "on": { "const": "anim" } } },
+            "then": { "required": ["target"] }
+          }
+        }
+      }
     },
     "rules": {
       "description": "Apply these rules files in order.",
@@ -265,17 +399,37 @@
       }
     }
   },
+  "dependentRequired": { "exports": ["id"] },
   "allOf": [
     {
-      "if": {
-        "required": ["vehicle_destroyed"]
-      },
+      "if": { "required": ["vehicle_destroyed"] },
       "then": {
         "properties": {
-          "effects": {
-            "maxItems": 31
-          }
+          "effects": { "maxItems": 31 },
+          "imports": { "properties": { "assets": { "maxItems": 31 } } }
         }
+      }
+    },
+    {
+      "if": {
+        "required": ["imports"],
+        "properties": { "imports": { "$ref": "#/$defs/nonemptyGroup" } }
+      },
+      "then": {
+        "required": ["dependencies"],
+        "properties": { "dependencies": { "minItems": 1 } }
+      }
+    },
+    {
+      "if": {
+        "required": ["exports"],
+        "properties": {
+          "exports": { "required": ["modules"], "properties": { "modules": { "minItems": 1 } } }
+        }
+      },
+      "then": {
+        "required": ["modules"],
+        "properties": { "modules": { "minItems": 1 } }
       }
     },
     {
@@ -290,8 +444,10 @@
         ]
       },
       "then": {
-        "not": { "required": ["ai"] },
+        "not": { "anyOf": [ { "required": ["ai"] }, { "required": ["exports"] }, { "required": ["imports"] } ] },
         "properties": {
+          "modules": { "maxItems": 0 },
+          "dependencies": { "maxItems": 0 },
           "rules": { "maxItems": 0 },
           "ais": { "maxItems": 0 },
           "scripts": { "maxItems": 0 },
@@ -302,6 +458,8 @@
     }
   ],
   "anyOf": [
+    { "required": ["exports"] },
+    { "required": ["imports"], "properties": { "imports": { "$ref": "#/$defs/importedContent" } } },
     { "required": ["rules"], "properties": { "rules": { "minItems": 1 } } },
     { "required": ["ai"] },
     { "required": ["ais"], "properties": { "ais": { "minItems": 1 } } },
@@ -317,6 +475,32 @@
     { "required": ["effects"], "properties": { "effects": { "minItems": 1 } } }
   ],
   "$defs": {
+    "version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9.+_-]{0,31}$",
+      "not": { "pattern": "[\\r\\n]" }
+    },
+    "logicalName": {
+      "description": "Lowercase dotted identifiers of up to 64 ASCII characters without a .lua suffix.",
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[a-z_][a-z0-9_]*(\\.[a-z_][a-z0-9_]*)*$",
+      "not": { "pattern": "\\.lua$|[\\r\\n]" }
+    },
+    "importedContent": {
+      "anyOf": [
+        { "required": ["rules"], "properties": { "rules": { "minItems": 1 } } },
+        { "required": ["assets"], "properties": { "assets": { "minItems": 1 } } }
+      ]
+    },
+    "nonemptyGroup": {
+      "anyOf": [
+        { "$ref": "#/$defs/importedContent" },
+        { "required": ["modules"], "properties": { "modules": { "minItems": 1 } } }
+      ]
+    },
     "label": {
       "type": "string",
       "minLength": 1,

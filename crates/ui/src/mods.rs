@@ -220,6 +220,8 @@ pub struct Item<'a> {
     pub author: Option<&'a str>,
     /// Optional short single-line summary from the manifest.
     pub description: Option<&'a str>,
+    /// Verified module, import, export and dependency declarations.
+    pub libraries: Vec<String>,
     /// Optional base-game target label (omitted when compatible with any base game).
     pub target: Option<&'a str>,
     /// Original byte length.
@@ -518,7 +520,10 @@ impl Manager<'_> {
                     meta.push(target.to_owned());
                 }
                 meta.push(file_size(m.bytes));
-                meta.push(kinds);
+                if !kinds.is_empty() {
+                    meta.push(kinds);
+                }
+                meta.extend(m.libraries.iter().cloned());
                 let description = meta.join("   /   ");
                 if m.enabled {
                     next += m.contents.gameplay;
@@ -1053,6 +1058,7 @@ mod tests {
                     author: None,
                     description: None,
                     target: None,
+                    libraries: vec![],
                     contents: Contents {
                         rules: true,
                         gameplay: 1,
@@ -1347,6 +1353,7 @@ mod tests {
                     author: Some("Jane Doe"),
                     description: Some("Rebalances naval units and opening credits."),
                     target: Some("Free Pack"),
+                    libraries: vec![],
                     contents: Contents {
                         rules: true,
                         ..Contents::default()
@@ -1361,6 +1368,7 @@ mod tests {
                     author: None,
                     description: None,
                     target: None,
+                    libraries: vec![],
                     contents: Contents {
                         ai: true,
                         ..Contents::default()

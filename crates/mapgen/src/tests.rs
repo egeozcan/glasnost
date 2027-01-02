@@ -947,6 +947,94 @@ fn map_log_is_bounded_sanitized_and_never_changes_map_bytes_or_op_budget() {
     );
 }
 
+fn linked_generator(entry: &str, module: &str) -> glasnost_lua::Linked {
+    use glasnost_lua::{LinkPlan, Module, Unit};
+    use std::collections::BTreeMap;
+
+    LinkPlan::new(
+        &Unit::parse(entry).unwrap(),
+        &[Module {
+            name: "atlas:layout",
+            unit: &Unit::parse(module).unwrap(),
+            bindings: &BTreeMap::new(),
+        }],
+        &BTreeMap::from([("layout".into(), 0)]),
+    )
+    .unwrap()
+    .compile(b"=generator")
+    .unwrap()
+}
+
+#[test]
+fn linked_generator_draws_and_logs_once_per_fresh_sample() {
+    let r = recipe();
+    let p = palette(r.theater);
+    let linked = linked_generator(
+        "map.log('entry') map.require_version(2)
+         local place = require('layout')
+         if place ~= require('layout') then missing() end
+         place(20)",
+        "map.log('module') map.start(-20, 0)
+         return function(x) map.start(x, 0) end",
+    );
+    let expected = generate(
+        r,
+        "map.require_version(2) map.start(-20, 0) map.start(20, 0)",
+        &p,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let GeneratedMap { bytes, logs, .. } =
+            generate_linked_with_metadata(r, &linked, &p).unwrap();
+        assert_eq!(logs, ["entry", "module"]);
+        assert_eq!(bytes, expected);
+    }
+    assert!(generate_linked_with_metadata(r, &linked, &palette(Theater::Snow)).is_err());
+    assert!(generate_linked_with_metadata(Recipe { players: 1, ..r }, &linked, &p).is_err());
+}
+
+#[test]
+fn linked_generator_shares_drawing_and_vm_quotas_and_maps_faults() {
+    let r = recipe();
+    let p = palette(r.theater);
+    let work = "local i = 0 while i < 1100000 do i = i + 1 end";
+    let paint = "for i in range(1, 16384) do map.cell(1, 1, 'clear') end";
+    for (before, module, after, why) in [
+        (
+            "",
+            "map.start(0, 0)",
+            "map.require_version(1)",
+            "begin with",
+        ),
+        (
+            "map.require_version(1)",
+            "map.elevate(0, 0, 1, 1)",
+            "",
+            "require_version(2)",
+        ),
+        (
+            "map.require_version(1)",
+            "map.biome('island')",
+            "",
+            "not allowed in packaged mod generators",
+        ),
+        ("map.require_version(1)", paint, paint, "32768"),
+        (work, work, "", "instruction limit"),
+        (
+            "",
+            "local t = {} while true do t[#t+1] = {} end",
+            "",
+            "memory",
+        ),
+        ("", "\r\nlocal x = 1\rmissing(x)", "", "atlas:layout line 3"),
+        ("", "return 1", "missing()", "entry line 3"),
+    ] {
+        let linked = linked_generator(&format!("{before}\nrequire('layout')\n{after}"), module);
+        let err = generate_linked_with_metadata(r, &linked, &p).unwrap_err();
+        assert!(err.contains(why), "{err}, expected {why}");
+    }
+}
+
 #[test]
 fn preview_roles_preserve_unclassified_pixels_and_partial_coverage() {
     // spec: S-0009 claim 24. Sidecar sampling follows the encoded RGB rows.

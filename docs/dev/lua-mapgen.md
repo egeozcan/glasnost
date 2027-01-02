@@ -206,9 +206,11 @@ end
 Use functions, closures, tables, decimal integers, quoted strings, booleans,
 `if`, `while`, `repeat` and generic `for`. Use `//` for floor division.
 The shared Lua profile rejects fractions, `/`, `^`, numeric `for`, long bracket
-strings and multiline comments. Standard libraries, modules, file access,
+strings and multiline comments. Standard libraries, dynamic module loading, file access,
 the clock and game objects are unavailable. Only the drawing API, `range`
 and `ipairs` are provided.
+
+Packaged scripts can use [declared Lua modules](../game/mod-packages.md#lua-modules-and-shared-libraries). A literal `require("math.step")` shares its result within one map preview or generation. All linked code shares the VM and its limits. The 64 KiB limit applies per file, with 256 KiB of source and 32 modules per entry.
 
 - Choose a regular UTF-8 file up to 64 KiB. Compilation limits include
   nesting depth 32, 128 functions, 2048 constants and 16384 instructions.

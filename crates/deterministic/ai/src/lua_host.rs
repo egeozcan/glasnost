@@ -1,14 +1,66 @@
 //! A fresh, bounded Lua invocation for either gameplay or a player strategy.
 //! Each host installs its own capability tables and decodes its private queue.
 
+use glasnost_lua::{LinkPlan, SourceMap};
 use moonseed::{
     CompiledChunk, Config, Journal, MemoryErrorPolicy, Runtime, StepOutcome, Table,
     TerminationReason, Value,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
+
+/// Keep the original host hash layout for standalone scripts. Linked scripts
+/// get a separate domain and bind the full graph in the source-text slot.
+pub(crate) enum Source<'a> {
+    Plain(&'a str),
+    Linked(&'a LinkPlan),
+}
+
+/// Distinguish an ordinary source line from a fault in generated loader code.
+#[derive(Clone, Debug)]
+pub(crate) struct Locations(Option<SourceMap>);
+
+impl Locations {
+    pub fn location(&self, line: u32) -> Option<String> {
+        self.0.as_ref().map(|lines| {
+            lines
+                .location(line)
+                .unwrap_or_else(|| "module loader".into())
+        })
+    }
+}
+
+impl Source<'_> {
+    pub fn hasher(&self) -> Sha256 {
+        let mut hash = Sha256::new();
+        if matches!(self, Self::Linked(_)) {
+            hash.update(b"glasnost-linked\0");
+        }
+        hash
+    }
+
+    pub fn compile(
+        self,
+        label: &[u8],
+        hash: &mut Sha256,
+    ) -> Result<(Arc<CompiledChunk>, Locations), String> {
+        match self {
+            Self::Plain(source) => {
+                let chunk = glasnost_lua::compile(source, label)?;
+                hash.update(source);
+                Ok((Arc::new(chunk), Locations(None)))
+            }
+            Self::Linked(plan) => {
+                let linked = plan.compile(label)?;
+                hash.update(linked.digest);
+                Ok((linked.chunk, Locations(Some(linked.lines))))
+            }
+        }
+    }
+}
 
 pub(crate) const FUEL: u64 = 200_000; // nocite: design: shared Lua host, work per invocation
 const FIELDS: usize = 64; // nocite: design: shared Lua host, persistent state bound
@@ -254,6 +306,22 @@ fn sanitize_log(text: &str) -> String {
         .take(MAX_LOG_BYTES)
         .map(char::from)
         .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn test_plan(entry: &str, module: &str) -> LinkPlan {
+    use glasnost_lua::{Module, Unit};
+
+    LinkPlan::new(
+        &Unit::parse(entry).unwrap(),
+        &[Module {
+            name: "base:helper",
+            unit: &Unit::parse(module).unwrap(),
+            bindings: &BTreeMap::new(),
+        }],
+        &BTreeMap::from([("lib".into(), 0)]),
+    )
+    .unwrap()
 }
 
 #[cfg(test)]

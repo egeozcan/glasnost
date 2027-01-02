@@ -1643,6 +1643,7 @@ dependencies = [
  "glasnost-convert",
  "glasnost-fmt",
  "glasnost-ini",
+ "glasnost-lua",
  "glasnost-map",
  "glasnost-mapgen",
  "glasnost-net",
@@ -1761,6 +1762,7 @@ name = "glasnost-lua"
 version = "0.0.0"
 dependencies = [
  "moonseed",
+ "sha2 0.11.0",
 ]
 
 [[package]]

@@ -18,6 +18,8 @@ Deliver one loadable ZIP, the editable files outside it, the target game version
 
 For an add-on, also document the required [load order](mod-packages.md#combine-mods). Package its own referenced files, such as the two in [Second Wind Ability](../../crates/app/examples/second_wind/). Check the combination with `mod_tool check site/mods/Frost-and-Ember.zip --mod site/mods/Second-Wind-Ability.zip target/free-pack Frost Ember --ticks 300`. Repeat `--mod` for further files. Check `mods` and `notices` and verify the same order in **Mods**.
 
+For [shared libraries](mod-packages.md#lua-modules-and-shared-libraries), declare each private Lua file once and import only exported names from pinned dependencies. Pack every provider separately. Check the entire chain in provider-first order, then omit a provider and confirm the checker rejects the incomplete set. Hand off every required ZIP, its digest and the load order.
+
 ## Bootstrap
 
 Run `git rev-parse HEAD` and record it. Use the repository root, rustup with the [pinned Rust version](../../rust-toolchain.toml), and Python 3.9+ for the optional cross-platform script below. The checker uses the existing Cargo lockfile. On a first build allow time for toolchain and dependency installation. Use a matching existing Free Pack when available. Skip generation if `target/free-pack` already holds one. Never overwrite an unknown folder.
