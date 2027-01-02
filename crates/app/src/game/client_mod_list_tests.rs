@@ -1274,3 +1274,92 @@ fn mod_dir_reload_picks_up_edits_and_preserves_old_mod_on_invalid_edit() {
         Some(dir.as_path())
     );
 }
+
+#[test]
+fn lua_map_enforces_cosmetic_only_across_post_startup_paths_and_disabled_reload() {
+    let dir = std::env::temp_dir().join(format!(
+        "glasnost-lua-map-cosmetic-reload-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let write_cosmetic = || {
+        std::fs::write(
+            dir.join("mod.json"),
+            r#"{"schema":1,"name":"Cosmetic Dir","id":"cos-dir","client_only":true,"tilesets":"tilesets.json"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tilesets.json"),
+            r#"{"schema":1,"biomes":[{"id":"ash","name":"Ash"}]}"#,
+        )
+        .unwrap();
+    };
+    write_cosmetic();
+
+    let mut c = Client::new();
+    c.lua_map = Some(Ok("map.ring()".into()));
+    c.startup_mod = Some(
+        ModLibrary::read_inputs(&[crate::game::mod_package::ModInput::Dir(dir.clone())]).unwrap(),
+    );
+    c.mount(files());
+    finish(&mut c);
+    assert!(
+        c.active_mod().is_some(),
+        "cosmetic startup mod must mount with --lua-map: {}",
+        c.status
+    );
+    assert!(c.offer_mod(), "cosmetic active mod keeps Mods accessible");
+    assert!(c.lua_map.is_some());
+
+    // (a) Attempting to add a gameplay mod in the Mod Manager is rejected before entering draft.
+    open_manager(&mut c);
+    let before_len = c.editor.as_ref().unwrap().draft.entries.len();
+    stage(&mut c, money("Gameplay", 9000));
+    assert!(
+        problem(&c).contains("client-only cosmetic"),
+        "expected cosmetic-only rejection: {}",
+        problem(&c)
+    );
+    assert_eq!(c.editor.as_ref().unwrap().draft.entries.len(), before_len);
+
+    // (b) Toggling the cosmetic row OFF, editing its folder on disk to add gameplay rules,
+    //     and clicking Reload must be rejected BEFORE mutating editor.draft or fast-committing!
+    click(&mut c, Action::Toggle(0));
+    assert!(!c.editor.as_ref().unwrap().draft.entries[0].enabled);
+    std::fs::write(
+        dir.join("mod.json"),
+        r#"{"schema":1,"name":"Cosmetic Dir","id":"cos-dir","rules":["setup.jsonc"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("setup.jsonc"),
+        r#"{"schema":1,"mode":"patch","sim":{"general":{"economy":{"money":12345}}}}"#,
+    )
+    .unwrap();
+    click(&mut c, Action::Reload(0));
+    finish(&mut c);
+    assert!(
+        problem(&c).contains("client-only cosmetic"),
+        "disabled-row reload adding gameplay rules must fail: {}",
+        problem(&c)
+    );
+    assert!(c.editor.as_ref().unwrap().draft.all_local_cosmetic_only());
+    click(&mut c, Action::Cancel);
+
+    // (c) Restoring a saved library containing a disabled gameplay mod is rejected
+    //     without replacing `self.library` or dropping the active cosmetic mod.
+    let mut mixed = ModLibrary::default();
+    mixed.add(money("Disabled Gameplay", 8000)).unwrap();
+    mixed.entries[0].enabled = false;
+    c.apply_restored_library(crate::game::mod_store::Hydrated {
+        library: mixed,
+        warnings: Vec::new(),
+        had_io_error: false,
+    });
+    assert!(c.library.all_local_cosmetic_only());
+    assert!(c.active_mod().is_some());
+    assert!(c.lua_map.is_some());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

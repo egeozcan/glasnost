@@ -266,6 +266,7 @@ impl<'a> Graph<'a> {
                 packages
                     .iter()
                     .enumerate()
+                    .filter(|(_, p)| p.is_shared_eligible())
                     .filter_map(|(i, p)| p.id().map(|id| (id, i)))
                     .collect(),
             ),

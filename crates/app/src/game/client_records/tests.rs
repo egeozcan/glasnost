@@ -763,11 +763,21 @@ fn long_installed_titles_preserve_map_identity_on_save_and_legacy_export() {
                     assert_eq!(loaded.session.unwrap().play.game.state_hash(), hash);
                 }
             }
-            for input in [map.clone(), "install map 0".into()] {
+            for (is_explicit, input) in [(false, map.clone()), (true, "install map 0".into())] {
                 old.map = input;
                 let mut c = mount();
                 panel(&mut c);
                 read(&mut c, old.to_bytes().into());
+                // UI display label remains human-readable in both cases.
+                assert!(
+                    c.files
+                        .review
+                        .as_ref()
+                        .unwrap()
+                        .map()
+                        .label
+                        .ends_with("...")
+                );
                 hit(&mut c, Hit::Watch);
                 key(&mut c, Key::PageDown);
                 settle(&mut c);
@@ -775,7 +785,12 @@ fn long_installed_titles_preserve_map_identity_on_save_and_legacy_export() {
                 panel(&mut c);
                 let copy = MatchFile::decode(export(&mut c, Hit::Export)).unwrap();
                 assert_eq!(copy.core.map.hash, map);
-                assert!(copy.core.map.label.ends_with("..."));
+                if is_explicit {
+                    assert!(copy.core.map.label.ends_with("..."));
+                } else {
+                    // FingerprintOnly preserves the hash sentinel verbatim in exports.
+                    assert_eq!(copy.core.map.label, map);
+                }
                 if title.is_ascii() {
                     screen(&mut c, "long-title-legacy");
                 }
@@ -2329,5 +2344,68 @@ fn deathmatch_save_discloses_inactive_package_scripts() {
         let bytes = export(&mut c, Hit::Save);
         read(&mut c, bytes);
         check(&mut c);
+    });
+}
+
+#[test]
+fn cosmetic_only_mods_cannot_fill_required_replay_dependency_slots() {
+    use crate::game::mod_package::tests::zip;
+    use crate::game::mod_package::{ModPackage, Work};
+
+    on_stack(|| {
+        let cosmetic_bytes = zip(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Cosmetic Sidecar","client_only":true,"vfx":"vfx.json"}"#,
+            ),
+            (
+                "vfx.json",
+                br#"{"schema":1,"beams":{"ray":{"duration_ms":150,"color":[255,100,0,255]}},"hooks":[{"on":"weapon","target":"LASER","beams":["ray"]}]}"#,
+            ),
+        ]);
+        let cosmetic_pkg = Arc::new(ModPackage::parse(&cosmetic_bytes).unwrap());
+        assert!(!cosmetic_pkg.is_shared_eligible());
+
+        // Dependencies::locate rejects client-only cosmetic ZIPs.
+        let locate_err = pollster::block_on(Box::pin(Dependencies::locate(
+            Bytes::from(cosmetic_bytes.clone()),
+            &mut Work::default(),
+        )))
+        .unwrap_err();
+        assert!(
+            locate_err.contains("Client-only visual mods"),
+            "{locate_err}"
+        );
+
+        // Hit::Enabled skips cosmetic-only enabled mods and leaves deps.extra empty.
+        let mut source = player(false);
+        start(&mut source, 10);
+        let mut old = source.session.as_ref().unwrap().play.game.replay().clone();
+        old.map = source.session.as_ref().unwrap().map_id.clone();
+
+        let mut c = player(false);
+        c.select_mod(crate::game::client::ModChoice::Loaded(cosmetic_pkg.clone()));
+        settle(&mut c);
+        assert!(c.active_mod().is_some());
+        panel(&mut c);
+        read(&mut c, old.to_bytes().into());
+        let review = c.files.review.as_mut().unwrap();
+        let accept_err = review
+            .deps
+            .accept(&review.file, cosmetic_pkg, true)
+            .unwrap_err();
+        assert!(
+            accept_err.contains("Client-only visual mods"),
+            "{accept_err}"
+        );
+        assert!(review.deps.extra.is_empty());
+
+        hit(&mut c, Hit::Enabled);
+        assert!(c.files.review.as_ref().unwrap().deps.extra.is_empty());
+        assert!(
+            c.files.note.contains("client-only visuals"),
+            "{}",
+            c.files.note
+        );
     });
 }

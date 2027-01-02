@@ -26,11 +26,11 @@ pub(crate) fn chain(leaf: &[u8]) -> ModLibrary {
             "dependencies":[{"id":"base","version":"1"}],
             "imports":{"modules":[{"from":"base","name":"public","as":"leaf"}]},
             "modules":[{"name":"public","file":"middle.lua"}],
-            "exports":{"modules":["public"],"assets":[{"name":"fx.burst","file":"burst.png","columns":2,"rows":1}]}
+            "exports":{"modules":["public"],"assets":[{"name":"fx.burst","file":"burst.png","columns":2,"rows":1,"scale":2}]}
         }),
         &[
             ("middle.lua", b"return require('leaf')"),
-            ("burst.png", &art::tests::png(4, 2, [255; 4])),
+            ("burst.png", &art::tests::png(8, 4, [255; 4])),
         ],
     );
     let top=package(json!({
@@ -47,7 +47,7 @@ pub(crate) fn chain(leaf: &[u8]) -> ModLibrary {
         ("ai.lua",b"memory.n = require('helper').n"),
         ("nested.lua",b"memory.n = require('other.helper').n"),
         ("game.lua",b"local a = require('helper') if a ~= require('other.helper') or a.n ~= 7 then missing() end memory.n = {a.n}"),
-        ("map.lua",b"map.require_version(1) map.log(require('helper').n) map.start(-20,0) map.start(20,0)"),
+        ("map.lua",b"map.require_version(1) map.log(require('helper').n) for _,p in ipairs(map.ring(55)) do map.start(p.x,p.y) end"),
     ]);
     let mut library = ModLibrary::single(base);
     library.add(mid).unwrap();
@@ -463,4 +463,108 @@ fn deferred_closures_charge_known_costs_without_double_charging_at_activation() 
         why.contains("local_data line 1") && why.contains("constants"),
         "{why}"
     );
+}
+
+#[test]
+fn shared_layers_retain_imported_effects_and_charge_every_binding() {
+    use crate::settings::VfxQuality;
+    let mut list = chain(b"return {n=7}");
+    let consumer = list.entries.pop().unwrap();
+    let inert = list.resolve().unwrap().unwrap();
+    let (pres, warns) =
+        layer_presentation_content(Some(&inert), &[], Pack::Free, VfxQuality::High, true);
+    assert!(warns.is_empty());
+    assert!(pres.legacy_effects.vehicle_destroyed.is_none());
+    list.entries.push(consumer);
+    let cosmetics = package(
+        json!({"schema":1,"name":"Cosmetic","client_only":true,
+        "vehicle_destroyed":{"file":"local.png","rows":1,"columns":1}}),
+        &[("local.png", &art::tests::png(3, 3, [128; 4]))],
+    );
+    for check in [true, false] {
+        let set = list.resolve().unwrap().unwrap();
+        let shared = set.compose_shared().unwrap().unwrap();
+        assert_eq!(shared.packages.len(), 3);
+        let (pres, warns) = layer_presentation_content(
+            Some(&shared),
+            std::slice::from_ref(&cosmetics),
+            Pack::Free,
+            VfxQuality::High,
+            check,
+        );
+        assert!(warns.is_empty(), "{warns:?}");
+        assert_eq!(
+            pres.legacy_effects.vehicle_destroyed.unwrap().logical_size,
+            if check { (2, 2) } else { (3, 3) }
+        );
+    }
+    let imports = (0..31)
+        .map(
+            |i| json!({"from":"middle","name":"fx.burst","on":"anim","target":format!("Spark{i}")}),
+        )
+        .collect::<Vec<_>>();
+    list.add(package(
+        json!({"schema":1,"name":"More","dependencies":[{"id":"middle","version":"2"}],
+        "imports":{"assets":imports}}),
+        &[],
+    ))
+    .unwrap();
+    let set = list.resolve().unwrap().unwrap();
+    let (pres, warns) = layer_presentation_content(
+        Some(&set),
+        &[cosmetics],
+        Pack::Free,
+        VfxQuality::High,
+        false,
+    );
+    assert_eq!(
+        pres.legacy_effects.vehicle_destroyed.unwrap().logical_size,
+        (2, 2)
+    );
+    assert_eq!(pres.legacy_effects.anims.len(), 31);
+    assert_eq!(warns.len(), 1);
+    assert!(warns[0].contains("combined effects"), "{warns:?}");
+}
+
+#[test]
+fn local_cosmetics_cannot_satisfy_an_explicit_library_dependency() {
+    let mut list = ModLibrary::single(package(
+        json!({"schema":1,"id":"base","name":"Cosmetic","version":"1",
+            "client_only":true,"strings":"strings.json"}),
+        &[(
+            "strings.json",
+            br#"{"schema":1,"countries":{"East":"Local"}}"#,
+        )],
+    ));
+    list.add(package(
+        json!({"schema":1,"name":"Consumer","dependencies":[{"id":"base","version":"1"}],
+            "ai":"ai.lua"}),
+        &[("ai.lua", b"return")],
+    ))
+    .unwrap();
+    let why = list.resolve().unwrap_err();
+    assert!(why.contains("requires library 'base'"), "{why}");
+}
+
+#[test]
+fn libraries_must_be_shared() {
+    let source = b"return true";
+    for (fields, path) in [
+        (json!({"client_only":true}), "local.lua"),
+        (json!({"vfx":"fx.json"}), "local.lua"),
+        (json!({"tilesets":"tile.json"}), "local.lua"),
+    ] {
+        let mut m = json!({"schema":1,"name":"Library","id":"library",
+            "modules":[{"name":"a","file":path}],"exports":{"modules":["a"]}});
+        m.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let why = error(&[("mod.json", m.to_string().as_bytes()), (path, source)]);
+        assert!(
+            why.contains("client_only")
+                || why.to_ascii_lowercase().contains("visual")
+                || why.contains("gameplay"),
+            "{why}"
+        );
+    }
 }

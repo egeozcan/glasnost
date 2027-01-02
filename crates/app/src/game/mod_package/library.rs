@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     ArtLayers, Contents, Design, EffectTrigger, LocalMap, MAX_EFFECTS, ModEffects, ModPackage,
-    NamedAi, RuleFiles, Work, archive, layout, mod_audio, strings,
+    NamedAi, PresentationContent, ProviderId, RuleFiles, Work, archive, layout, mod_audio,
+    mod_tileset, mod_vfx, strings,
 };
 
 /// Maximum number of installed mods retained in a local [`ModLibrary`]
@@ -65,6 +66,8 @@ pub(super) struct Budget {
     pub(super) archive_limits: archive::Limits,
     pub(super) effect_pixel_limit: u64,
     pub(super) audio_byte_limit: usize,
+    pub(super) vfx_pixel_limit: u64,
+    pub(super) tileset_pixel_limit: u64,
     pub(super) check_rules_aggregate: bool,
     pub(super) zip: archive::Usage,
     lua: super::linking::Usage,
@@ -77,6 +80,8 @@ pub(super) struct Budget {
     pub(super) ais: usize,
     pub(super) effect_pixels: u64,
     pub(super) audio_bytes: usize,
+    pub(super) vfx_pixels: u64,
+    pub(super) tileset_pixels: u64,
 }
 
 impl Default for Budget {
@@ -86,12 +91,14 @@ impl Default for Budget {
 }
 
 impl Budget {
-    /// Strict active-match / room transfer budget (64 MiB, 512 entries, 16M px, 32 MiB audio).
+    /// Strict active-match / room transfer budget (64 MiB, 512 entries, 16M px, 32 MiB audio, 4M VFX px, 8M tileset px).
     pub(super) fn active() -> Self {
         Self {
             archive_limits: archive::Limits::ACTIVE,
             effect_pixel_limit: MAX_EFFECT_PIXELS,
             audio_byte_limit: mod_audio::MAX_AUDIO_BYTES,
+            vfx_pixel_limit: mod_vfx::MAX_VFX_PIXELS,
+            tileset_pixel_limit: mod_tileset::MAX_TILESET_PIXELS,
             check_rules_aggregate: true,
             zip: archive::Usage::default(),
             lua: super::linking::Usage::default(),
@@ -102,15 +109,19 @@ impl Budget {
             ais: 0,
             effect_pixels: 0,
             audio_bytes: 0,
+            vfx_pixels: 0,
+            tileset_pixels: 0,
         }
     }
 
-    /// Wider local installed library budget (256 MiB, 2048 entries, 64M px, 128 MiB audio).
+    /// Wider local installed library budget (256 MiB, 2048 entries, 64M px, 128 MiB audio, 16M VFX px, 32M tileset px).
     pub(super) fn local() -> Self {
         Self {
             archive_limits: archive::Limits::LOCAL,
             effect_pixel_limit: LOCAL_MAX_EFFECT_PIXELS,
             audio_byte_limit: LOCAL_MAX_AUDIO_BYTES,
+            vfx_pixel_limit: mod_vfx::LOCAL_MAX_VFX_PIXELS,
+            tileset_pixel_limit: mod_tileset::LOCAL_MAX_TILESET_PIXELS,
             check_rules_aggregate: false,
             zip: archive::Usage::default(),
             lua: super::linking::Usage::default(),
@@ -121,6 +132,8 @@ impl Budget {
             ais: 0,
             effect_pixels: 0,
             audio_bytes: 0,
+            vfx_pixels: 0,
+            tileset_pixels: 0,
         }
     }
 
@@ -149,6 +162,22 @@ impl Budget {
             return Err(format!("combined mod audio exceeds {mib} MiB budget"));
         }
         self.audio_bytes = total_audio;
+        let total_vfx = self.vfx_pixels.saturating_add(package.unique_vfx_pixels());
+        if total_vfx > self.vfx_pixel_limit {
+            let m = self.vfx_pixel_limit / (1024 * 1024);
+            return Err(format!("combined VFX textures exceed {m}M pixel budget"));
+        }
+        self.vfx_pixels = total_vfx;
+        let total_tilesets = self
+            .tileset_pixels
+            .saturating_add(package.unique_tileset_pixels());
+        if total_tilesets > self.tileset_pixel_limit {
+            let m = self.tileset_pixel_limit / (1024 * 1024);
+            return Err(format!(
+                "combined tileset textures exceed {m}M pixel budget"
+            ));
+        }
+        self.tileset_pixels = total_tilesets;
         if self.check_rules_aggregate {
             package.charge_rules(&mut self.rules)?;
         }
@@ -604,6 +633,14 @@ impl ModLibrary {
         }
     }
 
+    /// Whether every entry in this library (including disabled rows) is a
+    /// client-only cosmetic package with no gameplay fields.
+    pub fn all_local_cosmetic_only(&self) -> bool {
+        self.entries
+            .iter()
+            .all(|e| e.package.is_local_cosmetic_only())
+    }
+
     pub(in crate::game) fn active(&self) -> impl Iterator<Item = &Arc<ModPackage>> {
         self.entries
             .iter()
@@ -880,16 +917,19 @@ fn ordering_edges(packages: &[Arc<ModPackage>], i: usize) -> Vec<(&str, usize)> 
     edges
 }
 
-/// Stable Kahn's topological sort over `packages` using all declared ordering edges.
-fn dependency_order(packages: &[Arc<ModPackage>]) -> Result<Option<Vec<usize>>, String> {
-    let n = packages.len();
-    if n <= 1 {
-        return Ok(None);
+/// Stable Kahn's topological sort over a subset of `packages` (identified by
+/// `subset` indices) using all ordering edges internal to
+/// that subset.
+fn kahn_subset(packages: &[Arc<ModPackage>], subset: &[usize]) -> Result<Vec<usize>, String> {
+    let m = subset.len();
+    if m <= 1 {
+        return Ok(subset.to_vec());
     }
-    let mut adj = vec![Vec::<usize>::new(); n];
-    let mut in_degree = vec![0usize; n];
+    let sub_pkgs: Vec<Arc<ModPackage>> = subset.iter().map(|&idx| packages[idx].clone()).collect();
+    let mut adj = vec![Vec::<usize>::new(); m];
+    let mut in_degree = vec![0usize; m];
     for (i, degree) in in_degree.iter_mut().enumerate() {
-        for (_, u) in ordering_edges(packages, i) {
+        for (_, u) in ordering_edges(&sub_pkgs, i) {
             if !adj[u].contains(&i) {
                 adj[u].push(i);
                 *degree += 1;
@@ -902,9 +942,9 @@ fn dependency_order(packages: &[Arc<ModPackage>]) -> Result<Option<Vec<usize>>, 
             ready.push(Reverse(i));
         }
     }
-    let mut order = Vec::with_capacity(n);
+    let mut local_order = Vec::with_capacity(m);
     while let Some(Reverse(u)) = ready.pop() {
-        order.push(u);
+        local_order.push(u);
         for &v in &adj[u] {
             in_degree[v] -= 1;
             if in_degree[v] == 0 {
@@ -912,12 +952,10 @@ fn dependency_order(packages: &[Arc<ModPackage>]) -> Result<Option<Vec<usize>>, 
             }
         }
     }
-    if order.len() != n {
-        // Peel downstream dependents (out_degree == 0 in the remaining subgraph)
-        // so the diagnostic only lists actual cycle members.
+    if local_order.len() != m {
         let mut in_cycle: Vec<bool> = in_degree.iter().map(|&deg| deg > 0).collect();
-        let mut out_degree = vec![0usize; n];
-        let mut rev = vec![Vec::<usize>::new(); n];
+        let mut out_degree = vec![0usize; m];
+        let mut rev = vec![Vec::<usize>::new(); m];
         for (u, edges) in adj.iter().enumerate() {
             if !in_cycle[u] {
                 continue;
@@ -929,7 +967,7 @@ fn dependency_order(packages: &[Arc<ModPackage>]) -> Result<Option<Vec<usize>>, 
                 }
             }
         }
-        let mut sinks: Vec<usize> = (0..n)
+        let mut sinks: Vec<usize> = (0..m)
             .filter(|&i| in_cycle[i] && out_degree[i] == 0)
             .collect();
         while let Some(v) = sinks.pop() {
@@ -943,7 +981,7 @@ fn dependency_order(packages: &[Arc<ModPackage>]) -> Result<Option<Vec<usize>>, 
                 }
             }
         }
-        let cycle: Vec<&str> = packages
+        let cycle: Vec<&str> = sub_pkgs
             .iter()
             .enumerate()
             .filter_map(|(i, p)| in_cycle[i].then_some(p.name()))
@@ -953,6 +991,33 @@ fn dependency_order(packages: &[Arc<ModPackage>]) -> Result<Option<Vec<usize>>, 
             cycle.join(", ")
         ));
     }
+    Ok(local_order.into_iter().map(|li| subset[li]).collect())
+}
+
+/// Partition-first stable Kahn's topological sort: shared-eligible packages are
+/// ordered strictly using edges among shared-eligible packages (so toggling a
+/// local cosmetic never reorders shared rules), followed by client-only
+/// cosmetic packages ordered separately after them.
+fn dependency_order(packages: &[Arc<ModPackage>]) -> Result<Option<Vec<usize>>, String> {
+    let n = packages.len();
+    if n <= 1 {
+        return Ok(None);
+    }
+    let shared: Vec<usize> = packages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| p.is_shared_eligible().then_some(i))
+        .collect();
+    let cosmetics: Vec<usize> = packages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| p.is_local_cosmetic_only().then_some(i))
+        .collect();
+
+    let mut order = Vec::with_capacity(n);
+    order.extend(kahn_subset(packages, &shared)?);
+    order.extend(kahn_subset(packages, &cosmetics)?);
+
     if order.iter().enumerate().all(|(pos, &idx)| pos == idx) {
         Ok(None)
     } else {
@@ -977,6 +1042,13 @@ pub struct ModSet {
     pub(in crate::game) art: ArtLayers,
     pub(in crate::game) strings: Option<strings::ModStrings>,
     pub(in crate::game) audio: Option<mod_audio::ModAudio>,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(in crate::game) vfx: Option<Arc<mod_vfx::ModVfx>>,
+    pub(in crate::game) tilesets: Option<Arc<mod_tileset::ModTilesets>>,
+    // One binding list per package in this selection. Imported sheets
+    // share provider pixels but take their place in the consumer's layer.
+    effect_layers: Vec<super::linking::Effects>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(in crate::game) effects: ModEffects,
 }
 
@@ -1087,6 +1159,42 @@ impl ModSet {
         self.art.provider_summary()
     }
 
+    /// Composed presentation-only VFX set across enabled packages, if any.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn vfx(&self) -> Option<&Arc<mod_vfx::ModVfx>> {
+        self.vfx.as_ref()
+    }
+
+    /// Composed presentation-only tilesets & biomes across enabled packages, if any.
+    pub(crate) fn tilesets(&self) -> Option<&Arc<mod_tileset::ModTilesets>> {
+        self.tilesets.as_ref()
+    }
+
+    /// Ordered client-only cosmetic packages enabled in this set.
+    pub(crate) fn local_cosmetics(&self) -> Vec<Arc<ModPackage>> {
+        self.packages
+            .iter()
+            .filter(|p| p.is_local_cosmetic_only())
+            .cloned()
+            .collect()
+    }
+
+    /// Compose a new [`ModSet`] containing ONLY the shared-eligible packages
+    /// from `self` in their existing order. Returns `Ok(None)` when all enabled
+    /// packages are client-only cosmetics.
+    pub fn compose_shared(&self) -> Result<Option<Arc<ModSet>>, String> {
+        let shared: Vec<Arc<ModPackage>> = self
+            .packages
+            .iter()
+            .filter(|p| p.is_shared_eligible())
+            .cloned()
+            .collect();
+        if shared.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(Self::compose_with_disabled(shared, &[])?)))
+    }
+
     /// Check that every enabled mod in this set targets the mounted base installation.
     pub fn check_target(&self, pack: Pack) -> Result<(), String> {
         let active = match pack {
@@ -1110,26 +1218,64 @@ impl ModSet {
         packages: &[Arc<ModPackage>],
         disabled: &[&Arc<ModPackage>],
     ) -> Result<(), String> {
-        // 1. Check that all required mods are present and enabled.
+        let shared_pkgs: Vec<Arc<ModPackage>> = packages
+            .iter()
+            .filter(|p| p.is_shared_eligible())
+            .cloned()
+            .collect();
+        let disabled_shared: Vec<&Arc<ModPackage>> = disabled
+            .iter()
+            .copied()
+            .filter(|p| p.is_shared_eligible())
+            .collect();
+
+        // 1. Partition-first `requires` validation:
+        //    - Shared-eligible mods MUST resolve `requires` strictly within shared-eligible mods.
+        //    - Local cosmetic mods may require either shared or local cosmetic mods.
         for (i, package) in packages.iter().enumerate() {
-            for dep in package.requires() {
-                if providers_excluding(packages, dep, Some(i)).is_empty() {
-                    if has_disabled_provider(disabled, dep) {
-                        return Err(format!(
-                            "{} requires '{dep}' (currently off).",
-                            package.name
-                        ));
+            if package.is_shared_eligible() {
+                for dep in package.requires() {
+                    let shared_providers = providers_excluding(
+                        &shared_pkgs,
+                        dep,
+                        shared_pkgs.iter().position(|p| Arc::ptr_eq(p, package)),
+                    );
+                    if shared_providers.is_empty() {
+                        if !providers_excluding(packages, dep, Some(i)).is_empty() {
+                            return Err(format!(
+                                "{} requires '{dep}', which is a client-only cosmetic mod and cannot be required by a shared mod.",
+                                package.name
+                            ));
+                        }
+                        if has_disabled_provider(&disabled_shared, dep) {
+                            return Err(format!(
+                                "{} requires '{dep}' (currently off).",
+                                package.name
+                            ));
+                        }
+                        return Err(format!("{} requires '{dep}'.", package.name));
                     }
-                    return Err(format!("{} requires '{dep}'.", package.name));
+                }
+            } else {
+                for dep in package.requires() {
+                    if providers_excluding(packages, dep, Some(i)).is_empty() {
+                        if has_disabled_provider(disabled, dep) {
+                            return Err(format!(
+                                "{} requires '{dep}' (currently off).",
+                                package.name
+                            ));
+                        }
+                        return Err(format!("{} requires '{dep}'.", package.name));
+                    }
                 }
             }
         }
-        for package in packages {
+        for package in &shared_pkgs {
             for dep in &package.metadata.dependencies {
                 let id = dep.id.as_str();
-                let mut candidates = packages.iter().filter(|p| p.id() == Some(id));
+                let mut candidates = shared_pkgs.iter().filter(|p| p.id() == Some(id));
                 let Some(provider) = candidates.next() else {
-                    let hint = if disabled.iter().any(|p| p.id() == Some(id)) {
+                    let hint = if disabled_shared.iter().any(|p| p.id() == Some(id)) {
                         " (currently off)"
                     } else {
                         ""
@@ -1171,12 +1317,23 @@ impl ModSet {
                 }
             }
         }
-        // 3. Check load order for libraries, requirements and soft hints.
+        // Shared dependencies and ordering cannot be satisfied or
+        // shadowed by cosmetics. Optional cosmetics may require either.
         let mut out_of_order = None;
+        for (i, package) in shared_pkgs.iter().enumerate() {
+            for (dep, j) in ordering_edges(&shared_pkgs, i) {
+                if j > i {
+                    out_of_order.get_or_insert((package.name(), shared_pkgs[j].name(), dep));
+                }
+            }
+        }
         for (i, package) in packages.iter().enumerate() {
-            for (dep, dep_idx) in ordering_edges(packages, i) {
-                if dep_idx > i {
-                    out_of_order.get_or_insert((package.name(), packages[dep_idx].name(), dep));
+            if package.is_shared_eligible() {
+                continue;
+            }
+            for (dep, j) in ordering_edges(packages, i) {
+                if j > i {
+                    out_of_order.get_or_insert((package.name(), packages[j].name(), dep));
                 }
             }
         }
@@ -1191,7 +1348,7 @@ impl ModSet {
         // With providers first, propagate the intersection of supported games
         // through required edges, including through an unrestricted intermediate.
         let mut targets = Vec::<(u8, bool)>::new();
-        for (i, p) in packages.iter().enumerate() {
+        for (i, p) in shared_pkgs.iter().enumerate() {
             let mut games = match p.target_game() {
                 super::TargetGame::Any => 3,
                 super::TargetGame::Free => 1,
@@ -1203,7 +1360,7 @@ impl ModSet {
                 .iter()
                 .chain(p.metadata.dependencies.iter().map(|d| &d.id))
             {
-                for j in providers_excluding(packages, id, Some(i)) {
+                for j in providers_excluding(&shared_pkgs, id, Some(i)) {
                     games &= targets[j].0;
                     linked |= targets[j].1;
                 }
@@ -1229,6 +1386,8 @@ impl ModSet {
         let mut active_zip = archive::Usage::default();
         let mut active_effect_pixels = 0u64;
         let mut active_audio_bytes = 0usize;
+        let mut active_vfx_pixels = 0u64;
+        let mut active_tileset_pixels = 0u64;
         for package in &packages {
             active_zip.add_active(package.usage)?;
             active_effect_pixels =
@@ -1246,6 +1405,21 @@ impl ModSet {
                     package.name
                 ));
             }
+            active_vfx_pixels = active_vfx_pixels.saturating_add(package.unique_vfx_pixels());
+            if active_vfx_pixels > mod_vfx::MAX_VFX_PIXELS {
+                return Err(format!(
+                    "{} brings enabled VFX textures above the 4M pixel budget. Disable a mod.",
+                    package.name
+                ));
+            }
+            active_tileset_pixels =
+                active_tileset_pixels.saturating_add(package.unique_tileset_pixels());
+            if active_tileset_pixels > mod_tileset::MAX_TILESET_PIXELS {
+                return Err(format!(
+                    "{} brings enabled tileset textures above the 8M pixel budget. Disable a mod.",
+                    package.name
+                ));
+            }
         }
         Self::check_relations(&packages, disabled)?;
         let resolved = super::linking::resolve(&packages)?;
@@ -1254,6 +1428,14 @@ impl ModSet {
         let mut first_script = std::collections::BTreeMap::new();
         let mut layouts = layout::Budget::default();
         let mut overrides = Vec::new();
+        if packages
+            .windows(2)
+            .any(|pair| pair[0].is_local_cosmetic_only() && pair[1].is_shared_eligible())
+        {
+            overrides.push(
+                "The checker and override notices use list order. Matches load shared mods first. Move client-only cosmetics to the end or use Auto-sort.".into(),
+            );
+        }
         let mut ai = None;
         let mut art_layers = Vec::new();
         let mut mod_strings: Option<strings::ModStrings> = None;
@@ -1375,7 +1557,28 @@ impl ModSet {
                 }
             }
         }
+        #[cfg(all(test, not(target_arch = "wasm32")))]
         effects.assign_ids();
+        let vfx_layers: Vec<(ProviderId, &mod_vfx::VfxLayer)> = packages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.vfx.as_deref().map(|v| (ProviderId::Package(i), v)))
+            .collect();
+        let vfx = if vfx_layers.is_empty() {
+            None
+        } else {
+            Some(Arc::new(mod_vfx::ModVfx::merge(&vfx_layers)?))
+        };
+        let tileset_layers: Vec<(ProviderId, &mod_tileset::TilesetLayer)> = packages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.tilesets.as_deref().map(|t| (ProviderId::Package(i), t)))
+            .collect();
+        let tilesets = if tileset_layers.is_empty() {
+            None
+        } else {
+            Some(Arc::new(mod_tileset::ModTilesets::merge(&tileset_layers)?))
+        };
         let art = ArtLayers::from_layers(art_layers);
         let maps = resolve_named_overrides(
             &packages,
@@ -1418,9 +1621,392 @@ impl ModSet {
             art,
             strings: mod_strings,
             audio: composed_audio,
+            vfx,
+            tilesets,
+            effect_layers: resolved.into_iter().map(|r| r.effects).collect(),
+            #[cfg(all(test, not(target_arch = "wasm32")))]
             effects,
         })
     }
+}
+
+/// Updated cumulative presentation state from admitting one local cosmetic candidate.
+type LocalCosmeticTrial = (
+    archive::Usage,
+    u64,
+    usize,
+    usize,
+    Option<strings::ModStrings>,
+    Option<mod_audio::ModAudio>,
+);
+
+/// Build ONE deduplicated ordered provider list and incrementally trial-charge
+/// optional client-only local cosmetics on top of authoritative `shared` match
+/// packages without ever mutating or failing the required shared match.
+///
+/// In `check_mode`, uses the exact ordered explicit `Selection` (`shared.packages`)
+/// directly, omitting ambient local cosmetic candidates.
+pub(crate) fn layer_presentation_content(
+    shared: Option<&ModSet>,
+    local_cosmetics: &[Arc<ModPackage>],
+    target: Pack,
+    vfx_quality: crate::settings::VfxQuality,
+    check_mode: bool,
+) -> (PresentationContent, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut admitted: Vec<Arc<ModPackage>> = shared.map(|s| s.packages.clone()).unwrap_or_default();
+    let layers = shared.map_or(&[][..], |s| s.effect_layers.as_slice());
+
+    if !check_mode && !local_cosmetics.is_empty() {
+        let mut trial_zip = archive::Usage::default();
+        let mut trial_effect_pixels = 0u64;
+        let mut trial_effect_count = 0usize;
+        let mut trial_audio_bytes = 0usize;
+        let mut trial_strings: Option<strings::ModStrings> = None;
+        let mut trial_audio: Option<mod_audio::ModAudio> = None;
+        let mut trial_vfx_layers: Vec<(ProviderId, Arc<mod_vfx::VfxLayer>)> = Vec::new();
+        let mut trial_tileset_layers: Vec<(ProviderId, Arc<mod_tileset::TilesetLayer>)> =
+            Vec::new();
+
+        for (idx, p) in admitted.iter().enumerate() {
+            let _ = trial_zip.add_active(p.usage);
+            trial_effect_pixels = trial_effect_pixels.saturating_add(p.unique_effect_pixels());
+            trial_effect_count += layers[idx].len();
+            trial_audio_bytes = trial_audio_bytes.saturating_add(p.unique_audio_bytes());
+            if let Some(s) = &p.strings {
+                match &mut trial_strings {
+                    Some(existing) => existing.merge_from(s),
+                    None => trial_strings = Some(s.clone()),
+                }
+            }
+            if let Some(a) = &p.audio {
+                match &mut trial_audio {
+                    Some(existing) => existing.merge_from(a),
+                    None => trial_audio = Some(a.clone()),
+                }
+            }
+            if let Some(v) = &p.vfx {
+                trial_vfx_layers.push((ProviderId::Package(idx), v.clone()));
+            }
+            if let Some(t) = &p.tilesets {
+                trial_tileset_layers.push((ProviderId::Package(idx), t.clone()));
+            }
+        }
+
+        for candidate in local_cosmetics {
+            if !candidate.is_local_cosmetic_only() {
+                continue;
+            }
+            if admitted.iter().any(|p| {
+                Arc::ptr_eq(p, candidate)
+                    || (p.file == candidate.file && p.archive == candidate.archive)
+            }) {
+                continue;
+            }
+
+            let trial_result: Result<LocalCosmeticTrial, String> = (|| {
+                // 1. Package count & aggregate archive usage (MAX_MODS = 8, Limits::ACTIVE).
+                if admitted.len() + 1 > MAX_MODS {
+                    return Err(format!(
+                        "{}: skipped local cosmetic (active mod limit of {MAX_MODS} reached).",
+                        candidate.name
+                    ));
+                }
+                let mut next_zip = trial_zip;
+                next_zip
+                    .add_active(candidate.usage)
+                    .map_err(|why| format!("{}: skipped local cosmetic ({why})", candidate.name))?;
+
+                // 2. Target game compatibility.
+                if !candidate.target_game().matches(target) {
+                    return Err(format!(
+                        "{}: skipped local cosmetic (targets {}).",
+                        candidate.name,
+                        candidate.target_game().label()
+                    ));
+                }
+
+                // 3. Name & effective-ID uniqueness.
+                if admitted
+                    .iter()
+                    .any(|p| p.name.eq_ignore_ascii_case(&candidate.name))
+                {
+                    return Err(format!(
+                        "{}: skipped local cosmetic (name collides with active mod).",
+                        candidate.name
+                    ));
+                }
+                let cand_id = candidate.effective_id();
+                if !cand_id.is_empty()
+                    && admitted.iter().any(|p| {
+                        let pid = p.effective_id();
+                        !pid.is_empty()
+                            && (candidate.id().is_some() || p.id().is_some())
+                            && pid.eq_ignore_ascii_case(cand_id)
+                    })
+                {
+                    return Err(format!(
+                        "{}: skipped local cosmetic (id '{cand_id}' collides with active mod).",
+                        candidate.name
+                    ));
+                }
+
+                // 4. Relations: requires in admitted, bidirectional conflicts clear.
+                for dep in candidate.requires() {
+                    if providers_excluding(&admitted, dep, None).is_empty() {
+                        return Err(format!(
+                            "{}: skipped local cosmetic (requires '{dep}').",
+                            candidate.name
+                        ));
+                    }
+                }
+                for conflict in candidate.conflicts() {
+                    if let Some(other) = providers_excluding(&admitted, conflict, None)
+                        .into_iter()
+                        .next()
+                    {
+                        return Err(format!(
+                            "{}: skipped local cosmetic (conflicts with '{}').",
+                            candidate.name, admitted[other].name
+                        ));
+                    }
+                }
+                for existing in &admitted {
+                    for conflict in existing.conflicts() {
+                        let matched = candidate
+                            .id()
+                            .is_some_and(|id| id.eq_ignore_ascii_case(conflict))
+                            || (candidate.id().is_none()
+                                && !cand_id.is_empty()
+                                && cand_id.eq_ignore_ascii_case(conflict));
+                        if matched {
+                            return Err(format!(
+                                "{}: skipped local cosmetic (conflicts with '{}').",
+                                candidate.name, existing.name
+                            ));
+                        }
+                    }
+                }
+
+                // 5. Legacy effect pixel & count caps.
+                let next_effect_pixels =
+                    trial_effect_pixels.saturating_add(candidate.unique_effect_pixels());
+                if next_effect_pixels > MAX_EFFECT_PIXELS {
+                    return Err(format!(
+                        "{}: skipped local cosmetic (combined effect sheets exceed 16M pixel budget).",
+                        candidate.name
+                    ));
+                }
+                let next_effect_count = trial_effect_count + candidate.effect_count();
+                if next_effect_count > MAX_EFFECTS {
+                    return Err(format!(
+                        "{}: skipped local cosmetic (combined effects exceed {MAX_EFFECTS}).",
+                        candidate.name
+                    ));
+                }
+
+                // 6. Combined audio bytes & entry limits.
+                let next_audio_bytes =
+                    trial_audio_bytes.saturating_add(candidate.unique_audio_bytes());
+                if next_audio_bytes > mod_audio::MAX_AUDIO_BYTES {
+                    return Err(format!(
+                        "{}: skipped local cosmetic (combined audio exceeds 32 MiB budget).",
+                        candidate.name
+                    ));
+                }
+                let next_audio = if let Some(a) = &candidate.audio {
+                    let mut merged = trial_audio.clone().unwrap_or_default();
+                    merged.merge_from(a);
+                    merged
+                        .check_combined_limits(&candidate.name)
+                        .map_err(|why| {
+                            format!("{}: skipped local cosmetic ({why})", candidate.name)
+                        })?;
+                    Some(merged)
+                } else {
+                    trial_audio.clone()
+                };
+
+                // 7. Combined string entries.
+                let next_strings = if let Some(s) = &candidate.strings {
+                    let mut merged = trial_strings.clone().unwrap_or_default();
+                    merged.merge_from(s);
+                    if merged.len() > strings::MAX_COMBINED_ENTRIES {
+                        return Err(format!(
+                            "{}: skipped local cosmetic (combined strings exceed {}).",
+                            candidate.name,
+                            strings::MAX_COMBINED_ENTRIES
+                        ));
+                    }
+                    Some(merged)
+                } else {
+                    trial_strings.clone()
+                };
+
+                // 8. Combined VFX caps & pixel budget.
+                if let Some(v) = &candidate.vfx {
+                    let mut refs: Vec<(ProviderId, &mod_vfx::VfxLayer)> = trial_vfx_layers
+                        .iter()
+                        .map(|(p, l)| (*p, l.as_ref()))
+                        .collect();
+                    refs.push((ProviderId::Package(admitted.len()), v.as_ref()));
+                    mod_vfx::ModVfx::merge(&refs).map_err(|why| {
+                        format!("{}: skipped local cosmetic ({why})", candidate.name)
+                    })?;
+                }
+
+                // 9. Combined tileset caps & pixel budget.
+                if let Some(t) = &candidate.tilesets {
+                    let mut refs: Vec<(ProviderId, &mod_tileset::TilesetLayer)> =
+                        trial_tileset_layers
+                            .iter()
+                            .map(|(p, l)| (*p, l.as_ref()))
+                            .collect();
+                    refs.push((ProviderId::Package(admitted.len()), t.as_ref()));
+                    mod_tileset::ModTilesets::merge(&refs).map_err(|why| {
+                        format!("{}: skipped local cosmetic ({why})", candidate.name)
+                    })?;
+                }
+
+                Ok((
+                    next_zip,
+                    next_effect_pixels,
+                    next_effect_count,
+                    next_audio_bytes,
+                    next_strings,
+                    next_audio,
+                ))
+            })();
+
+            match trial_result {
+                Ok((
+                    next_zip,
+                    next_effect_pixels,
+                    next_effect_count,
+                    next_audio_bytes,
+                    next_strings,
+                    next_audio,
+                )) => {
+                    let new_idx = admitted.len();
+                    if let Some(v) = &candidate.vfx {
+                        trial_vfx_layers.push((ProviderId::Package(new_idx), v.clone()));
+                    }
+                    if let Some(t) = &candidate.tilesets {
+                        trial_tileset_layers.push((ProviderId::Package(new_idx), t.clone()));
+                    }
+                    trial_zip = next_zip;
+                    trial_effect_pixels = next_effect_pixels;
+                    trial_effect_count = next_effect_count;
+                    trial_audio_bytes = next_audio_bytes;
+                    trial_strings = next_strings;
+                    trial_audio = next_audio;
+                    admitted.push(candidate.clone());
+                }
+                Err(warn) => warnings.push(warn),
+            }
+        }
+    }
+
+    // Build presentation layers ONCE across the finalized `admitted` provider list.
+    let mut art_layers = Vec::new();
+    let mut legacy_effects = ModEffects::default();
+    let mut composed_strings: Option<strings::ModStrings> = None;
+    let mut composed_audio: Option<mod_audio::ModAudio> = None;
+    let mut vfx_layers: Vec<(ProviderId, &mod_vfx::VfxLayer)> = Vec::new();
+    let mut tileset_layers: Vec<(ProviderId, &mod_tileset::TilesetLayer)> = Vec::new();
+
+    for (idx, package) in admitted.iter().enumerate() {
+        let provider = ProviderId::Package(idx);
+        if let Some(bundle) = &package.art {
+            art_layers.push((package.name.clone(), bundle.clone()));
+        }
+        if let Some(s) = &package.strings {
+            match &mut composed_strings {
+                Some(existing) => existing.merge_from(s),
+                None => composed_strings = Some(s.clone()),
+            }
+        }
+        if let Some(a) = &package.audio {
+            match &mut composed_audio {
+                Some(existing) => existing.merge_from(a),
+                None => composed_audio = Some(a.clone()),
+            }
+        }
+        let bindings = if let Some(layer) = layers.get(idx) {
+            layer
+        } else {
+            // Only extra local cosmetics are admitted after the resolved
+            // prefix. These cannot import assets from another package.
+            if let Some(sheet) = &package.vehicle_destroyed {
+                legacy_effects.vehicle_destroyed = Some(sheet.clone());
+            }
+            &package.effects
+        };
+        for (trigger, sheet) in bindings {
+            match trigger {
+                EffectTrigger::VehicleDestroyed => {
+                    legacy_effects.vehicle_destroyed = Some(sheet.clone());
+                }
+                EffectTrigger::UnitDestroyed(target) => {
+                    legacy_effects
+                        .destroyed_by_type
+                        .insert(target.clone(), sheet.clone());
+                }
+                EffectTrigger::Anim(target) => {
+                    legacy_effects.anims.insert(target.clone(), sheet.clone());
+                }
+            }
+        }
+        if let Some(v) = &package.vfx {
+            vfx_layers.push((provider, v.as_ref()));
+        }
+        if let Some(t) = &package.tilesets {
+            tileset_layers.push((provider, t.as_ref()));
+        }
+    }
+    legacy_effects.assign_ids();
+    let art = ArtLayers::from_layers(art_layers);
+    let art_summary = art.provider_summary();
+    let vfx = if vfx_layers.is_empty() {
+        None
+    } else {
+        match mod_vfx::ModVfx::merge(&vfx_layers) {
+            Ok(v) => Some(Arc::new(v)),
+            Err(why) => {
+                warnings.push(why);
+                None
+            }
+        }
+    };
+    let tilesets = if tileset_layers.is_empty() {
+        None
+    } else {
+        match mod_tileset::ModTilesets::merge(&tileset_layers) {
+            Ok(t) => Some(Arc::new(t)),
+            Err(why) => {
+                warnings.push(why);
+                None
+            }
+        }
+    };
+
+    (
+        PresentationContent {
+            art,
+            art_summary,
+            vfx,
+            tilesets,
+            selected_biome: None,
+            map_label: None,
+            decline_ambiguous_biome: false,
+            legacy_effects,
+            strings: composed_strings.map(Arc::new),
+            audio: composed_audio.map(Arc::new),
+            vfx_quality,
+            check_mode,
+        },
+        warnings,
+    )
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

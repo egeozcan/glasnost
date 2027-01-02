@@ -10,6 +10,8 @@
 //! packed (`install::MapInfo`), so hundreds of maps hold no pictures.
 
 use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use glasnost_ui::draw::{DrawList, colour};
 use glasnost_ui::font;
@@ -59,31 +61,69 @@ pub(super) struct Decoded {
     pub(super) rgba: Vec<u8>,
 }
 
+/// Cache key separating decoded & uploaded previews by map slot, active biome
+/// fingerprint, and draft sequence counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreviewKey {
+    at: usize,
+    biome_fp: Option<u64>,
+    draft_seq: u64,
+}
+
+fn normalize_theater_id(label: &str) -> String {
+    label
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn biome_fingerprint(b: &crate::game::mod_tileset::Biome) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b.provider.hash(&mut h);
+    b.id.as_str().hash(&mut h);
+    for v in b.ambiance.ambient_tint {
+        v.to_bits().hash(&mut h);
+    }
+    b.ambiance.ambient_level.to_bits().hash(&mut h);
+    for v in b.ambiance.ground_tint {
+        v.to_bits().hash(&mut h);
+    }
+    b.ambiance.fog_color.hash(&mut h);
+    b.ambiance.fog_strength.to_bits().hash(&mut h);
+    b.ambiance.palette_saturation.to_bits().hash(&mut h);
+    for (role, rgb) in &b.ambiance.minimap_colors {
+        role.hash(&mut h);
+        rgb.hash(&mut h);
+    }
+    h.finish()
+}
+
 /// The decoded previews kept, and the one uploaded.
 #[derive(Default)]
 pub(super) struct Previews {
-    /// `(map index, preview)`, the most recently used last.
-    kept: VecDeque<(usize, Decoded)>,
+    /// `(key, preview)`, the most recently used last.
+    kept: VecDeque<(PreviewKey, Decoded)>,
     /// The map whose preview is uploaded as [`PREVIEW_IMAGE`].
-    uploaded: Option<usize>,
+    uploaded: Option<PreviewKey>,
 }
 
 impl Previews {
-    fn get(&self, at: usize) -> Option<&Decoded> {
-        self.kept.iter().find(|(i, _)| *i == at).map(|(_, d)| d)
+    fn get(&self, key: PreviewKey) -> Option<&Decoded> {
+        self.kept.iter().find(|(k, _)| *k == key).map(|(_, d)| d)
     }
 
-    fn insert(&mut self, at: usize, d: Decoded) {
-        self.kept.retain(|(i, _)| *i != at);
+    fn insert(&mut self, key: PreviewKey, d: Decoded) {
+        self.kept.retain(|(k, _)| *k != key);
         while self.kept.len() >= KEPT {
             self.kept.pop_front();
         }
-        self.kept.push_back((at, d));
+        self.kept.push_back((key, d));
     }
 
     pub(super) fn forget(&mut self, at: usize) {
-        self.kept.retain(|(i, _)| *i != at);
-        if self.uploaded == Some(at) {
+        self.kept.retain(|(k, _)| k.at != at);
+        if self.uploaded.is_some_and(|k| k.at == at) {
             self.forget_upload();
         }
     }
@@ -97,6 +137,11 @@ impl Previews {
     #[cfg(test)]
     pub(super) fn kept(&self) -> usize {
         self.kept.len()
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn decoded(&self, at: usize) -> &Decoded {
+        &self.kept.iter().rev().find(|(k, _)| k.at == at).unwrap().1
     }
 }
 
@@ -301,6 +346,71 @@ impl Client {
         self.ui_scale().rect(Rect::new(0, 0, 1, row_h)).h.max(1)
     }
 
+    fn preview_biome(
+        &self,
+        i: &Install,
+        at: usize,
+    ) -> Option<Arc<crate::game::mod_tileset::Biome>> {
+        let tilesets = self.active_tilesets()?;
+        if at == DRAFT {
+            let draft = self.generation.draft.as_ref()?;
+            let theater = normalize_theater_id(&draft.map.info.facts.theater);
+            let label = crate::game::recording::map_label(draft.map.entry.label.clone());
+            let (resolved, _) = tilesets.resolve_biome(
+                draft.map.biome.as_ref(),
+                Some(&label),
+                &draft.map.hash,
+                &theater,
+                false,
+                None,
+            );
+            return resolved.map(|(b, _)| b);
+        }
+        if at >= i.maps.len() {
+            let local = self.generation.local(at - i.maps.len())?;
+            let theater = normalize_theater_id(&local.info.facts.theater);
+            let label = crate::game::recording::map_label(local.entry.label.clone());
+            let (resolved, _) = tilesets.resolve_biome(
+                local.biome.as_ref(),
+                Some(&label),
+                &local.hash,
+                &theater,
+                false,
+                None,
+            );
+            return resolved.map(|(b, _)| b);
+        }
+        let (_, entry) = i.maps.get(at)?;
+        let hash = i.map_hashes.get(at)?;
+        let info = i.map_info.get(at)?;
+        let theater = normalize_theater_id(&info.facts.theater);
+        let label = crate::game::recording::map_label(entry.label.clone());
+        let (resolved, _) = tilesets.resolve_biome(None, Some(&label), hash, &theater, false, None);
+        resolved.map(|(b, _)| b)
+    }
+
+    fn preview_key(
+        &self,
+        i: &Install,
+        at: usize,
+    ) -> (PreviewKey, Option<Arc<crate::game::mod_tileset::Biome>>) {
+        let biome = self.preview_biome(i, at);
+        let biome_fp = biome.as_deref().map(biome_fingerprint);
+        let draft_seq = if at == DRAFT {
+            self.generation.draft_seq
+        } else {
+            0
+        };
+        (
+            PreviewKey {
+                at,
+                biome_fp,
+                draft_seq,
+            },
+            biome,
+        )
+    }
+
     /// Decodes the chosen map's preview when it is not kept yet (at most
     /// one per update, outside the frame).
     pub(super) fn decode_preview(&mut self) {
@@ -311,16 +421,34 @@ impl Client {
             return;
         };
         let (at, info) = preview_info(i, &self.generation, s.map);
-        if self.previews.get(at).is_some() {
+        let (key, biome) = self.preview_key(i, at);
+        if self.previews.get(key).is_some() {
             return;
         }
         let Some(src) = info.and_then(|m| m.preview.as_ref()) else {
             return;
         };
         // spec: S-0009 claim 24 and S-0012 claim 8 (the preview's pixels, read row by row from its expanded block; a short stream leaves the rest black)
-        let p = src.decode();
-        let d = preview_rgba(&p);
-        self.previews.insert(at, d);
+        let mut p = src.decode();
+        let generated = if at == DRAFT {
+            self.generation.draft.as_ref()
+        } else if at == i.maps.len() + self.generation.maps.len() {
+            self.generation.selected.as_ref()
+        } else {
+            None
+        };
+        if let (Some(preview), Some(biome)) = (generated, biome.as_deref()) {
+            crate::mapview::tileset_apply::remap_generated_preview(
+                &mut p.rgb,
+                &preview.roles,
+                biome,
+            );
+        }
+        let mut d = preview_rgba(&p);
+        if let Some(biome) = biome {
+            crate::mapview::tileset_apply::preview_rgba_with_biome(&mut d.rgba, d.w, d.h, &biome);
+        }
+        self.previews.insert(key, d);
     }
 
     /// The chosen map's preview for this frame, uploaded when the image
@@ -333,13 +461,14 @@ impl Client {
         if !info.is_some_and(|m| m.preview.is_some()) {
             return PreviewShow::None;
         }
-        let Some(d) = self.previews.get(at) else {
+        let (key, _) = self.preview_key(i, at);
+        let Some(d) = self.previews.get(key) else {
             return PreviewShow::Pending;
         };
         let size = (d.w as i32, d.h as i32);
-        if self.previews.uploaded != Some(at) {
+        if self.previews.uploaded != Some(key) {
             changed.push((PREVIEW_IMAGE, d.w, d.h, d.rgba.clone()));
-            self.previews.uploaded = Some(at);
+            self.previews.uploaded = Some(key);
         }
         self.painter.set_image_size(PREVIEW_IMAGE, size);
         PreviewShow::Image {
@@ -357,6 +486,7 @@ impl Client {
     ) -> DrawList {
         let preview = self.preview_shown(changed);
         let safe = self.effective_safe();
+        let biome_label = self.generation_biome_label();
         let (Some(setup), Some(i)) = (self.shell.setup.as_ref(), self.install.as_ref()) else {
             return DrawList::new();
         };
@@ -367,7 +497,12 @@ impl Client {
         let (maps, facts, list) = self.map_list.rows(&self.shell.picker.query);
         let (mut d, t, metrics) = if self.generation.open {
             self.generation
-                .view(shown, self.shell.picker.typing, self.touch_seen)
+                .view(
+                    shown,
+                    biome_label.as_deref(),
+                    self.shell.picker.typing,
+                    self.touch_seen,
+                )
                 .view(size, safe, hover, self.screen_scroll)
         } else if self.shell.picker.open {
             // The shell keeps the desktop row offset even in compact mode.

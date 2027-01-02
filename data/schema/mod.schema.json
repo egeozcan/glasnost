@@ -38,6 +38,11 @@
       "enum": ["any", "free", "yr"],
       "default": "any"
     },
+    "client_only": {
+      "description": "Marks a purely visual/audio client-only cosmetic package that never enters multiplayer offers or replay dependencies. Cannot be combined with gameplay fields.",
+      "type": "boolean",
+      "default": false
+    },
     "requires": {
       "description": "Mod IDs that must be enabled and loaded before this mod.",
       "$ref": "#/$defs/relations"
@@ -321,6 +326,16 @@
       "$ref": "#/$defs/path",
       "pattern": "\\.[jJ][sS][oO][nN]$"
     },
+    "vfx": {
+      "description": "Optional UTF-8 JSON file with custom VFX particles, beams, decals, and unit status styles (max 256 KiB). Client-only cosmetic packages only.",
+      "$ref": "#/$defs/path",
+      "pattern": "\\.[jJ][sS][oO][nN]$"
+    },
+    "tilesets": {
+      "description": "Optional UTF-8 JSON file with custom terrain tilesets, biomes, props, ambiance, and map/generator biome bindings (max 256 KiB). Client-only cosmetic packages only.",
+      "$ref": "#/$defs/path",
+      "pattern": "\\.[jJ][sS][oO][nN]$"
+    },
     "vehicle_destroyed": {
       "description": "Play this PNG grid once at each visible vehicle loss. Up to 64 frames in row-major order, 48 ms per frame.",
       "type": "object",
@@ -416,6 +431,30 @@
         "required": ["modules"],
         "properties": { "modules": { "minItems": 1 } }
       }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": ["client_only"],
+            "properties": { "client_only": { "const": true } }
+          },
+          { "required": ["vfx"] },
+          { "required": ["tilesets"] }
+        ]
+      },
+      "then": {
+        "not": { "anyOf": [ { "required": ["ai"] }, { "required": ["exports"] }, { "required": ["imports"] } ] },
+        "properties": {
+          "modules": { "maxItems": 0 },
+          "dependencies": { "maxItems": 0 },
+          "rules": { "maxItems": 0 },
+          "ais": { "maxItems": 0 },
+          "scripts": { "maxItems": 0 },
+          "generators": { "maxItems": 0 },
+          "maps": { "maxItems": 0 }
+        }
+      }
     }
   ],
   "anyOf": [
@@ -430,6 +469,8 @@
     { "required": ["art"] },
     { "required": ["strings"] },
     { "required": ["audio"] },
+    { "required": ["vfx"] },
+    { "required": ["tilesets"] },
     { "required": ["vehicle_destroyed"] },
     { "required": ["effects"], "properties": { "effects": { "minItems": 1 } } }
   ],

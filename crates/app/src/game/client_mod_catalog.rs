@@ -1291,6 +1291,21 @@ impl Client {
         draw
     }
 
+    // Apply the same standalone generator restriction to the displayed actions
+    // and their handlers. Disabled rows and unapplied drafts count as well.
+    fn stage_remote_mod(
+        &self,
+        library: &ModLibrary,
+        pkg: &Arc<ModPackage>,
+        enabled: bool,
+    ) -> Result<(ModLibrary, usize), String> {
+        let staged = library.stage_remote(pkg.clone(), enabled)?;
+        if self.lua_map.is_some() && !staged.0.all_local_cosmetic_only() {
+            return Err(packages::LUA_MAP_COSMETIC_ONLY.into());
+        }
+        Ok(staged)
+    }
+
     /// Renders the exclusive remote mod consent and verification modal.
     pub(super) fn remote_review_frame(&mut self, hover: Option<Point>) -> DrawList {
         let size = self.ui_size();
@@ -1363,8 +1378,8 @@ impl Client {
                 let base_lib = self.editor.as_ref().map_or(&self.library, |e| &e.draft);
                 let pending_selection = self.has_pending_selection();
                 let conflict = base_lib.find_remote_conflict(pkg);
-                let stage_on = base_lib.stage_remote(pkg.clone(), true);
-                let stage_off = base_lib.stage_remote(pkg.clone(), false);
+                let stage_on = self.stage_remote_mod(base_lib, pkg, true);
+                let stage_off = self.stage_remote_mod(base_lib, pkg, false);
 
                 let (
                     install_label,
@@ -1537,6 +1552,7 @@ impl Client {
                         libraries: &pkg.library_details(),
                         has_modules: pkg.has_modules(),
                         contents: pkg.contents(),
+                        client_only: pkg.is_local_cosmetic_only(),
                         named_ais: pkg.named_ai_count(),
                         maps: pkg.maps.len(),
                         generators: pkg.generator_count(),
@@ -1604,7 +1620,7 @@ impl Client {
         if !enabled && matches!(conflict, RemoteMatch::Exact { .. }) {
             return;
         }
-        let Ok((candidate, idx)) = base_lib.stage_remote(pkg.clone(), enabled) else {
+        let Ok((candidate, idx)) = self.stage_remote_mod(base_lib, &pkg, enabled) else {
             return;
         };
         if !pending_selection
@@ -1627,7 +1643,11 @@ impl Client {
                     editor.tab = Tab::Installed;
                 }
                 None => {
-                    self.editor = Some(packages::Editor::new(candidate, active_pack));
+                    self.editor = Some(packages::Editor::new(
+                        candidate,
+                        active_pack,
+                        self.lua_map.is_some(),
+                    ));
                 }
             }
             self.edited_mods(Some(idx));
@@ -1662,7 +1682,11 @@ impl Client {
                 editor.tab = Tab::Installed;
             }
             None => {
-                self.editor = Some(packages::Editor::new(candidate, active_pack));
+                self.editor = Some(packages::Editor::new(
+                    candidate,
+                    active_pack,
+                    self.lua_map.is_some(),
+                ));
             }
         }
         if can_apply {

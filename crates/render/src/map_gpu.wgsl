@@ -24,6 +24,8 @@ struct View {
     flags: u32,
     // Physical target dimensions (size * render_scale).
     target_size: vec2<i32>,
+    // Biome fog RGB in xyz and fog strength (0..=204) in w.
+    biome_fog: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -353,6 +355,15 @@ fn fs_main(in: Varyings) -> Fragment {
     }
     let direct = (in.paint.y & 32u) != 0u;
     let shaded_palette = (in.paint.y & 64u) != 0u;
+    let is_styled = (in.depth.w & 32u) != 0u;
+    let tint_rgb = vec3<u32>(
+        (in.depth.w >> 8u) & 255u,
+        (in.depth.w >> 16u) & 255u,
+        (in.depth.w >> 24u) & 255u,
+    );
+    let tint_mode = (in.paint.y >> 7u) & 7u;
+    let tint_intensity = (in.paint.y >> 10u) & 31u;
+    let is_additive = (in.paint.y & 32768u) != 0u;
     var base_row = i32(in.paint.x);
     var count = in.paint.z;
     var rho = in.paint.w;
@@ -363,16 +374,24 @@ fn fs_main(in: Varyings) -> Fragment {
     }
     var row = base_row;
     var gain = 127u * 127u;
+    var a = 127u;
     if count > 0u {
         // S-0104 claim 15: row = min(N - 1, floor(a * rho * (N - 1) / 32258)),
         // a the pixel's light-alpha value after the covers (S-0110 claim 5).
-        gain = textureLoad(light_alpha, world_px, 0).r * rho;
+        a = textureLoad(light_alpha, world_px, 0).r;
+        gain = a * rho;
         let span = i32(count) - 1;
         row = base_row + min(span, (i32(gain) * span) / 32258);
     }
     // design: render (#151): a pixel whose row is past the scene's rows is not drawn and stores no depth, as on the CPU
     if row >= view.rows {
         discard;
+    }
+    if is_additive {
+        let add_opacity = in.paint.y >> 16u;
+        if add_opacity == 0u || (count > 0u && a == 0u) {
+            discard;
+        }
     }
     var out: Fragment;
     var coverage = 255u;
@@ -404,7 +423,29 @@ fn fs_main(in: Varyings) -> Fragment {
                 out.color = vec4<f32>(expand(q.r >> 3u, 5u), expand(q.g >> 2u, 6u), expand(q.b >> 3u, 5u), 0.0);
             }
         } else if palette == 0u {
-            if true_color {
+            if tint_mode == 7u {
+                if a == 0u {
+                    out.color = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+                } else {
+                    let em = tint_intensity;
+                    var eff_gain = gain;
+                    if gain < 16129u {
+                        eff_gain = gain + ((16129u - gain) * em + 15u) / 31u;
+                    }
+                    var graded = min((texel.rgb * eff_gain * tint_rgb) / 2064512u, vec3<u32>(255u));
+                    let fog_s = view.biome_fog.w;
+                    if a < 127u && fog_s > 0u {
+                        let dim = 127u - a;
+                        let f_w = min((fog_s * dim * (31u - em) + 1968u) / 3937u, 255u);
+                        graded = (graded * (255u - f_w) + view.biome_fog.xyz * f_w + vec3<u32>(127u)) / 255u;
+                    }
+                    if true_color {
+                        out.color = vec4<f32>(vec3<f32>(graded) / 255.0, 0.0);
+                    } else {
+                        out.color = vec4<f32>(expand(graded.r >> 3u, 5u), expand(graded.g >> 2u, 6u), expand(graded.b >> 3u, 5u), 0.0);
+                    }
+                }
+            } else if true_color {
                 let c = min(vec3<f32>(texel.rgb) * (f32(gain) / (127.0 * 127.0)), vec3<f32>(255.0)) / 255.0;
                 out.color = vec4<f32>(c, 0.0);
             } else {
@@ -466,10 +507,73 @@ fn fs_main(in: Varyings) -> Fragment {
         } else {
             out.color = sample_row_lit(base_row, count, gain, palette, true_color);
         }
+        if tint_mode == 7u {
+            if a == 0u {
+                out.color = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            } else {
+                let fog_s = view.biome_fog.w;
+                if a < 127u && fog_s > 0u {
+                    let graded = vec3<u32>(round(out.color.rgb * 255.0));
+                    let dim = 127u - a;
+                    let f_w = min((fog_s * dim * 31u + 1968u) / 3937u, 255u);
+                    let fogged = (graded * (255u - f_w) + view.biome_fog.xyz * f_w + vec3<u32>(127u)) / 255u;
+                    if true_color {
+                        out.color = vec4<f32>(vec3<f32>(fogged) / 255.0, 0.0);
+                    } else {
+                        out.color = vec4<f32>(expand(fogged.r >> 3u, 5u), expand(fogged.g >> 2u, 6u), expand(fogged.b >> 3u, 5u), 0.0);
+                    }
+                }
+            }
+        }
+    }
+    if tint_mode >= 1u && tint_mode <= 6u && tint_intensity > 0u && a > 0u {
+        let c = vec3<u32>(round(out.color.rgb * 255.0));
+        let t = tint_rgb;
+        let s = tint_intensity;
+        var res = c;
+        if tint_mode == 1u {
+            res = (c * (31u - s) + t * s + vec3<u32>(15u)) / 31u;
+        } else if tint_mode == 2u {
+            res = min(c + (t * s + vec3<u32>(15u)) / 31u, vec3<u32>(255u));
+        } else if tint_mode == 3u {
+            let mul = (c * t + vec3<u32>(127u)) / 255u;
+            res = (c * (31u - s) + mul * s + vec3<u32>(15u)) / 31u;
+        } else if tint_mode == 4u {
+            let luma = (c.r * 77u + c.g * 150u + c.b * 29u + 128u) >> 8u;
+            let tinted = min((vec3<u32>(luma) * t * 3u + vec3<u32>(255u)) / 510u, vec3<u32>(255u));
+            res = (c * (31u - s) + tinted * s + vec3<u32>(15u)) / 31u;
+        } else if tint_mode == 5u {
+            let ao = vec2<i32>(in.image.xy);
+            let al = i32(in.image.z);
+            var is_edge = tex.x <= 0 || tex.x + 1 >= tex_size.x || tex.y <= 0 || tex.y + 1 >= tex_size.y;
+            if !is_edge {
+                let n_l = textureLoad(atlas, ao + vec2<i32>(tex.x - 1, tex.y), al, 0).r;
+                let n_r = textureLoad(atlas, ao + vec2<i32>(tex.x + 1, tex.y), al, 0).r;
+                let n_u = textureLoad(atlas, ao + vec2<i32>(tex.x, tex.y - 1), al, 0).r;
+                let n_d = textureLoad(atlas, ao + vec2<i32>(tex.x, tex.y + 1), al, 0).r;
+                is_edge = n_l == 0u || n_r == 0u || n_u == 0u || n_d == 0u;
+            }
+            let eff_s = select(s / 4u, min(31u, (s * 5u + 2u) / 4u), is_edge);
+            res = (c * (31u - eff_s) + t * eff_s + vec3<u32>(15u)) / 31u;
+        } else {
+            let scan_y = local_phys.y / S;
+            if (scan_y & 1) != 0 {
+                let odd_s = (s * 9u + 10u) / 20u;
+                let odd_t = vec3<u32>(t.r >> 1u, t.g >> 1u, t.b >> 1u);
+                res = (c * (31u - odd_s) + odd_t * odd_s + vec3<u32>(15u)) / 31u;
+            } else {
+                res = (c * (31u - s) + t * s + vec3<u32>(15u)) / 31u;
+            }
+        }
+        if true_color {
+            out.color = vec4<f32>(vec3<f32>(res) / 255.0, 0.0);
+        } else {
+            out.color = vec4<f32>(expand(res.r >> 3u, 5u), expand(res.g >> 2u, 6u), expand(res.b >> 3u, 5u), 0.0);
+        }
     }
     let code = (in.paint.y >> 1u) & 3u;
     let mask = in.paint.y >> 16u;
-    if code == 0u && mask != 0u {
+    if !is_additive && code == 0u && mask != 0u && !(is_styled && a == 0u) {
         // S-0102 claim 34 and F9: the opaque pixel becomes S | K, the packed
         // shaded pixel united with the mask.
         let s = packed(out.color);
@@ -481,7 +585,30 @@ fn fs_main(in: Varyings) -> Fragment {
             0.0,
         );
     }
-    if code != 0u {
+    if is_additive {
+        let add_opacity = mask;
+        let w = (coverage * add_opacity + 127u) / 255u;
+        if w == 0u {
+            discard;
+        }
+        if true_color {
+            let d = textureLoad(backdrop, px, 0).rgb;
+            let factor = (f32(coverage) / 255.0) * (f32(add_opacity) / 255.0);
+            out.color = vec4<f32>(min(d + out.color.rgb * factor, vec3<f32>(1.0)), 0.0);
+        } else {
+            let sp = packed(out.color);
+            let s8 = vec3<u32>((sp.r << 3u) | (sp.r >> 2u), (sp.g << 2u) | (sp.g >> 4u), (sp.b << 3u) | (sp.b >> 2u));
+            let dp = packed(textureLoad(backdrop, px, 0));
+            let d8 = vec3<u32>((dp.r << 3u) | (dp.r >> 2u), (dp.g << 2u) | (dp.g >> 4u), (dp.b << 3u) | (dp.b >> 2u));
+            let add_c = min(d8 + (s8 * w + vec3<u32>(127u)) / 255u, vec3<u32>(255u));
+            out.color = vec4<f32>(
+                expand(add_c.r >> 3u, 5u),
+                expand(add_c.g >> 2u, 6u),
+                expand(add_c.b >> 3u, 5u),
+                0.0,
+            );
+        }
+    } else if code != 0u {
         if true_color {
             let d = textureLoad(backdrop, px, 0).rgb;
             var factor = 0.25;
@@ -504,7 +631,7 @@ fn fs_main(in: Varyings) -> Fragment {
             );
         }
     }
-    if coverage < 255u {
+    if !is_additive && coverage < 255u {
         if true_color {
             let d = textureLoad(backdrop, px, 0).rgb;
             out.color = vec4<f32>(mix(d, out.color.rgb, f32(coverage) / 255.0), 0.0);
@@ -690,6 +817,26 @@ fn fs_spot(in: Varyings) -> Fragment {
             } else {
                 c = min((l * a) / 128u, vec3<u32>(255u));
             }
+        }
+    } else if kind == 7u {
+        // AlphaBlend: straight alpha blend scaled by light-alpha; no-op when alpha == 0 or a == 0.
+        let al = in.paint.z;
+        if al == 0u || a == 0u {
+            discard;
+        }
+        let l = unpack_rgb(in.paint.y);
+        if true_color {
+            let eff_a = (f32(al) / 255.0) * sub_core;
+            let lit = (vec3<f32>(l) / 255.0) * min(f32(a) / 127.0, 1.0);
+            let dst = textureLoad(backdrop, px, 0).rgb;
+            var out7: Fragment;
+            out7.color = vec4<f32>(mix(dst, lit, eff_a), 1.0);
+            out7.depth = f32(depth) / 65536.0;
+            return out7;
+        } else {
+            let a_clamped = min(a, 127u);
+            let lit = (l * a_clamped + vec3<u32>(63u)) / 127u;
+            c = (lit * al + d * (255u - al) + vec3<u32>(127u)) / 255u;
         }
     } else {
         // S-0607 F5: the source pixel as before the wave drew, boosted; a

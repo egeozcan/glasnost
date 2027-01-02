@@ -171,9 +171,7 @@ async function play(name, preview, damage) {
   await shot(name);
   await leave();
   await waitMod("active");
-  // On SwiftShader the menu probe can be ready long before Chromium
-  // finishes drawing the queued match frames. Allow the capture to catch
-  // up after either map, keeping the 30-second limit on game interactions.
+  // Keep the separate capture budget for the return from either map.
   await shot(damage ? "after-" + damage : preview ? "returned-generated" : "returned", 120_000);
   return map;
 }
@@ -214,6 +212,24 @@ try {
   await waitMod("base");
   if (values.site) await page.locator("#loader").waitFor({ state: "hidden" });
   await page.locator("canvas").focus();
+  if (values.browser === "chromium" && values.out) {
+    // While Playwright captures a match, hundreds of SwiftShader draws can
+    // queue ahead of the menu. A one-pixel read waits for the GPU where
+    // gl.finish() alone did not. Sync every four presented frames so the
+    // browser can still process input and screenshot requests between reads.
+    await page.locator("canvas").evaluate(canvas => {
+      const gl = canvas.getContext("webgl2");
+      if (!gl) throw new Error("Expected the game's WebGL2 canvas");
+      const pixel = new Uint8Array(4);
+      let frames = 0;
+      const observer = new MutationObserver(() => {
+        if (document.body.dataset.glasnostBattlefield && ++frames % 4 === 0) {
+          gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        }
+      });
+      observer.observe(document.body, { attributes: true, attributeFilter: ["data-glasnost-battlefield"] });
+    });
+  }
   await shot("base");
   const input = page.locator("#glasnost-mod");
   // Step back past Saves & replays to Mods entirely by keyboard.

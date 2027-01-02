@@ -984,12 +984,13 @@ fn linked_generator_draws_and_logs_once_per_fresh_sample() {
     )
     .unwrap();
     for _ in 0..2 {
-        let (bytes, logs) = generate_linked_with_logs(r, &linked, &p).unwrap();
+        let GeneratedMap { bytes, logs, .. } =
+            generate_linked_with_metadata(r, &linked, &p).unwrap();
         assert_eq!(logs, ["entry", "module"]);
         assert_eq!(bytes, expected);
     }
-    assert!(generate_linked_with_logs(r, &linked, &palette(Theater::Snow)).is_err());
-    assert!(generate_linked_with_logs(Recipe { players: 1, ..r }, &linked, &p).is_err());
+    assert!(generate_linked_with_metadata(r, &linked, &palette(Theater::Snow)).is_err());
+    assert!(generate_linked_with_metadata(Recipe { players: 1, ..r }, &linked, &p).is_err());
 }
 
 #[test]
@@ -1011,6 +1012,12 @@ fn linked_generator_shares_drawing_and_vm_quotas_and_maps_faults() {
             "",
             "require_version(2)",
         ),
+        (
+            "map.require_version(1)",
+            "map.biome('island')",
+            "",
+            "not allowed in packaged mod generators",
+        ),
         ("map.require_version(1)", paint, paint, "32768"),
         (work, work, "", "instruction limit"),
         (
@@ -1023,7 +1030,111 @@ fn linked_generator_shares_drawing_and_vm_quotas_and_maps_faults() {
         ("", "return 1", "missing()", "entry line 3"),
     ] {
         let linked = linked_generator(&format!("{before}\nrequire('layout')\n{after}"), module);
-        let err = generate_linked_with_logs(r, &linked, &p).unwrap_err();
+        let err = generate_linked_with_metadata(r, &linked, &p).unwrap_err();
         assert!(err.contains(why), "{err}, expected {why}");
     }
+}
+
+#[test]
+fn preview_roles_preserve_unclassified_pixels_and_partial_coverage() {
+    // spec: S-0009 claim 24. Sidecar sampling follows the encoded RGB rows.
+    let r = recipe();
+    let source = r#"
+        map.require_version(1)
+        map.rect(-3, -3, 3, 3, "ore")
+        map.start(-20, 0)
+        map.start(20, 0)
+    "#;
+    let generated = generate_with_metadata(r, source, &palette(r.theater), true).unwrap();
+    let doc = glasnost_ini::Document::parse(&generated.bytes, Default::default(), &mut Vec::new());
+    let preview = glasnost_convert::map::list_facts(&doc, Default::default())
+        .preview
+        .unwrap()
+        .decode();
+    let mut rgb = preview.rgb.clone();
+    generated.preview_roles.remap(&mut rgb, |_| None);
+    assert!(rgb == preview.rgb);
+    generated.preview_roles.remap(&mut rgb, |role| {
+        (role == PreviewRole::Clear).then_some([12, 24, 36])
+    });
+    let n = r.size as usize;
+    let at = |x: usize| (n + x) * preview.width as usize + 2 * (n + x);
+    let before = preview.rgb.as_chunks::<3>().0;
+    let after = rgb.as_chunks::<3>().0;
+    let ore = before[at(0)];
+    assert_eq!(after[at(0)], ore);
+    assert_eq!(after[at(10)], [12, 24, 36]);
+    assert_eq!(
+        after[at(3)],
+        [0, 1, 2].map(|i| ((3 * u16::from(ore[i]) + [12, 24, 36][i]) / 4) as u8)
+    );
+    assert_eq!(before[0], after[0]);
+}
+
+#[test]
+fn biome_slug_validation_and_map_biome_provenance() {
+    assert_eq!(BiomeSlug::parse("volcanic").unwrap().as_str(), "volcanic");
+    assert_eq!(
+        BiomeSlug::parse("0_ash-ridge.v2").unwrap().as_str(),
+        "0_ash-ridge.v2"
+    );
+    assert!(BiomeSlug::parse(&"a".repeat(48)).is_ok());
+    for bad in [
+        "",
+        "Volcanic",
+        "-leading",
+        ".dot",
+        "_under",
+        "has space",
+        "bad/slash",
+        &"a".repeat(49),
+    ] {
+        assert!(BiomeSlug::parse(bad).is_err(), "expected invalid: {bad}");
+    }
+
+    let r = recipe();
+    let p = palette(r.theater);
+    let plain = r#"
+        map.require_version(1)
+        map.start(-20, 0)
+        map.start(20, 0)
+    "#;
+    let with_biome = r#"
+        map.require_version(1)
+        map.biome("first-biome")
+        map.start(-20, 0)
+        map.biome("second_biome.2")
+        map.start(20, 0)
+    "#;
+    let base = generate_with_metadata(r, plain, &p, true).unwrap();
+    assert_eq!(base.biome, None);
+
+    // Standalone script: last map.biome call wins and output .map bytes are bit-for-bit identical.
+    let styled = generate_with_metadata(r, with_biome, &p, true).unwrap();
+    assert_eq!(styled.bytes, base.bytes);
+    assert_eq!(
+        styled.biome.as_ref().map(BiomeSlug::as_str),
+        Some("second_biome.2")
+    );
+
+    // Packaged mod generator: map.biome() is rejected with guidance toward generator_bindings.
+    let err = generate_with_metadata(r, with_biome, &p, false).unwrap_err();
+    assert!(err.contains("generator_bindings"), "{err}");
+
+    // Invalid slug and non-string argument fail cleanly.
+    let bad_slug = r#"
+        map.require_version(1)
+        map.biome("Bad Slug!")
+        map.start(-20, 0)
+        map.start(20, 0)
+    "#;
+    assert!(generate_with_metadata(r, bad_slug, &p, true).is_err());
+
+    let bad_arg = r#"
+        map.require_version(1)
+        map.biome(42)
+        map.start(-20, 0)
+        map.start(20, 0)
+    "#;
+    assert!(generate_with_metadata(r, bad_arg, &p, true).is_err());
 }
