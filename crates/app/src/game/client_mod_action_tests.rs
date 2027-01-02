@@ -124,6 +124,13 @@ fn network(c: &mut Client) {
     s.play.outbox = Some(Vec::new());
 }
 
+fn assert_no_orders(c: &Client, net: bool) {
+    let p = &session(c).play;
+    let journal = &p.game.replay().orders;
+    assert!(journal.is_empty(), "unexpected orders {journal:?}");
+    assert_eq!(p.outbox, net.then(Vec::new));
+}
+
 #[test]
 fn focused_letters_are_edge_triggered_and_leave_typing_and_routes_alone() {
     // spec: S-0213 claims 16h and 22.
@@ -226,6 +233,84 @@ fn focused_hotkey_before_redraw_neither_activates_nor_issues_stop() {
                 orders(&c).last(),
                 Some(&mod_actions::order(4, None, ModTarget::None))
             );
+        }
+    }
+}
+
+#[test]
+fn forge_details_consume_s_without_activating_or_stopping() {
+    // spec: S-0213 claim 22 and table T2 (S stops).
+    for net in [false, true] {
+        let mut c = game((1280, 720), false);
+        if net {
+            network(&mut c);
+        }
+        let id = own(&c, Kind::Vehicle)[0];
+        session_mut(&mut c).play.selection = vec![id];
+        let _ = c.frame();
+        press(&mut c, Control::Toggle);
+        press(&mut c, Control::Info(global(4)));
+        assert!(c.frame().0.texts().contains(&"Hotkey S"));
+
+        key(&mut c, Key::Char('s'));
+        assert_no_orders(&c, net);
+    }
+}
+
+#[test]
+fn displayed_actor_hotkey_stays_consumed_until_group_recall_is_drawn() {
+    // spec: S-0213 claim 22 and table T2, S-0214 claim 33.
+    for (net, kind) in [
+        (false, "GUNNER"),
+        (true, "GUNNER"),
+        (false, "MASON"),
+        (true, "MASON"),
+    ] {
+        let mut c = game((1280, 720), false);
+        if net {
+            network(&mut c);
+        }
+        c.settings.bindings.rebind(Action::Stop, 'v').unwrap();
+        let mason = own(&c, Kind::Vehicle)[0];
+        let (cell, _) = ground(&mut c);
+        let p = &mut session_mut(&mut c).play;
+        p.game.world.obj_mut(mason).unwrap().health -= 30;
+        let me = p.me();
+        let recalled =
+            glasnost_sim::testkit::spawn(&mut p.game.world, Kind::Vehicle, kind, me.0, cell, 0);
+        p.game.world.obj_mut(recalled).unwrap().health -= 30;
+        p.selection = vec![recalled];
+        c.modifiers(Modifiers {
+            force_fire: true,
+            ..Default::default()
+        });
+        key(&mut c, Key::Char('1'));
+        c.modifiers(Modifiers::default());
+
+        session_mut(&mut c).play.selection = vec![mason];
+        let _ = c.frame();
+        press(&mut c, Control::Toggle);
+        assert!(c.frame().0.texts().contains(&"[V] Patch"));
+
+        // Recall without drawing a frame between the digit and V.
+        c.key(Key::Char('1'), true);
+        c.key(Key::Char('1'), false);
+        assert_eq!(session(&c).play.selection, [recalled]);
+        key(&mut c, Key::Char('v'));
+        assert_no_orders(&c, net);
+
+        // Once drawn, V repairs a second eligible actor or falls back to Stop.
+        key(&mut c, Key::Char('v'));
+        let p = &session(&c).play;
+        let expected = if kind == "MASON" {
+            mod_actions::order(2, Some(recalled), ModTarget::SelfActor)
+        } else {
+            Order::Stop { actor: recalled }
+        };
+        if net {
+            assert_eq!(p.outbox.as_deref().unwrap(), [expected]);
+        } else {
+            assert_eq!(p.game.replay().orders, [(p.world().tick, p.me(), expected)]);
         }
     }
 }
@@ -829,7 +914,7 @@ fn compact_actions_leave_timers_radar_and_notice_lines_clear() {
     let mut targets = Targets::new();
     targets.push_hit(radar, HudHit::Radar);
     targets.push_hit(pills, HudHit::Touch(TouchAction::Panel));
-    let draw = view(
+    let (draw, bindings) = view(
         play.world(),
         play.me(),
         map,
@@ -846,6 +931,7 @@ fn compact_actions_leave_timers_radar_and_notice_lines_clear() {
         },
         &mut targets,
     );
+    assert!(bindings.contains(&global(0)));
     let panel = bounds(&targets).unwrap();
     let notices = glasnost_ui::upgrades::notice_area(map, timers, &targets).unwrap();
     assert!(!notices.is_empty());

@@ -6504,7 +6504,7 @@ impl Session {
                     self.ui.ui.0,
                     self.ui.ui.1,
                 ));
-                ui.extend(glasnost_ui::mod_actions::view(
+                let (panel, bindings) = glasnost_ui::mod_actions::view(
                     world,
                     h,
                     lm.intersect(&safe),
@@ -6517,7 +6517,9 @@ impl Session {
                         hover,
                     },
                     &mut targets,
-                ));
+                );
+                self.actions.drawn(bindings);
+                ui.extend(panel);
             } else {
                 ui.extend(glasnost_ui::upgrades::view(
                     world,
@@ -6530,7 +6532,6 @@ impl Session {
                 ));
             }
         }
-        self.actions.drawn();
         self.targets = targets;
         if let Some(font) = &self.play.status_font {
             // The status lines keep the battlefield's pixels: S-0213 claim

@@ -305,6 +305,8 @@ impl Canvas<'_> {
 
 /// Draw the current page above existing touch controls. The list includes
 /// legacy offers after the mod's ordered rows, without a second overlay.
+/// Return the exact bindings for this frame across all pages so the focused
+/// panel can reserve their shortcuts until the next frame.
 pub fn view(
     w: &World,
     h: HouseId,
@@ -313,17 +315,17 @@ pub fn view(
     panel: Panel,
     input: View<'_>,
     targets: &mut Targets<HudHit>,
-) -> DrawList {
+) -> (DrawList, Vec<Binding>) {
     let mut c = Canvas {
         d: DrawList::new(),
         targets,
         hover: input.hover,
     };
     let Some(defs) = mod_actions::definitions(w) else {
-        return c.d;
+        return (c.d, Vec::new());
     };
     if !mod_actions::active_for(w, h) {
-        return c.d;
+        return (c.d, Vec::new());
     }
     // Keep the compact pill's footprint for layout, but stamp its hit as
     // Cancel on this frame. A later frame may put Deploy in its place.
@@ -334,7 +336,7 @@ pub fn view(
     }
     let area = crate::upgrades::available(map, countdowns, c.targets, 290);
     if area.w < 114 || area.h < 56 {
-        return c.d;
+        return (c.d, Vec::new());
     }
     let foot = (area.h / 3).clamp(24, 42);
     let footer = Rect::new(area.x, area.bottom() - foot, area.w, foot);
@@ -362,7 +364,7 @@ pub fn view(
         let badge = Rect::new(footer.x, footer.y, footer.w.min(178), foot);
         c.targets.push_hit(badge, HudHit::ModAction(Control::Panel));
         c.button(badge, control, title);
-        return c.d;
+        return (c.d, Vec::new());
     }
 
     let bindings: Vec<_> = (0..defs.actions.len())
@@ -429,7 +431,7 @@ pub fn view(
             c.d.text_left_med(r, line, if i == 0 { colour::ACCENT } else { colour::TEXT });
         }
         c.footer(footer, true, page, pages);
-        return c.d;
+        return (c.d, bindings);
     }
     let prompt = if panel.refused {
         "Action refused"
@@ -505,7 +507,7 @@ pub fn view(
         }
     }
     c.footer(footer, false, page, pages);
-    c.d
+    (c.d, bindings)
 }
 
 #[cfg(test)]

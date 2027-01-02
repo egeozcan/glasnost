@@ -22,6 +22,7 @@ pub(super) struct Actions {
     selection: Vec<ObjectId>,
     stamp: u64,
     drawn: u64,
+    drawn_bindings: Vec<Binding>,
     pub(super) focused: bool,
 }
 
@@ -41,7 +42,8 @@ impl Actions {
         }
     }
 
-    pub(super) fn drawn(&mut self) {
+    pub(super) fn drawn(&mut self, bindings: Vec<Binding>) {
+        self.drawn_bindings = bindings;
         self.drawn = self.stamp;
     }
 
@@ -411,7 +413,6 @@ impl Session {
 
     pub(in crate::game) fn action_hotkey(&mut self, key: char) -> bool {
         if !self.actions.panel.open
-            || self.actions.panel.info.is_some()
             || self.route.held
             || self.type_select.held
             || glasnost_ui::mod_actions::bounds(&self.targets).is_none()
@@ -425,22 +426,32 @@ impl Session {
             return false;
         };
         let w = self.play.world();
-        let Some(b) = mod_actions::definitions(w)
-            .and_then(|d| {
-                d.actions
-                    .iter()
-                    .position(|a| a.hotkey.as_deref().is_some_and(|s| s.starts_with(key)))
-            })
-            .and_then(|i| Binding::visible(w, h, &self.play.selection, i as u8))
-        else {
+        let Some(index) = mod_actions::definitions(w).and_then(|d| {
+            d.actions
+                .iter()
+                .position(|a| a.hotkey.as_deref().is_some_and(|s| s.starts_with(key)))
+        }) else {
             return false;
         };
-        // The focused panel still owns this key while awaiting redraw.
-        // Only activate a binding against the state the player saw.
-        if self.actions.stamp == self.actions.drawn && self.actions.selection == self.play.selection
+        // A group recall or a simulation step can change the actor between
+        // frames. Reserve shortcuts from both selections, including in the
+        // detail view, so a displayed shortcut never becomes a unit command.
+        let id = index as u8;
+        let drawn = self
+            .actions
+            .drawn_bindings
+            .iter()
+            .find(|b| b.id == id)
+            .copied();
+        let live = Binding::visible(w, h, &self.play.selection, id);
+        if let Some(b) = drawn
+            && live == Some(b)
+            && self.actions.panel.info.is_none()
+            && self.actions.stamp == self.actions.drawn
+            && self.actions.selection == self.play.selection
         {
             self.activate_action(b);
         }
-        true
+        drawn.is_some() || live.is_some()
     }
 }

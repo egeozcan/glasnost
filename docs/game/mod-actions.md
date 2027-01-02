@@ -69,6 +69,8 @@ Save this as `signals.jsonc`.
 }
 ```
 
+Open **Actions** to see house actions. Select a single unit or building to include its abilities. Choose a row or press its letter while the list has focus. Use **?** to read the details and **Back** to return to the list. While reading details, action shortcuts do nothing and stay reserved so they cannot issue ordinary unit orders.
+
 Start with at least 75 credits. Buy **Field network**, then **Scouts**. **Gunners** is now locked. Use **Scout scan** on shrouded ground twice, waiting 90 simulation ticks between uses. Each scan spends two of your four Signal. After a credited enemy mobile kill, select one damaged vehicle and try **Field repair**. Each vehicle has its own two uses and timer.
 
 ## Write a catalogue
