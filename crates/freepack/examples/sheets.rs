@@ -199,6 +199,9 @@ fn main() {
     if want("buildings") {
         buildings(&dir, &save);
     }
+    if only.as_deref() == Some("garrisoned") {
+        garrisoned_sheet(&dir);
+    }
     if want("vehicles") {
         let v: Vec<_> = units::IDS
             .iter()
@@ -363,6 +366,36 @@ fn buildings(dir: &std::path::Path, save: Save) {
         .map(|c| stand(&c.model(0.1), 220, 220))
         .collect();
     save("civil", &civil, 5);
+    garrisoned_sheet(dir);
+}
+
+fn garrisoned_sheet(dir: &std::path::Path) {
+    let mut blue = *palette::master();
+    let hsv = rules::COLOURS[SLOT_POSITIONS[2]].1;
+    let start = usize::from(palette::HOUSE);
+    let shades = ramp(hsv).map(|c| [c.r, c.g, c.b].map(|v| f32::from(v) / 255.0));
+    blue[start..start + shades.len()].copy_from_slice(&shades);
+
+    let pairs: Vec<_> = Civil::ALL
+        .iter()
+        .filter(|c| c.occupiable())
+        .flat_map(|c| {
+            [
+                stand(&c.model(0.0), 220, 220),
+                stand(&c.garrisoned_model(), 220, 220),
+            ]
+        })
+        .collect();
+    std::fs::write(
+        dir.join("civil-garrisoned-red.png"),
+        sprite::sheet(&pairs, 6),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("civil-garrisoned-blue.png"),
+        sprite::sheet_in(&pairs, 6, &blue),
+    )
+    .unwrap();
 }
 
 fn effects(dir: &std::path::Path) {

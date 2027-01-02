@@ -277,12 +277,18 @@ fn each_occupant_fires_from_the_building() {
             b.name
         );
         let body = pixels(&sprite(&b.name), 0);
+        let occupied = pixels(&sprite(&b.name), 2);
         for &[u, v] in points {
             let (dx, dy) = pixel_to_leptons(&world, u, v);
             let (x, y) = project(dx, dy);
             assert!(
                 body.contains(&(x, y)),
                 "{} fires into space at ({x}, {y})",
+                b.name
+            );
+            assert!(
+                occupied.contains(&(x, y)),
+                "{} occupied frame fires into space at ({x}, {y})",
                 b.name
             );
         }
