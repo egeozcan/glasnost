@@ -112,6 +112,8 @@ pub enum Job {
         vfs: Vfs,
         /// Base installation pack for target compatibility checks.
         pack: Option<glasnost_mapgen::Pack>,
+        /// Enforce client-only cosmetic packages when `--lua-map` is active.
+        cosmetic_only_required: bool,
         /// Identifies this request if a later job supersedes it.
         ticket: Arc<()>,
         /// A menu draft or room can close while the worker is queued.
@@ -132,6 +134,8 @@ pub enum Job {
         rule_files: super::RuleFiles,
         /// Optional local renderer inputs, separate from gameplay lookup.
         package_art: ArtLayers,
+        /// Resolved presentation-only cosmetic layers for this match.
+        presentation: mod_package::PresentationContent,
         /// The map file.
         file: MapSource,
         /// The setup screen's choices.
@@ -244,9 +248,10 @@ pub async fn run_job(job: Job) -> Done {
             choice,
             vfs,
             pack,
+            cosmetic_only_required,
             ticket,
             lifetime,
-        } => Box::pin(choice.run(vfs, pack, ticket, lifetime)).await,
+        } => Box::pin(choice.run(vfs, pack, cosmetic_only_required, ticket, lifetime)).await,
         Job::Prepare(mut vfs, rule_files) => {
             let r = Box::pin(install::prepare_with_rules(&mut vfs, &rule_files))
                 .await
@@ -258,6 +263,7 @@ pub async fn run_job(job: Job) -> Done {
             mut vfs,
             rule_files,
             package_art,
+            presentation,
             file,
             lobby,
             offered,
@@ -275,11 +281,16 @@ pub async fn run_job(job: Job) -> Done {
                 // takes it too (S-0412 claims 6 and 7)
                 ui_setup::game_setup(&lobby, rules, &offered, seed, seed).map_err(|e| e.to_string())
             };
+            let art_slice = if !presentation.art.as_slice().is_empty() {
+                presentation.art.as_slice()
+            } else {
+                package_art.as_slice()
+            };
             // Keep `Session::start_with_content`'s future and its unboxed
             // `Result<Session, String>` off `run_job`'s stack frame and state
             // machine before awaiting `load_voices` (native debug stacks and
             // the 1 MiB web stack).
-            let r = Box::pin(start_session(
+            let mut r = Box::pin(start_session(
                 &mut vfs,
                 file,
                 &make,
@@ -292,11 +303,20 @@ pub async fn run_job(job: Job) -> Done {
                 lobby.layers,
                 mod_package::Content {
                     rules: &rule_files,
-                    art: package_art.as_slice(),
+                    art: art_slice,
                     bind_base_sounds: false,
+                    presentation: Some(&presentation),
                 },
             ))
             .await;
+            if !lobby.mod_options.is_empty()
+                && let Ok(s) = &mut *r
+            {
+                match s.play.game.set_mod_options(lobby.mod_options) {
+                    Ok(()) => s.play.capture.refresh_start(&s.play.game),
+                    Err(e) => *r = Err(e.to_string()),
+                }
+            }
             let voices = match &*r {
                 Ok(s) => Box::pin(load_voices(&mut vfs, &speech, s)).await,
                 Err(_) => SoundBank::new(),
@@ -684,6 +704,9 @@ pub struct Client {
     pub menu_focus: Focus<MenuHit>,
     /// The keyboard focus on the setup and room screens.
     pub setup_focus: Focus<SetupHit>,
+    options_open: bool,
+    option_note: Option<net::OptionNote>,
+    local_option_note_pending: bool,
     /// The keyboard focus on the multiplayer screen.
     pub net_focus: Focus<NetHit>,
     /// The keyboard focus on the settings screen.
@@ -756,6 +779,15 @@ pub struct Client {
     /// Indexed once per successful install, alongside the preview cache.
     map_list: glasnost_ui::mappick::MapList<'static>,
     blind_rules: Option<ui_setup::SetupRules>,
+    /// True during headless `mod_tool check` visits: uses only the explicit
+    /// selection and omits ambient library cosmetics and loose `glasnost-art/`.
+    pub(super) check_mode: bool,
+    /// Presentation-layered audio staged for the loading screen before the
+    /// session is created.
+    pub(super) loading_audio: Option<Arc<super::mod_audio::ModAudio>>,
+    /// Canonical map label & origin captured at `start_game` / `net_begin`
+    /// and stamped onto `Session` on `Done::Started`.
+    pub(super) pending_map_origin: Option<(String, super::session::MapOrigin)>,
 }
 
 impl Client {
@@ -884,6 +916,9 @@ impl Client {
             action_consumed: 0,
             menu_focus: Focus::new(),
             setup_focus: Focus::new(),
+            options_open: false,
+            option_note: None,
+            local_option_note_pending: false,
             net_focus: Focus::new(),
             settings_focus: Focus::new(),
             end_focus: Focus::new(),
@@ -918,6 +953,9 @@ impl Client {
             previews: maps::Previews::default(),
             map_list: Default::default(),
             blind_rules: None,
+            check_mode: false,
+            loading_audio: None,
+            pending_map_origin: None,
         }
     }
 
@@ -954,6 +992,7 @@ impl Client {
         !self.focused
             && (self.shell.screen == Screen::Game
                 || self.sharing_dialog_open()
+                || self.options_open
                 || self.files.modal()
                 || self.editor.is_some()
                 || self.remote_review.is_some())
@@ -1419,6 +1458,7 @@ impl Client {
         if let Some(s) = self.session.as_mut() {
             s.scroll_index = self.settings.scroll_index;
             s.set_presentation(self.settings.enhanced_visuals, self.settings.sprite_filter);
+            s.set_requested_vfx_quality(self.settings.vfx_quality);
             s.resize(self.size, scale);
         }
     }
@@ -1568,40 +1608,64 @@ impl Client {
             }
             Done::Mod {
                 vfs, package, menu, ..
-            } => match menu {
-                Ok(i) => {
-                    self.reset_mod_controls();
-                    self.installed(vfs, *i, package)
-                }
-                Err(e) if self.editor.is_some() => {
-                    self.persist_on_mod_commit = false;
-                    self.mod_error(e);
-                }
-                Err(e) if self.pending_restore_library.is_some() => {
-                    let restored = self.pending_restore_library.take().unwrap();
+            } => {
+                if self.lua_map.is_some()
+                    && (package.as_ref().is_some_and(|set| {
+                        !set.packages.iter().all(|p| p.is_local_cosmetic_only())
+                    }) || self
+                        .editor
+                        .as_ref()
+                        .is_some_and(|e| !e.draft.all_local_cosmetic_only())
+                        || self
+                            .pending_restore_library
+                            .as_ref()
+                            .is_some_and(|l| !l.all_local_cosmetic_only()))
+                {
+                    self.vfs = Some(vfs);
+                    self.pending_restore_library = None;
                     self.pending_restore_warnings.clear();
                     self.persist_on_mod_commit = false;
-                    self.library = restored;
-                    self.status = mod_package::diagnostic(&format!(
-                        "Saved mods not applied: {e} Open Mods to adjust."
-                    ));
+                    self.mod_error(packages::LUA_MAP_COSMETIC_ONLY.into());
                     self.preserve_pending_mount_error();
                     self.surface_persist_notice_on_status();
                     self.dispatch_pending_startup();
+                } else {
+                    match menu {
+                        Ok(i) => {
+                            self.reset_mod_controls();
+                            self.installed(vfs, *i, package)
+                        }
+                        Err(e) if self.editor.is_some() => {
+                            self.persist_on_mod_commit = false;
+                            self.mod_error(e);
+                        }
+                        Err(e) if self.pending_restore_library.is_some() => {
+                            let restored = self.pending_restore_library.take().unwrap();
+                            self.pending_restore_warnings.clear();
+                            self.persist_on_mod_commit = false;
+                            self.library = restored;
+                            self.status = mod_package::diagnostic(&format!(
+                                "Saved mods not applied: {e} Open Mods to adjust."
+                            ));
+                            self.preserve_pending_mount_error();
+                            self.surface_persist_notice_on_status();
+                            self.dispatch_pending_startup();
+                        }
+                        Err(e) => {
+                            self.persist_on_mod_commit = false;
+                            let action = if self.active_mod().is_some() {
+                                "remove"
+                            } else {
+                                "load"
+                            };
+                            self.status =
+                                format!("Could not {action} mod / {}", mod_package::diagnostic(&e));
+                            self.preserve_pending_mount_error();
+                            self.dispatch_pending_startup();
+                        }
+                    }
                 }
-                Err(e) => {
-                    self.persist_on_mod_commit = false;
-                    let action = if self.active_mod().is_some() {
-                        "remove"
-                    } else {
-                        "load"
-                    };
-                    self.status =
-                        format!("Could not {action} mod / {}", mod_package::diagnostic(&e));
-                    self.preserve_pending_mount_error();
-                    self.dispatch_pending_startup();
-                }
-            },
+            }
             Done::Generated(reply) => self.generated(reply),
             Done::Mounted(Ok(vfs)) => {
                 self.status = "Reading the rules and maps...".into();
@@ -1659,6 +1723,8 @@ impl Client {
             }
             Done::Started(vfs, r, voices) => {
                 let net_start = std::mem::take(&mut self.net_loading);
+                let pending_origin = self.pending_map_origin.take();
+                self.loading_audio = None;
                 let shared = self.finish_room_start();
                 if let Some(lifetime) = &shared {
                     if lifetime.upgrade().is_none() {
@@ -1672,6 +1738,10 @@ impl Client {
                     // (the multiplayer screen says so): no game.
                     Ok(_) if net_start && self.net.is_none() => {}
                     Ok(mut s) => {
+                        if let Some((label, origin)) = pending_origin {
+                            s.selected_map_label = Some(label);
+                            s.selected_map_origin = Some(origin);
+                        }
                         if net_start && let Err(why) = self.prepare_room_game(&mut s) {
                             return self.content_error(why);
                         }
@@ -1724,12 +1794,15 @@ impl Client {
             s.play.script_sources = set
                 .packages
                 .iter()
-                .flat_map(|p| (1..=p.scripts.len()).map(|n| (p.name().to_owned(), n)))
+                .flat_map(|p| (1..=p.script_count()).map(|n| (p.name().to_owned(), n)))
                 .collect();
         }
         // spec: S-0015 State and ordering (the string table is read once, when the program starts; each game gets the install's copy)
         let base_strings = self.install.as_ref().and_then(|i| i.strings.as_ref());
-        let mod_strings = self.match_package().and_then(|m| m.strings.as_ref());
+        let mod_strings = s
+            .presentation_strings
+            .as_deref()
+            .or_else(|| self.match_package().and_then(|m| m.strings.as_ref()));
         let resolved_strings = match (base_strings, mod_strings) {
             (Some(base), Some(ov)) => Some(base.with_overrides(ov)),
             (None, Some(ov)) => Some(super::strings::StringTable::from_overrides(ov)),
@@ -1749,6 +1822,11 @@ impl Client {
         // spec: S-0103 claim 3 (the session's palettes, as this game started them, for its next game)
         self.palettes = Some(Box::new(s.loaded.palettes.clone()));
         s.resize(self.size, self.ui_scale());
+        if s.play.status_font.is_some()
+            && let Some(warning) = s.loaded.biome_warning().map(str::to_owned)
+        {
+            s.play.say(warning);
+        }
         // spec: S-0214 claim 35 (e), S-0111 claim 20.
         // Restore the pointer on the current tooltip clock.
         s.clock_ms = self.clock;
@@ -1759,15 +1837,10 @@ impl Client {
         self.captions.clear();
         // A fresh atlas per game: the icons of the last one go.
         self.painter = Painter::with_side(self.atlas_side);
-        s.art_mod = self.match_package().and_then(ModSet::art_provider_summary);
-        if let Some(effects) = self
-            .match_package()
-            .map(|m| &m.effects)
-            .filter(|e| !e.is_empty())
-            && let Some(live) = &mut s.loaded.live
-        {
-            live.set_mod_effects(effects.clone());
-        }
+        s.art_mod = s
+            .presentation_art_summary
+            .clone()
+            .or_else(|| self.match_package().and_then(ModSet::art_provider_summary));
         s.register_art(&mut self.painter);
         // spec: S-0202 claim 8 (the unsynchronised stream takes the game's seed)
         self.unsync = Rng::new(s.play.game.replay().setup.seed);
@@ -1796,7 +1869,12 @@ impl Client {
         };
         let w = &s.play.game.world;
         let q = w.rules().quirks;
-        let mod_audio = self.match_package().and_then(|m| m.audio.as_ref()).cloned();
+        let mod_audio = s.presentation_audio.clone().or_else(|| {
+            self.match_package()
+                .and_then(|m| m.audio.as_ref())
+                .cloned()
+                .map(Arc::new)
+        });
         let audio = self.audio.get_or_insert_with(Audio::platform);
         audio.set_quirks(q);
         let mut sounds = install
@@ -1843,7 +1921,7 @@ impl Client {
                 .music
                 .as_ref()
                 .map(|m| super::music_share::track_source(&m.files)),
-            mod_audio.as_ref(),
+            mod_audio.as_deref(),
             &sides,
         ));
         audio.set_sides(sides);
@@ -1860,13 +1938,18 @@ impl Client {
     /// menus stops at once and the loading track, if any, starts.
     pub(super) fn loading_music(&mut self) {
         let music = self.install.as_ref().and_then(|i| i.music.as_ref());
-        let mod_audio = self.match_package().and_then(|m| m.audio.as_ref()).cloned();
+        let mod_audio = self.loading_audio.clone().or_else(|| {
+            self.match_package()
+                .and_then(|m| m.audio.as_ref())
+                .cloned()
+                .map(Arc::new)
+        });
         #[cfg(not(target_arch = "wasm32"))]
         let base_source = music.map(|m| super::native_jobs::loading_source(&m.files));
         #[cfg(target_arch = "wasm32")]
         let base_source = music.map(|m| super::music_share::track_source(&m.files));
         let Some(player) =
-            super::mod_audio::build_music_player(music, base_source, mod_audio.as_ref(), &[])
+            super::mod_audio::build_music_player(music, base_source, mod_audio.as_deref(), &[])
         else {
             if let Some(a) = self.audio.as_mut() {
                 a.stop_music();
@@ -1989,16 +2072,121 @@ impl Client {
         }
     }
 
+    /// Committed client-only cosmetic packages from `self.active_mod()` ONLY
+    /// (never scanning unapplied or failed-restore rows in `self.library`).
+    pub(super) fn committed_local_cosmetics(&self) -> Vec<Arc<mod_package::ModPackage>> {
+        self.active_mod()
+            .map(ModSet::local_cosmetics)
+            .unwrap_or_default()
+    }
+
+    /// Build layered presentation-only cosmetics for a match start without
+    /// mutating authoritative shared packages or failing the required match.
+    pub(super) fn build_presentation_content(
+        &self,
+        shared: Option<&ModSet>,
+        selected_biome: Option<glasnost_mapgen::BiomeSlug>,
+        map_label: Option<String>,
+        decline_ambiguous_biome: bool,
+    ) -> mod_package::PresentationContent {
+        let local_cosmetics = if self.check_mode {
+            Vec::new()
+        } else {
+            self.committed_local_cosmetics()
+        };
+        let target = self.generation.pack;
+        let (mut presentation, warnings) = mod_package::layer_presentation_content(
+            shared,
+            &local_cosmetics,
+            target,
+            self.settings.vfx_quality,
+            self.check_mode,
+        );
+        for w in warnings {
+            log::warn!("presentation cosmetic: {w}");
+        }
+        presentation.selected_biome = selected_biome;
+        presentation.map_label = map_label;
+        presentation.decline_ambiguous_biome = decline_ambiguous_biome;
+        presentation
+    }
+
     fn start_game(&mut self, lobby: Lobby) {
+        if let Err(why) =
+            super::recording::validate_options(self.active_mod(), &lobby.mod_options, None, false)
+        {
+            self.status = why;
+            self.shell.start_failed();
+            return;
+        }
         let (Some(install), Some(file)) = (self.install.as_ref(), self.map_source(lobby.map))
         else {
             self.shell.start_failed();
             return;
         };
+        if lobby.map == install.maps.len() + self.active_mod().map_or(0, |p| p.maps.len())
+            && self
+                .generation
+                .selected
+                .as_ref()
+                .is_none_or(|p| p.options != lobby.mod_options)
+        {
+            self.status = "Options changed. Generate a new map.".into();
+            self.shell.start_failed();
+            return;
+        }
+        let (selected_label, selected_origin, selected_biome) = if lobby.map < install.maps.len() {
+            (
+                super::recording::map_label(install.maps[lobby.map].1.label.clone()),
+                super::session::MapOrigin::Installed { row: lobby.map },
+                None,
+            )
+        } else {
+            let offset = lobby.map - install.maps.len();
+            if let Some(m) = self.generation.local(offset) {
+                let origin = if offset == self.generation.maps.len() {
+                    super::session::MapOrigin::Generated
+                } else {
+                    super::session::MapOrigin::Packaged { index: offset }
+                };
+                (
+                    super::recording::map_label(m.entry.label.clone()),
+                    origin,
+                    m.biome.clone(),
+                )
+            } else {
+                (
+                    "Skirmish".into(),
+                    super::session::MapOrigin::Generated,
+                    None,
+                )
+            }
+        };
+        let shared_owned = if self.check_mode {
+            self.package.clone()
+        } else {
+            self.active_mod()
+                .and_then(|m| m.compose_shared().ok().flatten())
+        };
+        let mut presentation = self.build_presentation_content(
+            shared_owned.as_deref(),
+            selected_biome,
+            Some(selected_label.clone()),
+            false,
+        );
+        if selected_origin == super::session::MapOrigin::Generated
+            && let Some(selected) = &self.generation.selected
+            && let Some(binding) = &selected.generator_binding
+            && let Some(tilesets) = &mut presentation.tilesets
+        {
+            Arc::make_mut(tilesets).selected_generator = Some(binding.clone());
+        }
         let Some(vfs) = self.vfs.take() else {
             self.shell.start_failed();
             return;
         };
+        self.loading_audio = presentation.audio.clone();
+        self.pending_map_origin = Some((selected_label, selected_origin));
         self.session = None;
         self.files = records::Files::default();
         self.rules_error = None;
@@ -2007,7 +2195,8 @@ impl Client {
         self.job = Some(Job::Start {
             vfs,
             rule_files: self.rule_files.clone(),
-            package_art: self.active_mod().map(|m| m.art.clone()).unwrap_or_default(),
+            package_art: presentation.art.clone(),
+            presentation,
             file,
             lobby,
             offered: install.setup.countries.clone(),
@@ -2090,8 +2279,21 @@ impl Client {
         }
     }
 
+    fn uses_setup_scroll(&self) -> bool {
+        self.options_open
+            || self.shell.screen == Screen::Room
+            || (self.shell.screen == Screen::Setup && !self.shell.picker.open)
+    }
+
     fn invalidate_list_layout(&mut self) {
+        if self.uses_setup_scroll() {
+            // A resize can move a visible choice behind the footer. Keep
+            // the cursor, but wait for fresh geometry before navigating.
+            self.setup_targets = Default::default();
+            self.chat_field = None;
+        }
         if self.cameo_press.is_some()
+            || self.uses_setup_scroll()
             || self.shell.screen == Screen::Menu
             || self.sharing_dialog_open()
         {
@@ -2207,7 +2409,20 @@ impl Client {
             if self.screen_scroll != before {
                 // Input can arrive before the next frame. Invalidate the
                 // moving targets now, keeping the focus order for Tab.
-                if self.remote_review.is_some() {
+                if self.uses_setup_scroll() {
+                    let saved = self.resumed_game().is_some();
+                    self.chat_field = None;
+                    self.setup_targets
+                        .list
+                        .retain(|(_, hit)| Self::pinned_setup_hit(*hit, saved));
+                    // Repeated Tab events use the new logical coordinates
+                    // even before the next frame rebuilds pointer targets.
+                    for stop in &mut self.setup_targets.stops {
+                        if !Self::pinned_setup_hit(stop.main, saved) {
+                            stop.rect.y += before - self.screen_scroll;
+                        }
+                    }
+                } else if self.remote_review.is_some() {
                     self.menu_targets.list.clear();
                 } else if self.editor.is_some() {
                     self.menu_targets.list.retain(
@@ -2215,6 +2430,10 @@ impl Client {
                     );
                 } else if self.sharing_dialog_open() {
                     self.net_targets.list.clear();
+                    // This dialog scrolls as a unit, including its actions.
+                    for stop in &mut self.net_targets.stops {
+                        stop.rect.y += before - self.screen_scroll;
+                    }
                 } else if self.shell.screen == Screen::Multiplayer {
                     self.net_targets
                         .list
@@ -2275,10 +2494,13 @@ impl Client {
             return;
         };
         let vp = self.scroll_metrics.viewport;
-        if r.y < vp.y {
-            self.scroll_screen(r.y - vp.y - 8);
+        // A margin must not push the opposite edge out of view. If the
+        // control fills the viewport, anchor its top on every activation.
+        let margin = (vp.h - r.h).clamp(0, 8);
+        if r.y < vp.y || r.h >= vp.h {
+            self.scroll_screen(r.y - vp.y - margin);
         } else if r.bottom() > vp.bottom() {
-            self.scroll_screen(r.bottom() - vp.bottom() + 8);
+            self.scroll_screen(r.bottom() - vp.bottom() + margin);
         }
     }
 
@@ -2817,10 +3039,12 @@ impl Client {
                 }
                 // These menus can change while a finger is down. Check
                 // the real contact and lift against their respective frames.
-                if matches!(
-                    self.shell.screen,
-                    Screen::Menu | Screen::Multiplayer | Screen::Room
-                ) {
+                if self.options_open
+                    || matches!(
+                        self.shell.screen,
+                        Screen::Menu | Screen::Multiplayer | Screen::Room
+                    )
+                {
                     self.menu_focus.shown = false;
                     self.net_focus.shown = false;
                     self.setup_focus.shown = false;
@@ -2864,6 +3088,7 @@ impl Client {
     fn press_origin(&mut self, at: Point, touch: bool) -> PressOrigin {
         let ui = || self.ui_scale().to_ui(at);
         let (menu, net, room) = match self.shell.screen {
+            _ if self.options_open => (None, None, self.setup_targets.hit(ui())),
             Screen::Menu => (self.menu_targets.hit(ui()), None, None),
             Screen::Multiplayer => (None, self.net_targets.hit(ui()), None),
             Screen::Room => (None, None, self.setup_targets.hit(ui())),
@@ -2975,6 +3200,14 @@ impl Client {
             _ if b != Button::Left
                 || pressed.is_none()
                 || (self.busy && self.editor.is_none() && self.remote_review.is_none()) => {}
+            _ if self.options_open => {
+                if let Some(hit) = self.setup_targets.hit(q)
+                    && matches!(pressed,Some((Button::Left,origin)) if origin.room==Some(hit))
+                {
+                    self.setup_focus.at = Some(hit);
+                    self.option_press(hit);
+                }
+            }
             Screen::Menu => {
                 if let Some(hit) = self.menu_targets.hit(q) {
                     if !matches!(pressed, Some((Button::Left, origin)) if origin.menu == Some(hit))
@@ -3077,15 +3310,26 @@ impl Client {
     /// Check for art fallbacks on return, after the last live draw.
     fn close_session(&mut self) {
         self.clear_match_files();
-        if let Some(s) = self.session.take()
-            && let Some(name) = &s.art_mod
-            && let Some(warning) = s.art_warning()
-        {
-            self.status = mod_package::diagnostic(&if warning.starts_with(crate::art::DIRECTORY) {
-                format!("{name}: {warning}")
-            } else {
-                warning.to_owned()
-            });
+        if let Some(s) = self.session.take() {
+            // Without a game font, the match-start message could not be shown.
+            let mut warnings = Vec::new();
+            if s.play.status_font.is_none()
+                && let Some(warning) = s.loaded.biome_warning()
+            {
+                warnings.push(warning.to_owned());
+            }
+            if let Some(name) = &s.art_mod
+                && let Some(warning) = s.art_warning()
+            {
+                warnings.push(if warning.starts_with(crate::art::DIRECTORY) {
+                    format!("{name}: {warning}")
+                } else {
+                    warning.to_owned()
+                });
+            }
+            if !warnings.is_empty() {
+                self.status = mod_package::diagnostic(&warnings.join(" "));
+            }
         }
         self.captions.clear();
     }
@@ -3252,6 +3496,12 @@ impl Client {
             self.group_held = false;
         }
         if self.file_key(k, down, synthetic) {
+            return;
+        }
+        if self.options_open {
+            if down && !synthetic {
+                self.option_key(k);
+            }
             return;
         }
         // Enter presses the open options menu's focused control, or places
@@ -3503,11 +3753,15 @@ impl Client {
                     self.menu_press(hit);
                 }
             }
+            Screen::Setup | Screen::Room
+                if self.setup_focus.shown && self.setup_targets.stops.is_empty() => {}
             Screen::Setup => {
                 let hit = self.setup_focus.nav(&self.setup_targets, nav);
                 self.picker_focus_moved();
                 self.setup_scroll_to_focus();
-                if let Some(hit) = hit {
+                if let Some(hit) = hit
+                    && (self.shell.picker.open || self.setup_targets.rect_of(&hit).is_some())
+                {
                     self.setup_press(hit);
                 }
             }
@@ -3526,8 +3780,10 @@ impl Client {
                     n.typing = false;
                 }
                 let hit = self.setup_focus.nav(&self.setup_targets, nav);
-                self.scroll_focus_into_view(self.setup_focus.rect(&self.setup_targets));
-                if let Some(hit) = hit {
+                self.setup_scroll_to_focus();
+                if let Some(hit) = hit
+                    && self.setup_targets.rect_of(&hit).is_some()
+                {
                     self.room_press(hit);
                 }
             }
@@ -3606,6 +3862,9 @@ impl Client {
         if !on {
             if self.editor.is_some() || self.remote_review.is_some() {
                 self.menu_focus = Focus::new();
+            }
+            if self.options_open {
+                self.setup_focus = Focus::new();
             }
             if self.sharing_dialog_open() {
                 self.net_focus = Focus::new();
@@ -4323,6 +4582,7 @@ impl Client {
         self.keyboard = self.keyboard_layout();
         let safe = self.effective_safe();
         let list = match &self.shell.screen {
+            _ if self.options_open => self.option_frame(hover),
             Screen::Menu if self.remote_review.is_some() => self.remote_review_frame(hover),
             Screen::Menu if self.editor.is_some() => self.mod_manager_frame(hover),
             Screen::Menu => {

@@ -86,6 +86,7 @@ fn a_replay_with_deeply_nested_order_bytes_reads_without_overflowing_the_stack()
         setup: setup(1),
         orders: Vec::new(),
         ticks: 0,
+        mod_options: Default::default(),
     };
     rep.record(0, HouseId(0), Order::Cheer);
     let mut bytes = rep.to_bytes();

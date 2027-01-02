@@ -81,28 +81,27 @@ fn parse(args: &[String], explain: bool) -> Result<Inputs<'_>, String> {
 pub fn run(args: &[String], query: Option<&str>) -> Result<Value, String> {
     let input = parse(args, query.is_some())?;
     let selection = Selection::read_inputs(&input.mods)?;
-    let mut report = json!({
-        "ok": true,
-        "name": selection.name(),
-        "mods": selection.names(),
-        "notices": selection.notices(),
-    });
-    if let Some(metadata) = selection.metadata() {
-        report["metadata"] = json!(metadata);
-    }
-    let (scope, matches) = match (input.base, query) {
-        (Some(base), Some(query)) => {
-            report["query"] = json!(query);
-            ("explain", json!(selection.explain(base.into(), query)?))
-        }
+    let (scope, mut report) = match (input.base, query) {
+        (Some(base), Some(query)) => (
+            "explain",
+            json!({"query":query,"matches":selection.explain(base.into(), query)?}),
+        ),
+        // Serialize the entire CheckReport so matches and optional coverage
+        // use the public checker's schema and omission rules.
         (Some(base), None) => (
             "skirmish",
             json!(selection.check(base.into(), input.options)?),
         ),
-        (None, _) => ("archive", json!([])),
+        (None, _) => ("archive", json!({"matches":[]})),
     };
+    report["ok"] = json!(true);
+    report["name"] = json!(selection.name());
+    report["mods"] = json!(selection.names());
+    report["notices"] = json!(selection.notices());
+    if let Some(metadata) = selection.metadata() {
+        report["metadata"] = json!(metadata);
+    }
     report["scope"] = json!(scope);
-    report["matches"] = matches;
     Ok(report)
 }
 

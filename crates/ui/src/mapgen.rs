@@ -21,6 +21,8 @@ pub enum GenHit {
     Size(i32),
     /// Change terrain set.
     Theater(i32),
+    /// Change custom biome override (`"Auto"` or a loaded biome).
+    Biome(i32),
     /// Focus the seed field.
     Seed,
     /// Empty the seed field.
@@ -49,6 +51,8 @@ pub struct GeneratorView<'a> {
     pub size: i32,
     /// Theater display name.
     pub theater: &'a str,
+    /// Optional custom biome override display label (`"Auto"` or a biome name).
+    pub biome: Option<&'a str>,
     /// Edited decimal digits, possibly empty.
     pub seed: &'a str,
     /// The seed field has focus.
@@ -92,7 +96,8 @@ impl GeneratorView<'_> {
         };
         let right_w = if wide { w - 3 * pad - left_w } else { left_w };
         let row_h = if wide && room.h < 400 { 34 } else { 40 };
-        let controls_h = 6 * row_h + 5 * 6;
+        let control_rows = if self.biome.is_some() { 7 } else { 6 };
+        let controls_h = control_rows * row_h + (control_rows - 1) * 6;
         let lines = font::wrap(self.description, (right_w - 12) * 2 / 3);
         let summary = format!("{} starts   /   {}", self.starts, self.theater);
         let title_h =
@@ -249,9 +254,21 @@ impl GeneratorView<'_> {
             let (a, b) = widget::choice_touch(body, row(i as i32), label, value, true, 1);
             t.push_choice_scrolled(a, hit(step(-1)), b, hit(step(1)), vp);
         }
-        self.seed_row(body, t, row(4), vp, hover);
-        widget::button(body, row(5), "Reroll", hot(row(5)), true);
-        t.push_scrolled(row(5), vp, hit(GenHit::Reroll));
+        let mut next_row = 4;
+        if let Some(biome) = self.biome {
+            let (a, b) = widget::choice_touch(body, row(next_row), "Biome", biome, true, 1);
+            t.push_choice_scrolled(a, hit(GenHit::Biome(-1)), b, hit(GenHit::Biome(1)), vp);
+            next_row += 1;
+        }
+        self.seed_row(body, t, row(next_row), vp, hover);
+        widget::button(
+            body,
+            row(next_row + 1),
+            "Reroll",
+            hot(row(next_row + 1)),
+            true,
+        );
+        t.push_scrolled(row(next_row + 1), vp, hit(GenHit::Reroll));
     }
 
     fn preview(
@@ -322,6 +339,7 @@ mod tests {
             starts: 8,
             size: 104,
             theater: "Temperate",
+            biome: None,
             seed: "4294967295",
             typing: false,
             keyboard: false,
@@ -404,5 +422,18 @@ mod tests {
         assert!(!t.stops.iter().any(|s| s.main == hit(GenHit::Use)));
         assert!(t.rect_of(&hit(GenHit::Preview)).is_some());
         assert!(t.rect_of(&hit(GenHit::Back)).is_some());
+    }
+
+    #[test]
+    fn biome_control_renders_and_hits_when_available() {
+        let mut v = panel();
+        v.biome = Some("Volcanic");
+        let (d, t, _) = v.view((640, 480), SafeArea::ZERO, None, 0);
+        let text = d.texts().join(" ");
+        assert!(text.contains("Biome"), "{text}");
+        assert!(text.contains("Volcanic"), "{text}");
+        assert!(t.rect_of(&hit(GenHit::Biome(-1))).is_some());
+        assert!(t.rect_of(&hit(GenHit::Biome(1))).is_some());
+        assert!(t.rect_of(&hit(GenHit::Reroll)).is_some());
     }
 }

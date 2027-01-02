@@ -763,11 +763,21 @@ fn long_installed_titles_preserve_map_identity_on_save_and_legacy_export() {
                     assert_eq!(loaded.session.unwrap().play.game.state_hash(), hash);
                 }
             }
-            for input in [map.clone(), "install map 0".into()] {
+            for (is_explicit, input) in [(false, map.clone()), (true, "install map 0".into())] {
                 old.map = input;
                 let mut c = mount();
                 panel(&mut c);
                 read(&mut c, old.to_bytes().into());
+                // UI display label remains human-readable in both cases.
+                assert!(
+                    c.files
+                        .review
+                        .as_ref()
+                        .unwrap()
+                        .map()
+                        .label
+                        .ends_with("...")
+                );
                 hit(&mut c, Hit::Watch);
                 key(&mut c, Key::PageDown);
                 settle(&mut c);
@@ -775,7 +785,12 @@ fn long_installed_titles_preserve_map_identity_on_save_and_legacy_export() {
                 panel(&mut c);
                 let copy = MatchFile::decode(export(&mut c, Hit::Export)).unwrap();
                 assert_eq!(copy.core.map.hash, map);
-                assert!(copy.core.map.label.ends_with("..."));
+                if is_explicit {
+                    assert!(copy.core.map.label.ends_with("..."));
+                } else {
+                    // FingerprintOnly preserves the hash sentinel verbatim in exports.
+                    assert_eq!(copy.core.map.label, map);
+                }
                 if title.is_ascii() {
                     screen(&mut c, "long-title-legacy");
                 }
@@ -1361,6 +1376,67 @@ fn unsupported_included_generator_allows_repair_without_losing_other_picks() {
 }
 
 #[test]
+fn match_files_disclose_lua_entry_points_and_cross_zip_modules() {
+    use crate::game::mod_package::tests::libraries::chain;
+
+    fn check(c: &mut Client) {
+        let text = c.frame().0.texts().join(" ");
+        assert_eq!(text.matches("No Lua entry points").count(), 2, "{text}");
+        for label in [
+            "Lua AI",
+            "Gameplay Lua (1)",
+            "Lua map generator (not run)",
+            "Lua modules from other selected ZIPs",
+        ] {
+            assert!(text.contains(label), "{text}");
+        }
+    }
+
+    on_stack(|| {
+        let mut source = player(false);
+        source.open_mod_manager(chain(b"return {n=7}"));
+        source.apply_mods();
+        settle(&mut source);
+        start(&mut source, 15);
+        panel(&mut source);
+        check(&mut source);
+        let save = export(&mut source, Hit::Save);
+        hit(&mut source, Hit::Include);
+        check(&mut source);
+        let replay = export(&mut source, Hit::Export);
+        drop(source);
+
+        for bytes in [save.clone(), replay] {
+            let mut c = player(false);
+            panel(&mut c);
+            read(&mut c, bytes);
+            check(&mut c);
+        }
+
+        // A network recording without shared scripts still lists the ZIPs'
+        // capabilities, even though its match cannot run those programs.
+        let mut file = MatchFile::decode(save).unwrap();
+        file.core.journal.setup.skirmish.network = true;
+        let mut c = player(false);
+        let mut setup = glasnost_ui::setup::Setup::new(&c.install.as_ref().unwrap().setup);
+        setup.fixes = file.core.layers.play_fixes;
+        setup.resolve_colours(file.core.journal.setup.seed);
+        file.core.roster = Some(Roster {
+            option_source: None,
+            setup,
+            names: vec!["A".into(), "B".into()],
+            shared_scripts: false,
+        });
+        panel(&mut c);
+        read(&mut c, file.encode(false, false).unwrap().into());
+        let text = c.frame().0.texts().join(" ");
+        assert!(text.contains("Gameplay Lua (1)"), "{text}");
+        assert!(text.contains("scripts stay off"), "{text}");
+        assert!(!text.contains("can run Lua modules"), "{text}");
+    });
+}
+
+#[test]
 fn a_changed_disabled_generator_can_be_skipped_for_a_finished_layout() {
     use crate::game::mod_package::{ModLibrary, ModPackage};
     on_stack(|| {
@@ -1372,7 +1448,16 @@ fn a_changed_disabled_generator_can_be_skipped_for_a_finished_layout() {
         panel(&mut c);
         read(&mut c, save);
         assert!(c.files.review.as_ref().unwrap().file.layout.is_some());
-        assert!(c.frame().0.texts().join(" ").contains("Changed"));
+        let text = c.frame().0.texts().join(" ");
+        for label in [
+            "Changed",
+            "Lua map generator (not run)",
+            "Using instead",
+            "Gameplay Lua (1)",
+            "Lua modules from other selected ZIPs",
+        ] {
+            assert!(text.contains(label), "{text}");
+        }
         hit(&mut c, Hit::Load);
         assert!(
             c.files.error && c.files.note.contains("scripts differ"),
@@ -1493,7 +1578,9 @@ fn choose_each_replacement_on_a_full_list_without_changing_the_library() {
         panel(&mut c);
         read(&mut c, recording.encode(false, false).unwrap().into());
         hit(&mut c, Hit::Changes);
-        let _ = c.frame();
+        let text = c.frame().0.texts().join(" ");
+        assert!(text.contains("Lua map generator (not run)"), "{text}");
+        assert!(!text.contains("can run Lua modules"), "{text}");
         key(&mut c, Key::Enter);
         key(&mut c, Key::Enter);
         assert!(c.files.focus.shown && c.files.focus.at == Some(Hit::ToggleChanged(0)));
@@ -2211,6 +2298,7 @@ fn opening_network_recording_with_named_mod_ai_and_no_shared_scripts_fails_close
             setup: roster_setup,
             names: vec!["A".into(), "B".into()],
             shared_scripts: false,
+            option_source: None,
         });
         let encoded: Bytes = file.encode(false, false).unwrap().into();
 
@@ -2228,5 +2316,179 @@ fn opening_network_recording_with_named_mod_ai_and_no_shared_scripts_fails_close
             c.files.note
         );
         assert!(c.session.is_none());
+    });
+}
+
+#[test]
+fn option_only_zip_is_required_for_raw_replay_and_try_available_uses_recorded_values() {
+    use crate::game::mod_package::{ModPackage, tests::zip};
+    on_stack(|| {
+        let options_zip = |option: serde_json::Value| -> Bytes {
+            let manifest = serde_json::json!({
+                "schema":1,"id":"rules","name":"Rules","options":[option]
+            });
+            zip(&[("mod.json", manifest.to_string().as_bytes())]).into()
+        };
+        let boolean = |value| {
+            options_zip(serde_json::json!({
+                "key":"fog","label":"Fog","type":"bool","default":value
+            }))
+        };
+        let original = boolean(true);
+        let mut source = player(false);
+        source.select_mod(ModChoice::Loaded(Arc::new(
+            ModPackage::parse(&original).unwrap(),
+        )));
+        settle(&mut source);
+        start(&mut source, 24);
+        let game = &source.session.as_ref().unwrap().play.game;
+        let values = game.replay().mod_options.clone();
+        assert_eq!(values.len(), 1);
+        let hash = game.state_hash();
+        let raw = game.replay().to_bytes();
+        panel(&mut source);
+        let save = export(&mut source, Hit::Save);
+        drop(source);
+
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, raw.into());
+        hit(&mut c, Hit::Watch);
+        assert!(
+            c.files.error && c.files.note.contains("mod options"),
+            "{}",
+            c.files.note
+        );
+        assert!(c.session.is_none());
+        locate(&mut c, Hit::Add, original);
+        hit(&mut c, Hit::Watch);
+        assert!(c.files.viewer.is_some(), "{}", c.files.note);
+        key(&mut c, Key::PageDown);
+        settle(&mut c);
+        assert_eq!(c.session.as_ref().unwrap().play.game.state_hash(), hash);
+        panel(&mut c);
+        let copy = MatchFile::decode(export(&mut c, Hit::Export)).unwrap();
+        assert_eq!(copy.core.journal.mod_options, values);
+        drop(c);
+
+        let mut c = player(false);
+        panel(&mut c);
+        read(&mut c, save);
+        // Same owner and key with a different type cannot supply a missing ZIP.
+        let incompatible = options_zip(serde_json::json!({
+            "key":"fog","label":"Fog","type":"int","default":0,"min":0,"max":2,"step":1
+        }));
+        locate(&mut c, Hit::Locate, incompatible);
+        hit(&mut c, Hit::Load);
+        assert!(
+            c.files.error && c.files.note.contains("mod options"),
+            "{}",
+            c.files.note
+        );
+        assert!(c.session.is_none());
+        locate(&mut c, Hit::Locate, boolean(false));
+        hit(&mut c, Hit::Load);
+        let game = &c
+            .session
+            .as_ref()
+            .expect("compatible replacement")
+            .play
+            .game;
+        assert_eq!(game.replay().mod_options, values);
+        assert_eq!(game.state_hash(), hash);
+        assert!(c.active_mod().is_none());
+    });
+}
+
+#[test]
+fn deathmatch_save_discloses_inactive_package_scripts() {
+    on_stack(|| {
+        let mut c = player(false);
+        c.open_mod_manager(crate::game::mod_package::tests::libraries::chain(
+            b"return {n=7}",
+        ));
+        c.apply_mods();
+        settle(&mut c);
+        c.menu_press(MenuHit::Skirmish);
+        c.update(0);
+        c.setup_press(SetupHit::Deathmatch);
+        c.setup_press(SetupHit::Start_);
+        settle(&mut c);
+        let session = c.session.as_mut().expect("started");
+        assert_eq!(session.play.game.gameplay_script_count(), 0);
+        session.step();
+        panel(&mut c);
+        let check = |c: &mut Client| {
+            let text = c.frame().0.texts().join(" ");
+            assert!(text.contains("scripts stay off"), "{text}");
+            assert!(!text.contains("can run Lua modules"), "{text}");
+        };
+        check(&mut c);
+        let bytes = export(&mut c, Hit::Save);
+        read(&mut c, bytes);
+        check(&mut c);
+    });
+}
+
+#[test]
+fn cosmetic_only_mods_cannot_fill_required_replay_dependency_slots() {
+    use crate::game::mod_package::tests::zip;
+    use crate::game::mod_package::{ModPackage, Work};
+
+    on_stack(|| {
+        let cosmetic_bytes = zip(&[
+            (
+                "mod.json",
+                br#"{"schema":1,"name":"Cosmetic Sidecar","client_only":true,"vfx":"vfx.json"}"#,
+            ),
+            (
+                "vfx.json",
+                br#"{"schema":1,"beams":{"ray":{"duration_ms":150,"color":[255,100,0,255]}},"hooks":[{"on":"weapon","target":"LASER","beams":["ray"]}]}"#,
+            ),
+        ]);
+        let cosmetic_pkg = Arc::new(ModPackage::parse(&cosmetic_bytes).unwrap());
+        assert!(!cosmetic_pkg.is_shared_eligible());
+
+        // Dependencies::locate rejects client-only cosmetic ZIPs.
+        let locate_err = pollster::block_on(Box::pin(Dependencies::locate(
+            Bytes::from(cosmetic_bytes.clone()),
+            &mut Work::default(),
+        )))
+        .unwrap_err();
+        assert!(
+            locate_err.contains("Client-only visual mods"),
+            "{locate_err}"
+        );
+
+        // Hit::Enabled skips cosmetic-only enabled mods and leaves deps.extra empty.
+        let mut source = player(false);
+        start(&mut source, 10);
+        let mut old = source.session.as_ref().unwrap().play.game.replay().clone();
+        old.map = source.session.as_ref().unwrap().map_id.clone();
+
+        let mut c = player(false);
+        c.select_mod(crate::game::client::ModChoice::Loaded(cosmetic_pkg.clone()));
+        settle(&mut c);
+        assert!(c.active_mod().is_some());
+        panel(&mut c);
+        read(&mut c, old.to_bytes().into());
+        let review = c.files.review.as_mut().unwrap();
+        let accept_err = review
+            .deps
+            .accept(&review.file, cosmetic_pkg, true)
+            .unwrap_err();
+        assert!(
+            accept_err.contains("Client-only visual mods"),
+            "{accept_err}"
+        );
+        assert!(review.deps.extra.is_empty());
+
+        hit(&mut c, Hit::Enabled);
+        assert!(c.files.review.as_ref().unwrap().deps.extra.is_empty());
+        assert!(
+            c.files.note.contains("client-only visuals"),
+            "{}",
+            c.files.note
+        );
     });
 }

@@ -56,6 +56,7 @@ pub mod loops;
 pub mod mark;
 pub mod mind;
 pub mod mod_actions;
+pub mod mod_options;
 pub mod mp_triggers;
 pub mod mutation;
 pub mod naval;

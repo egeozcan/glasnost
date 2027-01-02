@@ -7,7 +7,10 @@ use super::{
     run_job,
 };
 use crate::game::{
-    mod_package::{Metadata, ModInput, ModPackage},
+    mod_package::{Metadata, ModInput, ModPackage, ProviderId},
+    mod_tileset::{BiomeBindingKind, DeclaredBiomeBinding, ResolvedBiomeTrace, generator_keys},
+    play::fault_text,
+    recording::map_label,
     session::content_hash,
 };
 use glasnost_sim::{
@@ -21,7 +24,42 @@ use std::sync::Arc;
 
 #[path = "client_mod_explain.rs"]
 mod explain;
+pub use crate::art::{ArtDiagnostic, ArtSeverity};
 pub use explain::Explanation;
+
+/// Results of all skirmishes, with declaration coverage across the entire selection.
+#[derive(Debug, Serialize)]
+pub struct CheckReport {
+    /// Played layouts in sampling order.
+    #[serde(rename = "matches")]
+    pub samples: Vec<Sample>,
+    /// One entry per declared tileset binding, independent of script log limits.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tileset_coverage: Vec<BiomeCoverageEntry>,
+}
+
+/// A presentation diagnostic and the skirmish that produced it.
+#[derive(Debug, Serialize)]
+pub struct CheckDiagnostic {
+    /// Omitted for the default or legacy AI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub named_ai: Option<String>,
+    /// Loader severity, provider, entry and reason.
+    #[serde(flatten)]
+    pub art: ArtDiagnostic,
+}
+
+impl std::fmt::Display for CheckDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(name) = &self.named_ai {
+            write!(f, "Named AI {name}: ")?;
+        }
+        if let Some(provider) = &self.art.provider {
+            write!(f, "{provider}: ")?;
+        }
+        f.write_str(&self.art.message)
+    }
+}
 
 /// Manifest name and optional metadata for one package in a selection.
 #[derive(Debug, Serialize)]
@@ -111,19 +149,276 @@ impl Selection {
     }
 
     /// Start one game per effective layout, including each design's preview.
-    pub fn check(&self, folder: PathBuf, options: Options<'_>) -> Result<Vec<Sample>, String> {
+    pub fn check(&self, folder: PathBuf, options: Options<'_>) -> Result<CheckReport, String> {
         self.run(&mut mount(folder)?, options)
     }
 
-    fn run(&self, c: &mut Client, options: Options<'_>) -> Result<Vec<Sample>, String> {
+    fn run(&self, c: &mut Client, options: Options<'_>) -> Result<CheckReport, String> {
         if !(1..=1_000_000).contains(&options.ticks) {
             return Err("Use --ticks between 1 and 1000000".into());
         }
-        self.visit(c, |c, target| play(c, target, options))
+        let mut sampled_meta: Vec<SampledMapMeta> = Vec::new();
+        let mut unsampled_installed: Vec<(usize, String, String, String)> = Vec::new();
+        let samples = self.visit_with_tileset_sampling(
+            c,
+            &mut sampled_meta,
+            &mut unsampled_installed,
+            |c, target, trace_out| play(c, target, options, trace_out),
+        )?;
+        let tileset_coverage = self.0.tilesets().map_or_else(Vec::new, |tilesets| {
+            classify_biome_coverage(
+                &tilesets.declared_bindings,
+                &sampled_meta,
+                &unsampled_installed,
+            )
+        });
+        Ok(CheckReport {
+            samples,
+            tileset_coverage,
+        })
     }
 }
 
 const MAX_SAMPLE_LOGS: usize = 64;
+/// Maximum additional matching installed maps sampled when a selection declares
+/// `tilesets` (§5 bounded coverage sampling).
+const MAX_EXTRA_TILESET_MAPS: usize = 4;
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+fn normalize_theater_id(label: &str) -> String {
+    label
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn provider_index(p: ProviderId) -> Option<usize> {
+    match p {
+        ProviderId::Package(i) => Some(i),
+        #[cfg(test)]
+        ProviderId::Loose => None,
+    }
+}
+
+/// Disjoint aggregate coverage status for a declared tileset biome binding (§5).
+/// Strict precedence: `Won > Shadowed > BudgetSkipped > Unmatched`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BiomeCoverageStatus {
+    /// Binding won biome resolution on at least one sampled map or generator.
+    Won,
+    /// Binding matched a sampled map or generator but lost to a higher-precedence binding or redefinition.
+    Shadowed,
+    /// Binding matched only unsampled installed maps skipped due to the extra-sample budget.
+    BudgetSkipped,
+    /// Binding matched neither sampled nor unsampled installed maps or generators.
+    Unmatched,
+}
+
+/// Structured coverage classification for one [`DeclaredBiomeBinding`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BiomeCoverageEntry {
+    /// Zero-based index of the provider package that declared this binding.
+    pub declaring_provider: usize,
+    /// Zero-based index of the provider supplying the winning biome definition, when `status` is `Won`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub winning_provider: Option<usize>,
+    /// Zero-based row in `matches` of the first win, or first shadowed match.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub row: Option<usize>,
+    /// Slug of the target biome declared by this binding.
+    pub biome_id: String,
+    /// Kind of binding (`"map_label"`, `"map_hash"`, `"generator_binding"`, `"auto_apply_theater"`, or `"explicit"`).
+    pub binding_kind: &'static str,
+    /// Normalized key matched by this binding (map label, map hash, generator design name, or theater).
+    pub binding_key: String,
+    /// Aggregate coverage classification for this binding.
+    pub status: BiomeCoverageStatus,
+    /// Reason code for a declaration that did not win.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    /// Zero-based index of the later provider package that superseded this binding, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub superseded_by_provider: Option<usize>,
+    /// Number of additional unsampled installed map rows that also matched this binding.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub also_matched_unsampled_rows: usize,
+}
+
+#[derive(Clone, Debug)]
+struct SampledMapMeta {
+    hash: String,
+    label: String,
+    theater: String,
+    design_name: Option<String>,
+    trace: Option<ResolvedBiomeTrace>,
+}
+
+fn binding_kind_str(kind: BiomeBindingKind) -> &'static str {
+    match kind {
+        BiomeBindingKind::ExplicitUiOrLua => "explicit",
+        BiomeBindingKind::GeneratorBinding => "generator_binding",
+        BiomeBindingKind::MapLabel => "map_label",
+        BiomeBindingKind::MapHash => "map_hash",
+        BiomeBindingKind::AutoApplyTheater => "auto_apply_theater",
+    }
+}
+
+fn binding_matches_map(
+    decl: &DeclaredBiomeBinding,
+    hash: &str,
+    label: &str,
+    theater: &str,
+) -> bool {
+    match decl.kind {
+        BiomeBindingKind::MapLabel | BiomeBindingKind::MapHash => {
+            decl.key.eq_ignore_ascii_case(label) || decl.key.eq_ignore_ascii_case(hash)
+        }
+        BiomeBindingKind::AutoApplyTheater => decl.key.eq_ignore_ascii_case(theater),
+        BiomeBindingKind::GeneratorBinding | BiomeBindingKind::ExplicitUiOrLua => false,
+    }
+}
+
+fn classify_biome_coverage(
+    declared: &[DeclaredBiomeBinding],
+    sampled: &[SampledMapMeta],
+    unsampled_installed: &[(usize, String, String, String)],
+) -> Vec<BiomeCoverageEntry> {
+    declared
+        .iter()
+        .map(|decl| {
+            let declaring_provider = provider_index(decl.declaring_provider).unwrap_or(usize::MAX);
+            let superseded_by_provider = decl.superseded_by_provider.and_then(provider_index);
+
+            // 1. Strict precedence: Won
+            let won_trace = sampled.iter().enumerate().find_map(|(row, s)| {
+                let trace = s.trace.as_ref()?;
+                let (kind, key) = &trace.binding_kind_and_key;
+                (trace.declaring_provider == Some(decl.declaring_provider)
+                    && (*kind == decl.kind || (kind.is_map() && decl.kind.is_map()))
+                    && key.eq_ignore_ascii_case(&decl.key)
+                    && trace.biome_id == decl.biome_id)
+                    .then_some((row, trace))
+            });
+
+            if let Some((row, trace)) = won_trace {
+                return BiomeCoverageEntry {
+                    declaring_provider,
+                    winning_provider: provider_index(trace.final_biome_provider),
+                    row: Some(row),
+                    biome_id: decl.biome_id.as_str().to_owned(),
+                    binding_kind: binding_kind_str(trace.binding_kind_and_key.0),
+                    binding_key: decl.key.clone(),
+                    status: BiomeCoverageStatus::Won,
+                    reason: None,
+                    superseded_by_provider: None,
+                    also_matched_unsampled_rows: 0,
+                };
+            }
+
+            let unsampled_matches = unsampled_installed
+                .iter()
+                .filter(|(_, h, l, t)| binding_matches_map(decl, h, l, t))
+                .count();
+
+            // 2. Strict precedence: Shadowed
+            let mut matched_sampled = sampled.iter().enumerate().filter(|(_, s)| {
+                if decl.kind == BiomeBindingKind::GeneratorBinding {
+                    s.design_name
+                        .as_deref()
+                        .is_some_and(|d| generator_keys(d).any(|key| key == decl.key))
+                } else {
+                    binding_matches_map(decl, &s.hash, &s.label, &s.theater)
+                }
+            });
+
+            if let Some((row, first)) = matched_sampled.next() {
+                let any_won =
+                    first.trace.is_some() || matched_sampled.any(|(_, s)| s.trace.is_some());
+                let reason = if decl.superseded_by_provider.is_some() && !any_won {
+                    Some("superseded_to_stock")
+                } else {
+                    Some("superseded_by_binding")
+                };
+                return BiomeCoverageEntry {
+                    declaring_provider,
+                    winning_provider: None,
+                    row: Some(row),
+                    biome_id: decl.biome_id.as_str().to_owned(),
+                    binding_kind: binding_kind_str(decl.kind),
+                    binding_key: decl.key.clone(),
+                    status: BiomeCoverageStatus::Shadowed,
+                    reason,
+                    superseded_by_provider,
+                    also_matched_unsampled_rows: unsampled_matches,
+                };
+            }
+
+            // 3. Strict precedence: BudgetSkipped
+            if unsampled_matches > 0 {
+                return BiomeCoverageEntry {
+                    declaring_provider,
+                    winning_provider: None,
+                    row: None,
+                    biome_id: decl.biome_id.as_str().to_owned(),
+                    binding_kind: binding_kind_str(decl.kind),
+                    binding_key: decl.key.clone(),
+                    status: BiomeCoverageStatus::BudgetSkipped,
+                    reason: Some("installed_sample_limit"),
+                    superseded_by_provider,
+                    also_matched_unsampled_rows: unsampled_matches,
+                };
+            }
+
+            // 4. Strict precedence: Unmatched
+            BiomeCoverageEntry {
+                declaring_provider,
+                winning_provider: None,
+                row: None,
+                biome_id: decl.biome_id.as_str().to_owned(),
+                binding_kind: binding_kind_str(decl.kind),
+                binding_key: decl.key.clone(),
+                status: BiomeCoverageStatus::Unmatched,
+                reason: Some("no_matching_map_or_generator"),
+                superseded_by_provider,
+                also_matched_unsampled_rows: 0,
+            }
+        })
+        .collect()
+}
+
+/// Drop guard scoping `Client::check_mode = true` to the entire `Selection::visit`.
+struct CheckModeGuard<'a>(&'a mut Client);
+
+impl<'a> CheckModeGuard<'a> {
+    fn enter(c: &'a mut Client) -> Self {
+        c.check_mode = true;
+        Self(c)
+    }
+}
+
+impl Drop for CheckModeGuard<'_> {
+    fn drop(&mut self) {
+        self.0.check_mode = false;
+    }
+}
+
+impl std::ops::Deref for CheckModeGuard<'_> {
+    type Target = Client;
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl std::ops::DerefMut for CheckModeGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+    }
+}
 
 /// A selected layout's content ID and position in the effective list.
 #[derive(Debug, Serialize)]
@@ -156,6 +451,9 @@ pub struct Sample {
     state: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     logs: Vec<String>,
+    /// Presentation notices across the primary and named-AI games.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<CheckDiagnostic>,
 }
 
 fn finish(c: &mut Client) {
@@ -169,7 +467,7 @@ pub fn check(
     folder: PathBuf,
     package: ModPackage,
     countries: Option<[&str; 2]>,
-) -> Result<Vec<Sample>, String> {
+) -> Result<CheckReport, String> {
     let mut library = ModLibrary::default();
     library.add(Arc::new(package))?;
     Selection::resolve(&library)?.check(
@@ -200,19 +498,58 @@ impl Selection {
         c: &mut Client,
         mut sample: impl FnMut(&mut Client, Target) -> Result<T, String>,
     ) -> Result<Vec<T>, String> {
+        let mut sampled_meta = Vec::new();
+        let mut unsampled = Vec::new();
+        self.visit_with_tileset_sampling(
+            c,
+            &mut sampled_meta,
+            &mut unsampled,
+            |c, target, _trace_out| sample(c, target),
+        )
+    }
+
+    fn visit_with_tileset_sampling<T>(
+        &self,
+        c: &mut Client,
+        sampled_meta: &mut Vec<SampledMapMeta>,
+        unsampled_installed: &mut Vec<(usize, String, String, String)>,
+        mut sample: impl FnMut(
+            &mut Client,
+            Target,
+            &mut Option<ResolvedBiomeTrace>,
+        ) -> Result<T, String>,
+    ) -> Result<Vec<T>, String> {
+        let mut c = CheckModeGuard::enter(c);
         let package = &self.0;
         if let Some(pack) = c.active_pack() {
             package.check_target(pack)?;
         }
         c.select_mod(ModChoice::Apply(package.clone()));
-        finish(c);
+        finish(&mut c);
         if c.active_mod().is_none() {
             return Err(c.status.clone());
         }
-        let install = c.install.as_ref().ok_or("Missing base game")?;
-        let installed = install.maps.len();
-        let first_id = install.map_hashes.first().cloned();
+        let (installed_count, installed_snapshot): (usize, Vec<(usize, String, String, String)>) = {
+            let install = c.install.as_ref().ok_or("Missing base game")?;
+            let rows = install
+                .maps
+                .iter()
+                .enumerate()
+                .map(|(row, (_, entry))| {
+                    let hash = install.map_hashes.get(row).cloned().unwrap_or_default();
+                    let label = map_label(entry.label.clone());
+                    let theater = install
+                        .map_info
+                        .get(row)
+                        .map(|m| normalize_theater_id(&m.facts.theater))
+                        .unwrap_or_default();
+                    (row, hash, label, theater)
+                })
+                .collect();
+            (install.maps.len(), rows)
+        };
         let mut samples = Vec::new();
+        let mut sampled_keys: Vec<(Option<usize>, String, String)> = Vec::new();
         let source = if package.maps.is_empty() {
             "installed"
         } else {
@@ -220,35 +557,117 @@ impl Selection {
         };
         for i in 0..package.maps.len().max(1) {
             c.menu_press(MenuHit::Skirmish);
-            let (index, id) = if let Some(map) = package.maps.get(i) {
-                (installed + i, content_hash(&map.bytes))
+            let (index, id, row_opt, label, theater) = if let Some(map) = package.maps.get(i) {
+                (
+                    installed_count + i,
+                    content_hash(&map.bytes),
+                    None,
+                    map_label(map.entry.label.clone()),
+                    normalize_theater_id(&map.info.facts.theater),
+                )
             } else {
-                (0, first_id.clone().ok_or("No installed skirmish map")?)
+                let first = installed_snapshot
+                    .first()
+                    .ok_or("No installed skirmish map")?;
+                (
+                    0,
+                    first.1.clone(),
+                    Some(first.0),
+                    first.2.clone(),
+                    first.3.clone(),
+                )
             };
+            let map_entries = c.map_list.entries().to_vec();
             c.shell
                 .setup
                 .as_mut()
                 .ok_or("Cannot open setup")?
-                .choose_map(index, c.map_list.entries());
+                .choose_map(index, &map_entries);
+            let mut trace = None;
             samples.push(
                 sample(
-                    c,
+                    &mut c,
                     Target {
                         source,
                         index: i + 1,
-                        map: id,
+                        map: id.clone(),
                         preview_logs: Vec::new(),
                     },
+                    &mut trace,
                 )
                 .map_err(|why| format!("{source} {}: {why}", i + 1))?,
             );
+            sampled_keys.push((row_opt, id.clone(), label.clone()));
+            sampled_meta.push(SampledMapMeta {
+                hash: id,
+                label,
+                theater,
+                design_name: None,
+                trace,
+            });
+        }
+        // When the selection declares `tilesets`, additionally sample up to
+        // MAX_EXTRA_TILESET_MAPS (4) distinct matching installed maps in
+        // deterministic install order, recording remaining matching rows as
+        // unsampled for disjoint coverage classification (§5).
+        if let Some(tilesets) = package.tilesets() {
+            let mut extra_sampled = 0usize;
+            for (row, hash, label, theater) in &installed_snapshot {
+                let matches_any = tilesets
+                    .declared_bindings
+                    .iter()
+                    .any(|decl| binding_matches_map(decl, hash, label, theater));
+                if !matches_any {
+                    continue;
+                }
+                let already_sampled = sampled_keys.iter().any(|(r, h, l)| {
+                    *r == Some(*row) && h == hash && l.eq_ignore_ascii_case(label)
+                });
+                if already_sampled {
+                    continue;
+                }
+                if extra_sampled < MAX_EXTRA_TILESET_MAPS {
+                    extra_sampled += 1;
+                    c.menu_press(MenuHit::Skirmish);
+                    let map_entries = c.map_list.entries().to_vec();
+                    c.shell
+                        .setup
+                        .as_mut()
+                        .ok_or("Cannot open setup")?
+                        .choose_map(*row, &map_entries);
+                    let mut trace = None;
+                    samples.push(
+                        sample(
+                            &mut c,
+                            Target {
+                                source: "tileset_installed",
+                                index: row + 1,
+                                map: hash.clone(),
+                                preview_logs: Vec::new(),
+                            },
+                            &mut trace,
+                        )
+                        .map_err(|why| format!("tileset_installed {}: {why}", row + 1))?,
+                    );
+                    sampled_keys.push((Some(*row), hash.clone(), label.clone()));
+                    sampled_meta.push(SampledMapMeta {
+                        hash: hash.clone(),
+                        label: label.clone(),
+                        theater: theater.clone(),
+                        design_name: None,
+                        trace,
+                    });
+                } else {
+                    unsampled_installed.push((*row, hash.clone(), label.clone(), theater.clone()));
+                }
+            }
         }
         for (i, design) in package.generators.iter().enumerate() {
             c.menu_press(MenuHit::Skirmish);
             c.setup_press(SetupHit::OpenMaps);
             c.generation.select_mod_design(i)?;
             c.generate_press(GenHit::Open);
-            finish(c);
+            finish(&mut c);
             let draft = c.generation.draft.as_ref().ok_or_else(|| {
                 format!(
                     "{}: {}",
@@ -257,6 +676,8 @@ impl Selection {
                 )
             })?;
             let id = content_hash(&draft.map.bytes);
+            let label = map_label(draft.map.entry.label.clone());
+            let theater = normalize_theater_id(&draft.map.info.facts.theater);
             let preview_logs: Vec<String> = draft
                 .logs
                 .iter()
@@ -264,21 +685,30 @@ impl Selection {
                 .map(|line| format!("mapgen: {line}"))
                 .collect();
             c.generate_press(GenHit::Use);
+            let mut trace = None;
             samples.push(
                 sample(
-                    c,
+                    &mut c,
                     Target {
                         source: "generators",
                         index: i + 1,
-                        map: id,
+                        map: id.clone(),
                         preview_logs,
                     },
+                    &mut trace,
                 )
                 .map_err(|why| format!("{}: {why}", design.name))?,
             );
+            sampled_meta.push(SampledMapMeta {
+                hash: id,
+                label,
+                theater,
+                design_name: Some(design.name.clone()),
+                trace,
+            });
         }
         c.select_mod(ModChoice::Remove);
-        finish(c);
+        finish(&mut c);
         if c.active_mod().is_some() {
             return Err(c.status.clone());
         }
@@ -286,7 +716,12 @@ impl Selection {
     }
 }
 
-fn play(c: &mut Client, mut target: Target, options: Options<'_>) -> Result<Sample, String> {
+fn play(
+    c: &mut Client,
+    mut target: Target,
+    options: Options<'_>,
+    trace_out: &mut Option<ResolvedBiomeTrace>,
+) -> Result<Sample, String> {
     let install = c.install.as_ref().ok_or("Missing base game")?;
     let mut seats = [None; 2];
     if let Some(names) = options.countries {
@@ -316,12 +751,12 @@ fn play(c: &mut Client, mut target: Target, options: Options<'_>) -> Result<Samp
     c.setup_press(SetupHit::Start_);
     finish(c);
     let package = c.active_mod().ok_or("Mod lost during start")?;
-    let (lua, art) = (
-        package.ai.is_some() || !package.ais.is_empty(),
-        !package.art.is_empty(),
-    );
+    let lua = package.ai.is_some() || !package.ais.is_empty();
+    let has_presentation =
+        !package.art.is_empty() || package.vfx().is_some() || package.tilesets().is_some();
     let scripts = package.scripts.len();
     let session = c.session.as_mut().ok_or_else(|| c.status.clone())?;
+    *trace_out = session.resolved_biome_trace().cloned();
     if session.map_id != target.map {
         return Err("The selected layout did not reach the match".into());
     }
@@ -367,36 +802,54 @@ fn play(c: &mut Client, mut target: Target, options: Options<'_>) -> Result<Samp
         }
     }
     let mut logs = std::mem::take(&mut target.preview_logs);
-    logs.truncate(MAX_SAMPLE_LOGS);
-    session
-        .play
-        .capture_script_logs(MAX_SAMPLE_LOGS.saturating_sub(logs.len()));
-    sample_ticks(session, options.ticks)?;
-    logs.extend(session.play.take_captured_script_logs());
-    if art && let Some(why) = session.art_warning() {
-        return Err(why.to_owned());
-    }
-    let game = &session.play.game;
+    let mut diagnostics = Vec::new();
+    let primary_name = if has_legacy_ai {
+        None
+    } else {
+        named_ais.first().map(String::as_str)
+    };
+    let mut tick_failure = sample_session(
+        session,
+        options.ticks,
+        primary_name,
+        &mut logs,
+        has_presentation.then_some(&mut diagnostics),
+    )
+    .err();
+    let (rules_hash, seed, script_activations, ticks, state) = {
+        let game = &session.play.game;
+        (
+            game.world.rules().hash.clone(),
+            game.replay().setup.seed,
+            game.gameplay_activations().to_vec(),
+            game.replay().ticks,
+            game.state_hash(),
+        )
+    };
     let mut sample = Sample {
         target,
-        rules_hash: game.world.rules().hash.clone(),
-        seed: game.replay().setup.seed,
+        rules_hash,
+        seed,
         lua,
         named_ais: named_ais.clone(),
         scripts,
-        script_activations: game.gameplay_activations().to_vec(),
+        script_activations,
         credits_setting,
         starting_credits,
         starting_units,
         starting_buildings,
         start,
-        ticks: game.replay().ticks,
-        state: game.state_hash(),
+        ticks,
+        state,
         logs,
+        diagnostics,
     };
     c.session_event(SessionEvent::Leave);
     let extra_start = usize::from(!has_legacy_ai);
     for (idx, name) in named_ais.iter().enumerate().skip(extra_start) {
+        if tick_failure.is_some() {
+            break;
+        }
         let script_id = glasnost_ai::scripts::MOD_ID_BASE + idx as u8;
         c.menu_press(MenuHit::Skirmish);
         let setup = c.shell.setup.as_mut().ok_or("Cannot open setup")?;
@@ -419,15 +872,49 @@ fn play(c: &mut Client, mut target: Target, options: Options<'_>) -> Result<Samp
             c.session_event(SessionEvent::Leave);
             return Err(format!("Named AI {name} did not reach the skirmish"));
         }
-        session
-            .play
-            .capture_script_logs(MAX_SAMPLE_LOGS.saturating_sub(sample.logs.len()));
-        let res = sample_ticks(session, options.ticks);
-        sample.logs.extend(session.play.take_captured_script_logs());
+        let res = sample_session(
+            session,
+            options.ticks,
+            Some(name),
+            &mut sample.logs,
+            has_presentation.then_some(&mut sample.diagnostics),
+        );
         c.session_event(SessionEvent::Leave);
-        res.map_err(|why| format!("Named AI {name}: {why}"))?;
+        tick_failure = res.err().map(|why| format!("Named AI {name}: {why}"));
+    }
+    let art_errors = sample
+        .diagnostics
+        .iter()
+        .filter(|diag| diag.art.severity == ArtSeverity::Error)
+        .map(ToString::to_string);
+    let errors: Vec<_> = tick_failure.into_iter().chain(art_errors).collect();
+    if !errors.is_empty() {
+        return Err(errors.join("\n"));
     }
     Ok(sample)
+}
+
+fn sample_session(
+    session: &mut Session,
+    ticks: u32,
+    named_ai: Option<&str>,
+    logs: &mut Vec<String>,
+    diagnostics: Option<&mut Vec<CheckDiagnostic>>,
+) -> Result<(), String> {
+    session
+        .play
+        .capture_script_logs(MAX_SAMPLE_LOGS.saturating_sub(logs.len()));
+    let result = sample_ticks(session, ticks);
+    logs.extend(session.play.take_captured_script_logs());
+    // Loader diagnostics persist for the session. Read them once alongside any
+    // live errors, before Leave tears down this primary or named-AI game.
+    if let Some(diagnostics) = diagnostics {
+        diagnostics.extend(session.art_diagnostics().map(|art| CheckDiagnostic {
+            named_ai: named_ai.map(str::to_owned),
+            art,
+        }));
+    }
+    result
 }
 
 fn sample_ticks(session: &mut Session, ticks: u32) -> Result<(), String> {
@@ -443,10 +930,18 @@ fn sample_ticks(session: &mut Session, ticks: u32) -> Result<(), String> {
                 "Simulation failed at tick {tick}. Check the rules and map."
             ));
         }
-        if let Some((_, fault)) = session.play.game.lua_faults().next() {
+        if let Some((house, fault)) = session.play.game.lua_faults().next() {
+            let fault = fault_text(
+                fault,
+                session.play.game.lua_fault_location(house).as_deref(),
+            );
             return Err(format!("Lua AI: {fault}"));
         }
         if let Some((index, at, fault)) = session.play.game.gameplay_faults().next() {
+            let fault = fault_text(
+                fault,
+                session.play.game.gameplay_fault_location(index).as_deref(),
+            );
             let source = session
                 .play
                 .script_sources
@@ -476,21 +971,37 @@ mod tests {
     };
     use serde_json::json;
 
+    // spec: S-0009, S-0412. A base vehicle keeps both seats in the game.
+    const BASE: &str = "[General]\nBaseUnit=Cart\n[VehicleTypes]\n0=Cart\n[Cart]\nOwner=East,West\nStrength=50\nCost=100\n[MultiplayerDialogSettings]\nBases=yes\n";
+
     fn client() -> Client {
         let mut c = Client::new();
         c.resize((960, 600));
-        // spec: S-0009, S-0412. A base vehicle keeps both seats in the game.
-        c.mount(files_with_rules(
-            "[General]\nBaseUnit=Cart\n[VehicleTypes]\n0=Cart\n[Cart]\nOwner=East,West\nStrength=50\nCost=100\n[MultiplayerDialogSettings]\nBases=yes\n",
-        ));
+        c.mount(files_with_rules(BASE));
         finish(&mut c);
         c
+    }
+
+    fn package(files: &[(&str, &[u8])]) -> Arc<ModPackage> {
+        Arc::new(ModPackage::parse(&zip(files)).unwrap())
+    }
+
+    fn tileset(name: &str, bindings: serde_json::Value) -> Arc<ModPackage> {
+        let manifest =
+            json!({"schema":1,"name":name,"client_only":true,"tilesets":"tilesets.json"});
+        let mut tiles = bindings;
+        tiles["schema"] = json!(1);
+        tiles["biomes"] = json!([{"id":"ash","name":name}]);
+        package(&[
+            ("mod.json", manifest.to_string().as_bytes()),
+            ("tilesets.json", tiles.to_string().as_bytes()),
+        ])
     }
 
     fn sample(files_in_zip: &[(&str, &[u8])]) -> Result<Vec<Sample>, String> {
         let package = ModPackage::parse(&zip(files_in_zip)).unwrap();
         let mut c = client();
-        let samples = Selection::resolve(&ModLibrary::single(Arc::new(package)))?.run(
+        let report = Selection::resolve(&ModLibrary::single(Arc::new(package)))?.run(
             &mut c,
             Options {
                 countries: Some(["West", "East"]),
@@ -498,7 +1009,7 @@ mod tests {
             },
         )?;
         assert!(c.idle_menu() && c.active_mod().is_none());
-        Ok(samples)
+        Ok(report.samples)
     }
 
     fn patch(name: &str, sim: serde_json::Value) -> Arc<ModPackage> {
@@ -511,6 +1022,42 @@ mod tests {
             ]))
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn explanations_identify_same_named_templates_from_distinct_providers() {
+        let mut library = ModLibrary::default();
+        for (id, money) in [("early", 5000), ("late", 7000)] {
+            let manifest = json!({"schema":1,"id":id,"name":id,"version":"1",
+                "exports":{"rules":[{"name":"setup","file":"setup.jsonc"}]}});
+            let patch =
+                json!({"schema":1,"mode":"patch","sim":{"general":{"economy":{"money":money}}}});
+            library
+                .add(Arc::new(
+                    ModPackage::parse(&zip(&[
+                        ("mod.json", manifest.to_string().as_bytes()),
+                        ("setup.jsonc", patch.to_string().as_bytes()),
+                    ]))
+                    .unwrap(),
+                ))
+                .unwrap();
+        }
+        let manifest = json!({"schema":1,"name":"Combined",
+            "dependencies":[{"id":"early","version":"1"},{"id":"late","version":"1"}],
+            "imports":{"rules":[{"from":"early","name":"setup"},{"from":"late","name":"setup"}]}});
+        library
+            .add(Arc::new(
+                ModPackage::parse(&zip(&[("mod.json", manifest.to_string().as_bytes())])).unwrap(),
+            ))
+            .unwrap();
+        let selection = Selection::resolve(&library).unwrap();
+        let explanations = selection
+            .explain_with(&mut client(), "sim.general.economy.money")
+            .unwrap();
+        let explanation = json!(explanations[0]);
+        assert_eq!(explanation["history"][0]["layer"], "early:setup");
+        assert_eq!(explanation["history"][1]["layer"], "late:setup");
+        assert_eq!(explanation["value"], 7000);
     }
 
     #[test]
@@ -551,7 +1098,7 @@ mod tests {
                 ticks: 3,
                 countries: Some(["West", "East"]),
             };
-            let samples = mods.run(&mut c, options).unwrap();
+            let samples = mods.run(&mut c, options).unwrap().samples;
             assert_eq!(samples[0].seed, u32::MAX);
             assert_eq!(samples[0].ticks, 3);
             assert_eq!(samples[0].credits_setting, expected);
@@ -651,7 +1198,7 @@ mod tests {
         let selection = Selection::resolve(&library).unwrap();
         let mut c = client();
         let short = selection.run(&mut c, Options::default()).unwrap();
-        assert_eq!(short[0].script_activations, [0]);
+        assert_eq!(short.samples[0].script_activations, [0]);
         let error = selection
             .run(
                 &mut c,
@@ -705,7 +1252,8 @@ mod tests {
                     ..Options::default()
                 },
             )
-            .unwrap();
+            .unwrap()
+            .samples;
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].target.map, expected);
         assert_eq!(result[1].target.source, "generators");
@@ -730,6 +1278,28 @@ mod tests {
         let error = sample_ticks(session, 90).unwrap_err();
         assert!(error.contains("Simulation failed"), "{error}");
         assert!(!error.contains("private"));
+    }
+
+    #[test]
+    fn option_defaults_reach_the_checked_generators_and_all_skirmishes() {
+        let samples = sample(&[
+            ("mod.json", br#"{"schema":1,"name":"Tide","options":[
+                {"type":"bool","key":"waves","label":"Enable waves","default":true},
+                {"type":"int","key":"count","label":"Count","min":-9,"max":9,"step":3,"default":-3},
+                {"type":"enum","key":"sky","label":"Sky","choices":[{"id":"dry","label":"Sun"},{"id":"wet","label":"Rain"}],"default":"wet"}
+            ],"generators":[{"name":"Bay","file":"bay.lua"}],
+            "scripts":[{"file":"game.lua","events":["start"]}]}"#),
+            ("bay.lua",br#"map.require_version(1)
+                local o=map.options
+                if not o.waves or o.count~=-3 or o.sky~="wet" then missing() end
+                for _,p in ipairs(map.ring(55)) do map.start(p.x,p.y) end"#),
+            ("game.lua",br#"local o=game.options
+                if not o.waves or o.count~=-3 or o.sky~="wet" then missing() end"#),
+        ]).unwrap();
+        assert_eq!(samples.len(), 2);
+        for sample in samples {
+            assert_eq!(sample.script_activations, [1]);
+        }
     }
 
     #[test]
@@ -831,6 +1401,84 @@ mod tests {
             ])
             .unwrap_err();
             assert!(why.contains(expected), "{why}");
+        }
+    }
+
+    #[test]
+    fn shared_module_runs_in_every_host_and_reports_the_original_failing_line() {
+        let manifest = json!({
+            "schema":1, "name":"Consumer",
+            "dependencies":[{"id":"base","version":"1"}],
+            "imports":{"modules":[{"from":"base","name":"tools.probe","as":"probe"}]},
+            "ai":"ai.lua", "ais":[{"name":"Sidekick","file":"side.lua"}],
+            "scripts":[{"file":"first.lua","events":["start"]},{"file":"second.lua","events":["start"],"api_version":2}],
+            "generators":[{"name":"Bay","file":"bay.lua"}]
+        });
+        let consumer = Arc::new(ModPackage::parse(&zip(&[
+            ("mod.json", manifest.to_string().as_bytes()),
+            ("ai.lua", b"local f = require('probe') f('legacy')"),
+            ("side.lua", b"local f = require('probe') f('named')"),
+            ("first.lua", b"local f = require('probe') f('first')"),
+            ("second.lua", b"local f = require('probe') f('second')"),
+            ("bay.lua", b"map.require_version(1) local f = require('probe') f('design') for _,p in ipairs(map.ring(55)) do map.start(p.x,p.y) end"),
+        ])).unwrap());
+        let check = |fail: &str| {
+            let module = format!(
+                r#"return function(role)
+                    if role == '{fail}' then
+                        missing()
+                    end
+                    if map then
+                        if not map.options.enabled then missing() end
+                        map.log(role)
+                    else
+                        if (role == 'first' or role == 'second') and not game.options.enabled then
+                            missing()
+                        end
+                        game.log(role)
+                    end
+                end"#
+            );
+            let provider = ModPackage::parse(&zip(&[
+                (
+                    "mod.json",
+                    br#"{"schema":1,"id":"base","name":"Library","version":"1",
+                    "options":[{"type":"bool","key":"enabled","label":"Enable","default":true}],
+                    "modules":[{"name":"tools.probe","file":"probe.lua"}],
+                    "exports":{"modules":["tools.probe"]}}"#,
+                ),
+                ("probe.lua", module.as_bytes()),
+            ]))
+            .unwrap();
+            let mut library = ModLibrary::single(Arc::new(provider));
+            library.add(consumer.clone()).unwrap();
+            Selection::resolve(&library).unwrap().run(
+                &mut client(),
+                Options {
+                    ticks: 20,
+                    ..Options::default()
+                },
+            )
+        };
+        let samples = check("none").unwrap().samples;
+        assert_eq!(samples.len(), 2);
+        for role in ["legacy", "named", "first", "second", "design"] {
+            assert!(
+                samples[1].logs.iter().any(|line| line.ends_with(role)),
+                "{role}"
+            );
+        }
+        for (role, label) in [
+            ("legacy", "Lua AI"),
+            ("named", "Sidekick"),
+            ("second", "Gameplay script 2"),
+            ("design", "Bay"),
+        ] {
+            let err = check(role).unwrap_err();
+            assert!(
+                err.contains(label) && err.contains("base:tools.probe line 3"),
+                "{err}"
+            );
         }
     }
 
@@ -989,7 +1637,8 @@ mod tests {
                     ..Options::default()
                 },
             )
-            .unwrap();
+            .unwrap()
+            .samples;
         assert_eq!(samples.len(), 2);
         // Sample 0: installed map with gameplay + AI logs.
         let s0 = json!(samples[0]);
@@ -1051,6 +1700,429 @@ mod tests {
     }
 
     #[test]
+    fn animation_fallbacks_warn_and_all_invalid_entries_fail_in_primary_and_named_games() {
+        let ai = package(&[
+            ("mod.json", br#"{"schema":1,"name":"Players","ai":"main.lua","ais":[{"name":"Scout","file":"scout.lua"}]}"#),
+            ("main.lua", b"memory.n = 1"),
+            ("scout.lua", b"memory.n = 2"),
+        ]);
+        let (doc, data) = crate::art::tests::triangle(2);
+        let glb = crate::art::tests::glb(doc, data);
+        let obj = b"v 0 0 0\nv 1 0 0\nv 0 0 1\nf 1 2 3\n";
+        for (file, bytes, reason) in [
+            ("cart.glb", glb.as_slice(), "clip not found"),
+            ("cart.obj", obj.as_slice(), "unsupported on OBJ"),
+        ] {
+            // The unique suffix is beyond the menu's 36-character label limit.
+            let missing = |i: usize| format!("MissingVehicleFromSyntheticCheckerFixture{i}");
+            let check = |invalid: usize| {
+                let mut entries =
+                    vec![json!({"model":"Cart","file":file,"animations":{"idle":"absent"}})];
+                entries.extend((1..=invalid).map(|i| json!({"model":missing(i),"file":file})));
+                let manifest = json!({"version":2,"entries":entries});
+                let art = package(&[
+                    ("mod.json", br#"{"schema":1,"name":"Models","client_only":true,"art":"glasnost-art/pack.json"}"#),
+                    ("glasnost-art/pack.json", manifest.to_string().as_bytes()),
+                    (&format!("glasnost-art/{file}"), bytes),
+                ]);
+                let mut library = ModLibrary::single(ai.clone());
+                library.add(art).unwrap();
+                Selection::resolve(&library).unwrap().run(
+                    &mut client(),
+                    Options {
+                        ticks: 1,
+                        ..Options::default()
+                    },
+                )
+            };
+            let report = check(0).unwrap();
+            let diagnostics = &report.samples[0].diagnostics;
+            assert_eq!(diagnostics.len(), 2);
+            assert_eq!(diagnostics[0].named_ai, None);
+            assert_eq!(diagnostics[1].named_ai.as_deref(), Some("Scout"));
+            for d in diagnostics {
+                assert_eq!(d.art.severity, ArtSeverity::Warning);
+                assert_eq!(d.art.entry, Some(1));
+                assert_eq!(d.art.provider.as_deref(), Some("Models"));
+                assert!(d.art.message.contains(reason));
+            }
+            let serialized = json!(report);
+            assert_eq!(
+                serialized["matches"][0]["diagnostics"][1]["severity"],
+                "warning"
+            );
+            assert!(serialized.get("tileset_coverage").is_none());
+
+            let error = check(30).unwrap_err();
+            assert_eq!(error.lines().count(), 60, "{error}");
+            for i in 1..=30 {
+                let entry = format!("Models: glasnost-art entry {} skipped", i + 1);
+                assert_eq!(error.matches(&entry).count(), 2, "{error}");
+                assert_eq!(
+                    error.matches(&format!("Named AI Scout: {entry}")).count(),
+                    1
+                );
+                assert_eq!(
+                    error
+                        .matches(&format!("model {}, {file}", missing(i)))
+                        .count(),
+                    2
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn imported_sheet_reaches_checker_and_skirmish_sessions() {
+        fn start(c: &mut Client) -> bool {
+            c.setup_press(SetupHit::Start_);
+            finish(c);
+            let session = c.session.as_ref().unwrap();
+            let hd = session
+                .loaded
+                .live
+                .as_ref()
+                .unwrap()
+                .has_hd_vehicle_effect();
+            c.session_event(SessionEvent::Leave);
+            hd
+        }
+
+        let library = crate::game::mod_package::tests::libraries::chain(b"return {n=7}");
+        let selection = Selection::resolve(&library).unwrap();
+        let mut c = client();
+        let checked = selection.visit(&mut c, |c, _| Ok(start(c))).unwrap();
+        assert_eq!(checked, [true, true]);
+
+        c.open_mod_manager(library);
+        c.apply_mods();
+        finish(&mut c);
+        c.menu_press(MenuHit::Skirmish);
+        assert!(start(&mut c));
+    }
+
+    #[test]
+    fn interleaved_cosmetics_warn_and_keep_checker_and_match_order_distinct() {
+        fn names(name: &str, cosmetic: bool) -> Arc<ModPackage> {
+            let manifest =
+                json!({"schema":1,"name":name,"client_only":cosmetic,"strings":"strings.json"});
+            let strings = json!({"schema":1,"countries":{"East":name}});
+            package(&[
+                ("mod.json", manifest.to_string().as_bytes()),
+                ("strings.json", strings.to_string().as_bytes()),
+            ])
+        }
+
+        fn winner(c: &mut Client) -> String {
+            c.setup_press(SetupHit::Start_);
+            finish(c);
+            let session = c.session.as_ref().unwrap();
+            let name = session
+                .strings
+                .as_ref()
+                .unwrap()
+                .find_country("East")
+                .unwrap()
+                .to_owned();
+            c.session_event(SessionEvent::Leave);
+            name
+        }
+
+        let mut library = ModLibrary::single(names("Cosmetic", true));
+        library.add(names("Shared", false)).unwrap();
+        let selection = Selection::resolve(&library).unwrap();
+        let hint = "Move client-only cosmetics to the end";
+        assert_eq!(selection.names(), ["Cosmetic", "Shared"]);
+        assert_eq!(
+            selection
+                .notices()
+                .iter()
+                .filter(|n| n.contains(hint))
+                .count(),
+            1
+        );
+        let mut c = client();
+        let checked = selection.visit(&mut c, |c, _| Ok(winner(c))).unwrap();
+        assert_eq!(checked, ["Shared"]);
+
+        c.open_mod_manager(library.clone());
+        let text = c.frame().0.texts().join(" ");
+        assert!(text.contains(hint), "{text}");
+        c.apply_mods();
+        finish(&mut c);
+        c.menu_press(MenuHit::Skirmish);
+        assert_eq!(winner(&mut c), "Cosmetic");
+
+        assert!(library.sort_by_dependencies().unwrap());
+        let sorted = Selection::resolve(&library).unwrap();
+        assert_eq!(sorted.names(), ["Shared", "Cosmetic"]);
+        assert!(!sorted.notices().iter().any(|n| n.contains(hint)));
+    }
+
+    #[test]
+    fn hash_shaped_map_labels_win_on_default_and_extra_installed_rows() {
+        use crate::game::client::generation_tests::files_with_titles;
+
+        const LABEL: &str = "map-0000000000000000";
+        for (row, first, last) in [(0, LABEL, None), (1, "North", Some(LABEL))] {
+            let mut c = Client::new();
+            c.resize((960, 600));
+            c.mount(files_with_titles(BASE, false, first, last));
+            finish(&mut c);
+            let hash = &c.install.as_ref().unwrap().map_hashes[row];
+            assert_ne!(hash, LABEL);
+            let mut bindings = json!({"map_bindings":{"MAP-0000000000000000":"ash"}});
+            if row == 0 {
+                // Same provider and slug, but the hash loses to the label.
+                // Leave this out on the later row so only the label can trigger sampling.
+                bindings["map_bindings"][hash] = json!("ash");
+            }
+            let library = ModLibrary::single(tileset("Ash", bindings));
+            let report = Selection::resolve(&library)
+                .unwrap()
+                .run(
+                    &mut c,
+                    Options {
+                        ticks: 1,
+                        ..Options::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(report.samples.len(), row + 1);
+            let entries = &report.tileset_coverage;
+            assert_eq!(
+                entries
+                    .iter()
+                    .filter(|e| e.status == BiomeCoverageStatus::Won)
+                    .count(),
+                1
+            );
+            let label = entries.iter().find(|e| e.binding_key == LABEL).unwrap();
+            assert_eq!(label.status, BiomeCoverageStatus::Won);
+            assert_eq!(label.binding_kind, "map_label");
+            assert_eq!(label.row, Some(row));
+            if row == 0 {
+                let other = entries.iter().find(|e| e.binding_key != LABEL).unwrap();
+                assert_eq!(other.status, BiomeCoverageStatus::Shadowed);
+            }
+        }
+    }
+
+    #[test]
+    fn public_check_reports_tileset_providers_and_unmatched_once_with_full_logs() {
+        let mut library = ModLibrary::single(tileset(
+            "First",
+            json!({
+                "map_bindings":{"North":"ash","Unseen":"ash"}
+            }),
+        ));
+        library.add(tileset("Last", json!({}))).unwrap();
+        library
+            .add(package(&[
+                (
+                    "mod.json",
+                    br#"{"schema":1,"name":"Logs","scripts":[{"file":"log.lua","every":1}]}"#,
+                ),
+                ("log.lua", b"game.log('step')"),
+            ]))
+            .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        for file in files_with_rules(BASE) {
+            let bytes =
+                pollster::block_on(file.source.read_at(0, file.source.len() as usize)).unwrap();
+            std::fs::write(folder.path().join(file.path), bytes).unwrap();
+        }
+        let report = Selection::resolve(&library)
+            .unwrap()
+            .check(folder.path().to_owned(), Options::default())
+            .unwrap();
+        assert_eq!(report.samples.len(), 1);
+        assert_eq!(report.samples[0].logs.len(), MAX_SAMPLE_LOGS);
+        assert!(report.samples[0].logs.iter().all(|l| l.contains("step")));
+        let serialized = json!(report);
+        let entries = serialized["tileset_coverage"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["status"], "won");
+        assert_eq!(entries[0]["declaring_provider"], 0);
+        assert_eq!(entries[0]["winning_provider"], 1);
+        assert_eq!(entries[0]["binding_kind"], "map_label");
+        assert_eq!(entries[0]["binding_key"], "north");
+        assert_eq!(entries[0]["row"], 0);
+        assert_eq!(entries[1]["status"], "unmatched");
+        assert_eq!(entries[1]["binding_key"], "unseen");
+        assert_eq!(entries[1]["reason"], "no_matching_map_or_generator");
+        assert_eq!(serialized.to_string().matches("unseen").count(), 1);
+    }
+
+    #[test]
+    fn generator_coverage_credits_only_the_winning_exact_or_alias_binding() {
+        let design = package(&[
+            ("mod.json", br#"{"schema":1,"name":"Maps","generators":[{"name":"River","file":"river.lua"}]}"#),
+            ("river.lua", b"map.require_version(1) for _, p in ipairs(map.ring(55)) do map.start(p.x,p.y) end"),
+        ]);
+        for exact in [true, false] {
+            let mut library = ModLibrary::single(tileset(
+                "Alias",
+                json!({"generator_bindings":{"river":"ash"}}),
+            ));
+            let bindings = if exact {
+                json!({"generator_bindings":{"mod river":"ash"}})
+            } else {
+                json!({})
+            };
+            library.add(tileset("Exact", bindings)).unwrap();
+            library.add(design.clone()).unwrap();
+            let report = Selection::resolve(&library)
+                .unwrap()
+                .run(
+                    &mut client(),
+                    Options {
+                        ticks: 1,
+                        ..Options::default()
+                    },
+                )
+                .unwrap();
+            let entries = &report.tileset_coverage;
+            let winners: Vec<_> = entries
+                .iter()
+                .filter(|e| e.status == BiomeCoverageStatus::Won)
+                .collect();
+            assert_eq!(winners.len(), 1, "{entries:?}");
+            assert_eq!(
+                winners[0].binding_key,
+                if exact { "mod river" } else { "river" }
+            );
+            assert_eq!(winners[0].declaring_provider, usize::from(exact));
+            assert_eq!(winners[0].winning_provider, Some(1));
+            assert_eq!(winners[0].row, Some(1));
+            if exact {
+                assert_eq!(entries[0].binding_key, "river");
+                assert_eq!(entries[0].status, BiomeCoverageStatus::Shadowed);
+                assert_eq!(entries[0].reason, Some("superseded_by_binding"));
+            }
+        }
+    }
+
+    #[test]
+    fn tileset_coverage_classification_obeys_strict_disjoint_precedence() {
+        use glasnost_mapgen::BiomeSlug;
+        let slug = |s: &str| BiomeSlug::parse(s).unwrap();
+
+        let declared = vec![
+            // 1. Won: provider 0 declared map_label binding, provider 1 overrode biome def.
+            DeclaredBiomeBinding {
+                declaring_provider: ProviderId::Package(0),
+                biome_id: slug("ash"),
+                kind: BiomeBindingKind::MapLabel,
+                key: "north".into(),
+                superseded_by_provider: None,
+            },
+            // 2. Shadowed (superseded_by_binding) AND also matched 2 unsampled rows.
+            DeclaredBiomeBinding {
+                declaring_provider: ProviderId::Package(0),
+                biome_id: slug("ash"),
+                kind: BiomeBindingKind::AutoApplyTheater,
+                key: "temperate".into(),
+                superseded_by_provider: None,
+            },
+            // 3. Shadowed (superseded_to_stock): provider 1 redefined biome without snow,
+            //    so the sampled snow map resolved to stock (`trace == None`).
+            DeclaredBiomeBinding {
+                declaring_provider: ProviderId::Package(0),
+                biome_id: slug("frost"),
+                kind: BiomeBindingKind::AutoApplyTheater,
+                key: "snow".into(),
+                superseded_by_provider: Some(ProviderId::Package(1)),
+            },
+            // 4. BudgetSkipped: matched no sampled map, matched 1 unsampled urban map.
+            DeclaredBiomeBinding {
+                declaring_provider: ProviderId::Package(1),
+                biome_id: slug("neon"),
+                kind: BiomeBindingKind::AutoApplyTheater,
+                key: "urban".into(),
+                superseded_by_provider: None,
+            },
+            // 5. Unmatched: matched neither sampled nor unsampled maps.
+            DeclaredBiomeBinding {
+                declaring_provider: ProviderId::Package(1),
+                biome_id: slug("crater"),
+                kind: BiomeBindingKind::AutoApplyTheater,
+                key: "lunar".into(),
+                superseded_by_provider: None,
+            },
+        ];
+
+        let sampled = vec![
+            SampledMapMeta {
+                hash: "map-0001".into(),
+                label: "North".into(),
+                theater: "temperate".into(),
+                design_name: None,
+                trace: Some(ResolvedBiomeTrace {
+                    declaring_provider: Some(ProviderId::Package(0)),
+                    final_biome_provider: ProviderId::Package(1),
+                    binding_kind_and_key: (BiomeBindingKind::MapLabel, "north".into()),
+                    biome_id: slug("ash"),
+                    sampled_row: Some(0),
+                }),
+            },
+            SampledMapMeta {
+                hash: "map-0002".into(),
+                label: "Tundra".into(),
+                theater: "snow".into(),
+                design_name: None,
+                trace: None,
+            },
+        ];
+
+        let unsampled = vec![
+            (
+                5,
+                "map-0005".into(),
+                "TempExtra1".into(),
+                "temperate".into(),
+            ),
+            (
+                6,
+                "map-0006".into(),
+                "TempExtra2".into(),
+                "temperate".into(),
+            ),
+            (7, "map-0007".into(), "CityExtra".into(), "urban".into()),
+        ];
+
+        let out = classify_biome_coverage(&declared, &sampled, &unsampled);
+        assert_eq!(out.len(), 5);
+
+        assert_eq!(out[0].status, BiomeCoverageStatus::Won);
+        assert_eq!(out[0].declaring_provider, 0);
+        assert_eq!(out[0].winning_provider, Some(1));
+
+        assert_eq!(out[1].status, BiomeCoverageStatus::Shadowed);
+        assert_eq!(out[1].reason, Some("superseded_by_binding"));
+        assert_eq!(out[1].also_matched_unsampled_rows, 2);
+
+        assert_eq!(out[2].status, BiomeCoverageStatus::Shadowed);
+        assert_eq!(out[2].reason, Some("superseded_to_stock"));
+        assert_eq!(out[2].superseded_by_provider, Some(1));
+
+        assert_eq!(out[3].status, BiomeCoverageStatus::BudgetSkipped);
+        assert_eq!(out[3].also_matched_unsampled_rows, 1);
+
+        assert_eq!(out[4].status, BiomeCoverageStatus::Unmatched);
+        assert_eq!(out[4].also_matched_unsampled_rows, 0);
+
+        // CheckModeGuard restores check_mode = false on exit.
+        let mut c = client();
+        assert!(!c.check_mode);
+        {
+            let guard = CheckModeGuard::enter(&mut c);
+            assert!(guard.check_mode);
+        }
+        assert!(!c.check_mode);
+    }
+
+    #[test]
     fn custom_koth_game_mode_mod_passes_mod_tool_check_cleanly() {
         let manifest = json!({
             "schema": 1,
@@ -1084,11 +2156,12 @@ mod tests {
                 end
             end
         "#;
-        let report = sample(&[
-            ("mod.json", manifest.to_string().as_bytes()),
+        let manifest = manifest.to_string();
+        let files = [
+            ("mod.json", manifest.as_bytes()),
             ("koth.lua", script.as_bytes()),
-        ])
-        .unwrap();
+        ];
+        let report = sample(&files).unwrap();
         assert_eq!(report.len(), 1);
         assert_eq!(report[0].scripts, 1);
         // start + 3 timer ticks (5, 10, 15) = 4 activations;
@@ -1099,5 +2172,29 @@ mod tests {
             report[0]
         );
         assert_eq!(report[0].script_activations, [4]);
+
+        // A winning local biome must leave the shared Lua v2 match intact.
+        let mut library = ModLibrary::single(package(&files));
+        library
+            .add(tileset("Ash", json!({"map_bindings":{"North":"ash"}})))
+            .unwrap();
+        let styled = Selection::resolve(&library)
+            .unwrap()
+            .run(
+                &mut client(),
+                Options {
+                    countries: Some(["West", "East"]),
+                    ..Options::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(styled.tileset_coverage.len(), 1);
+        assert_eq!(styled.tileset_coverage[0].status, BiomeCoverageStatus::Won);
+        assert_eq!(styled.samples.len(), 1);
+        let with_biome = &styled.samples[0];
+        assert_eq!(with_biome.start, report[0].start);
+        assert_eq!(with_biome.script_activations, report[0].script_activations);
+        assert_eq!(with_biome.ticks, report[0].ticks);
+        assert_eq!(with_biome.state, report[0].state);
     }
 }

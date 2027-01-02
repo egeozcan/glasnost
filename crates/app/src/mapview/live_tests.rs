@@ -314,6 +314,8 @@ fn dynamic_pass_places_mobiles_at_their_projected_point() {
         turret_index: None,
         walk: Default::default(),
         deck: false,
+        allow_custom_model: true,
+        anim_pose: None,
     };
     let pos = (2 * 256 + 40, 3 * 256 + 200, 104);
     let (entries, _) = painter.mobiles(&inputs, &mut scene, &[man(pos, sim_code(ObjectId(7)))]);
@@ -451,6 +453,8 @@ fn sprite_bodies_in_the_air_and_on_a_deck_leave_the_cliff_fudge() {
         turret_index: None,
         walk: Default::default(),
         deck,
+        allow_custom_model: true,
+        anim_pose: None,
     };
     // (body bias, shadow biases)
     let mut drawn = |m: Mobile| {
@@ -542,6 +546,8 @@ fn claim_22_a_sprite_turret_vehicle_shadow_only_at_height_0() {
             turret_index: None,
             walk: Default::default(),
             deck,
+            allow_custom_model: true,
+            anim_pose: None,
         };
         let (entries, _) = painter.mobiles(&inputs, &mut scene, &[car]);
         let bias = |i: &glasnost_render::scene::Item| match i.depth {
@@ -627,6 +633,8 @@ fn harvesting_sprite_is_drawn_under_the_vehicle_body() {
         turret_index: None,
         walk: Default::default(),
         deck: false,
+        allow_custom_model: true,
+        anim_pose: None,
     };
     let h = Some(Harvesting { frame: 97, anchor });
     // Without the file: no image, no failure.
@@ -1223,7 +1231,10 @@ fn drawn_rows<'a>(
 ) -> Vec<(Vec<[u16; 256]>, u16, u16)> {
     items
         .filter_map(|i| match i.paint {
-            Paint::Lit(s) | Paint::LitDiamond(s) | Paint::Translucent(s, _) => Some((
+            Paint::Lit(s)
+            | Paint::LitDiamond(s)
+            | Paint::Translucent(s, _)
+            | Paint::Additive(s, _) => Some((
                 scene.rows[s.base as usize..][..usize::from(s.rows)].to_vec(),
                 s.rho,
                 s.mask,
@@ -2479,6 +2490,9 @@ fn live_building_items_quirks(
             protection: None,
             adjust: Default::default(),
             buildup: None,
+            allow_custom_model: true,
+            transient_custom: false,
+            anim_pose: None,
         }],
     );
     // spec: S-0108 claim 8 (centred on the foundation's top corner; canvas 40 wide)
@@ -2728,6 +2742,191 @@ fn anim_context() -> (
     // Three frames (no shadow flag: every frame is a stage).
     ctx.2.insert(b"boomx.shp", shp((10, 10), 3, (2, 2), (4, 4)));
     ctx
+}
+
+/// Synthetic custom deployers and ordinary playbacks, all mutually in range.
+/// The colour frame is shifted well away from its independent shadow.
+pub(super) fn with_resumed_deployers(
+    count: i32,
+    check: impl FnOnce(&mut Live, &Inputs<'_>, &mut Scene, &[ObjectId]),
+) {
+    use glasnost_sim::anims::{Spawn, spawn};
+    use glasnost_sim::econ::inplace::Form;
+    use glasnost_sim::world::Pos;
+
+    with_deployers(
+        count,
+        true,
+        |_, _| {},
+        |live, inputs, scene, vehicles| {
+            let pos = Pos::centre(testkit::mid(32, 0, 0), 0);
+            for &id in vehicles {
+                live.world.obj_mut(id).unwrap().econ.deploy.form = Form::Deploying { since: 0 };
+                spawn(&mut live.world, "FOLDX", Some(pos), Spawn::default())
+                    .id
+                    .unwrap();
+            }
+            live.resume();
+            check(live, inputs, scene, vehicles);
+        },
+    );
+}
+
+pub(super) fn with_deployers(
+    count: i32,
+    shadow: bool,
+    configure: impl FnOnce(&mut glasnost_sim::rules::SimRules, &mut crate::art::Model),
+    check: impl FnOnce(&mut Live, &Inputs<'_>, &mut Scene, &[ObjectId]),
+) {
+    use crate::art::{ClipBinding, Model};
+    use glasnost_sim::rules::{AnimRules, Kind as SimKind};
+    use std::sync::Arc;
+
+    let text = RULES.replace("CARX", "CART") + "[Animations]\n0=FOLDX\n";
+    let art = format!(
+        "{}[FOLDX]\nShadow={}\nYDrawOffset=100\n",
+        super::tests::ART,
+        if shadow { "yes" } else { "no" }
+    );
+    let (mut import, catalogue, mut assets) = super::tests::context_full(&text, &art);
+    import.arts.insert(
+        (Kind::Animations, 0),
+        super::tests::art_of("FOLDX", "foldx.shp"),
+    );
+    assets.insert(b"foldx.shp", shp((10, 10), 4, (2, 2), (4, 4)));
+    let mut model = Model::test_triangle(1);
+    model.animations.deploy = Some(ClipBinding::Missing);
+    let map = testkit::empty_map(32);
+    let mut rules = (*testkit::rules()).clone();
+    rules.vehicles[0].deploying_anim = Some("foldx".into());
+    rules.vehicles[0].speed = 32;
+    rules.vehicles[0].sight = 0;
+    rules.vehicles[0].simple_deployer = true;
+    rules.animations.push(AnimRules {
+        name: "FOLDX".into(),
+        frames: Some(4),
+        shadow,
+        ..Default::default()
+    });
+    configure(&mut rules, &mut model);
+    assets.modern.models.insert((Kind::Vehicles, 0), model);
+    let rules = Arc::new(rules);
+    let setup = testkit::setup(5);
+    let mut world =
+        glasnost_sim::load::new_game(rules.clone(), &map, testkit::catalogue(), &setup).unwrap();
+    let inputs = Inputs {
+        map: &map,
+        import: &import,
+        catalogue: &catalogue,
+        palettes: &PaletteState::at_program_start(None, None, PaletteQuirks::default()),
+        assets: &assets,
+        options: &Options::default(),
+        rules: None,
+        cells: None,
+    };
+    let (mut built, painter) = build_parts(&inputs, true);
+    let mut vehicles = Vec::new();
+    for i in 0..count {
+        // Repeat cells for the load test so every axis stays within seven
+        // cells. Both vehicles in the per-vehicle test start outside one cell.
+        let cell = if count == 1 {
+            testkit::mid(32, 0, 0)
+        } else {
+            testkit::mid(32, i % 15 - 7, (i / 15) % 15 - 7)
+        };
+        let id = testkit::spawn(&mut world, SimKind::Vehicle, "CART", 0, cell, 0);
+        vehicles.push(id);
+    }
+    let mut live = Live::new(
+        &inputs,
+        &mut built,
+        painter,
+        (world, rules, setup, Vec::new()),
+    );
+    live.world.tick = 513;
+    check(&mut live, &inputs, &mut built.scene, &vehicles);
+}
+
+/// Design #635 R6-03. spec: S-0109 claims 10 and 26–29, S-0517 claims 4 and 6.
+/// Count operations on the actual redraw, including a miss for every playback.
+#[test]
+fn resumed_deploy_competition_indexes_once_and_memoizes_per_redraw() {
+    with_resumed_deployers(256, |live, inputs, scene, vehicles| {
+        let n = vehicles.len();
+        let hash = save::state_hash(&live.world);
+        let pos = live.anim_positions()[0];
+        let (x, y) = project_lifted(pos.x, pos.y, pos.z);
+        let shadow_only = Some(((x - 10, y - 10), (20, 20)));
+        live.battlefield = shadow_only;
+        live.redraw(inputs, scene);
+        assert_eq!(live.deploy_work.links, n);
+        assert_eq!(live.deploy_work.playbacks, n);
+        assert_eq!(live.deploy_work.distance_checks, n, "first shadow wins");
+        assert_eq!(live.deploy_work.emission_checks, 1);
+        assert_eq!(live.counts.anims_drawn, n, "resume never claims a playback");
+
+        live.battlefield = Some(((x + 2000, y), (20, 20)));
+        live.redraw(inputs, scene);
+        assert_eq!(live.deploy_work.links, n);
+        assert_eq!(live.deploy_work.playbacks, n);
+        assert_eq!(live.deploy_work.distance_checks, n);
+        assert_eq!(
+            live.deploy_work.emission_checks, n,
+            "cache negative answers too"
+        );
+
+        live.battlefield = None;
+        live.redraw(inputs, scene);
+        assert_eq!(live.deploy_work.emission_checks, 1);
+        assert!(
+            !scene
+                .items
+                .iter()
+                .any(|i| i.object == Some(sim_code(vehicles[0])))
+        );
+
+        // spec: S-0409 claims 2 and 8. This watcher owns the vehicles but
+        // has no active sight at the in-range playback point.
+        live.set_watch_sight(Some(super::watch::Sight::new(
+            &live.world,
+            HouseId(0),
+            true,
+        )));
+        live.redraw(inputs, scene);
+        assert_eq!(live.deploy_work.emission_checks, 0);
+        assert_eq!(live.counts.anims_drawn, 0);
+        assert!(
+            scene
+                .items
+                .iter()
+                .any(|i| i.object == Some(sim_code(vehicles[0])))
+        );
+        assert_eq!(save::state_hash(&live.world), hash);
+    });
+}
+
+/// Design #635 R6-03. A visible playback still has to be in range of
+/// each individual transition, whichever vehicle is drawn first.
+#[test]
+fn resumed_deploy_competition_keeps_each_vehicles_travel_bound() {
+    use glasnost_sim::econ::inplace::Form;
+
+    with_resumed_deployers(2, |live, inputs, scene, vehicles| {
+        for &recent in vehicles {
+            for &id in vehicles {
+                let since = if id == recent { live.world.tick - 1 } else { 0 };
+                live.world.obj_mut(id).unwrap().econ.deploy.form = Form::Deploying { since };
+            }
+            live.resume();
+            live.redraw(inputs, scene);
+            assert_eq!(live.deploy_work.distance_checks, 3);
+            assert_eq!(live.deploy_work.emission_checks, 1);
+            for &id in vehicles {
+                let drawn = scene.items.iter().any(|i| i.object == Some(sim_code(id)));
+                assert_eq!(drawn, id == recent);
+            }
+        }
+    });
 }
 
 /// The effects in the scene that are (`true`) or are not (`false`) our
@@ -3785,6 +3984,8 @@ fn considered_aircraft_defaults_by_kind() {
             turret_index: None,
             walk: Default::default(),
             deck: false,
+            allow_custom_model: true,
+            anim_pose: None,
         };
         let (entries, _) = painter.mobiles(&inputs, &mut scene, &[m]);
         let s = entries[0]
@@ -3882,6 +4083,8 @@ fn flying_aircraft_shadow_lies_on_the_ground() {
         turret_index: None,
         walk: Default::default(),
         deck: false,
+        allow_custom_model: true,
+        anim_pose: None,
     };
     let mut offset = |z| {
         let (entries, _) = painter.mobiles(&inputs, &mut scene, &[jet(z)]);
@@ -4079,6 +4282,8 @@ fn a_vehicle_shadow_lies_on_its_surface() {
             turret_index: None,
             walk: Default::default(),
             deck: false,
+            allow_custom_model: true,
+            anim_pose: None,
         };
         let (entries, _) = painter.mobiles(&inputs, &mut scene, &[m]);
         let items = &entries[0].items;
@@ -4203,6 +4408,8 @@ fn alternative_body_replaces_the_main_body_without_a_docked_spawn() {
             turret_index: None,
             walk: Default::default(),
             deck: false,
+            allow_custom_model: true,
+            anim_pose: None,
         };
         let (entries, _) = painter.mobiles(&inputs, &mut scene, &[car]);
         let size = |shadow: bool| {
@@ -4306,6 +4513,8 @@ fn multi_turret_draws_the_models_of_the_selected_index() {
             turret_index: index,
             walk: Default::default(),
             deck: false,
+            allow_custom_model: true,
+            anim_pose: None,
         };
         let (entries, _) = painter.mobiles(&inputs, &mut scene, &[car]);
         let sizes: Vec<(u32, u32)> = entries[0]
@@ -4500,6 +4709,8 @@ fn a_sprite_body_is_drawn_as_one_composed_image() {
             turret_index: index,
             walk: Default::default(),
             deck: false,
+            allow_custom_model: true,
+            anim_pose: None,
         };
         let (entries, _) = painter.mobiles(&inputs, &mut scene, &[car]);
         let (shadows, lit): (Vec<Item>, Vec<Item>) = entries[0]
@@ -4895,6 +5106,8 @@ fn aircraft_attitude_is_drawn() {
         turret_index: None,
         walk: Default::default(),
         deck: false,
+        allow_custom_model: true,
+        anim_pose: None,
     };
     // The body and shadow images drawn: their scene image numbers.
     let mut images = |m: Mobile| {
@@ -5126,6 +5339,8 @@ fn claim_45_aircraft_draw_no_turret_or_barrel() {
         turret_index: None,
         walk: Default::default(),
         deck: false,
+        allow_custom_model: true,
+        anim_pose: None,
     };
     let flying = |height: i32, turn: i32, crashing: bool| Attitude::Flying {
         height,
@@ -5231,6 +5446,8 @@ fn a_disabled_voxel_vehicle_is_drawn_at_half_brightness() {
             turret_index: None,
             walk: Default::default(),
             deck: false,
+            allow_custom_model: true,
+            anim_pose: None,
         };
         let (entries, _) = painter.mobiles(&inputs, &mut scene, &[car]);
         entries[0]
@@ -6553,6 +6770,8 @@ fn protection_curtain_vehicle_rows() {
                 turret_index: None,
                 walk: Default::default(),
                 deck: false,
+                allow_custom_model: true,
+                anim_pose: None,
             };
             let look = Look {
                 kind: ProtectKind::Curtain,
@@ -6604,6 +6823,9 @@ fn protection_building_body_rows() {
                     adjust: Default::default(),
                     slots: Vec::new(),
                     buildup: None,
+                    allow_custom_model: true,
+                    transient_custom: false,
+                    anim_pose: None,
                 }],
             );
             let body = drawn[0]
@@ -6751,6 +6973,9 @@ fn hut(protection: Option<super::protection::Look>, unloading: Option<Unloading>
         protection,
         adjust: Default::default(),
         buildup: None,
+        allow_custom_model: true,
+        transient_custom: false,
+        anim_pose: None,
     }
 }
 
@@ -7739,6 +7964,8 @@ fn plain_mobile(kind: Kind) -> Mobile {
         turret_index: None,
         walk: Default::default(),
         deck: false,
+        allow_custom_model: true,
+        anim_pose: None,
     }
 }
 
@@ -10568,6 +10795,8 @@ fn voxel_mobile(kind: Kind, idx: usize, n: u32) -> Mobile {
         turret_index: None,
         walk: Default::default(),
         deck: false,
+        allow_custom_model: true,
+        anim_pose: None,
     }
 }
 

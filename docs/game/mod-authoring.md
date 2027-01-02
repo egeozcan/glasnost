@@ -15,6 +15,7 @@ Start with a working ZIP, change one thing, then play it. You can make a new arm
 | Mix a rules patch, new unit, map, generator, model and computer opponent | [Signal Reach ZIP](../../site/mods/Signal-Reach.zip?raw=1) · [sources](../../crates/app/examples/signal_reach/) |
 | Make a small mod from scratch | [Opening Funds](#two-files-from-scratch) |
 | Write only one component | [Six independent recipes](#six-independent-recipes) |
+| Let players choose settings before a match | [Mod options](#mod-options) |
 | Automate a build | [Run the checker](#run-the-checker) · [Agent workflow](mods-for-agents.md) |
 
 On GitHub, if clicking a ZIP shows a file page, choose **Download raw file**. The downloads run on the [Free Pack](../free-pack.md). Keep a clean copy of each original ZIP.
@@ -34,6 +35,18 @@ On GitHub, if clicking a ZIP shows a file page, choose **Download raw file**. Th
 A mod can supply just one part of a game. Try [Frost and Ember](../../site/mods/Frost-and-Ember.zip?raw=1) together with [Second Wind Ability](../../site/mods/Second-Wind-Ability.zip?raw=1). Choose **Add ZIP** twice, leave only these two entries on and choose **Apply**. The first provides the armies, opponent and map. The add-on contains only [its own manifest](../../crates/app/examples/second_wind/content/ability.json) and [wind.lua](../../crates/app/examples/second_wind/content/wind.lua). Turning it off leaves the original duel intact.
 
 Each ZIP must include all the files it names. A rules patch can change a type introduced earlier in the list. Tell players which mods to enable, in what order and which game version you tested. Try the [combined setup](mod-packages.md#combine-mods) in the game. You can also [check several ZIPs in order](#run-the-checker) by repeating `--mod`.
+
+### Check a library and its consumer
+
+Use the [Steps and Rounds manifests](mod-packages.md#lua-modules-and-shared-libraries) in separate directories. Pack each from its own sources, then check the full set in load order. Packing checks each ZIP independently and charges all known code, including the minimum cost of external calls. The combined check verifies external names, pins and the full cost of the imported code. Add your game folder to exercise the scripts.
+
+```sh
+cargo run --locked -q -p glasnost-app --example mod_tool -- pack steps target/steps.zip
+cargo run --locked -q -p glasnost-app --example mod_tool -- pack rounds target/rounds.zip
+cargo run --locked -q -p glasnost-app --example mod_tool -- check target/steps.zip --mod target/rounds.zip target/free-pack --ticks 90
+```
+
+For fast desktop edits, load `--mod target/steps.zip --mod-dir rounds` and use **Reload**. If a library changes, check its version and SHA-256 pins and rerun the combination. Lua faults in linked code identify the originating module and line when available.
 
 ## Your first edit
 
@@ -90,7 +103,34 @@ With [the tools built](#build-the-tools-and-the-demos), run this from the checko
 cargo run --locked -q -p glasnost-app --example mod_tool -- pack funds target/Opening-Funds.zip
 ```
 
-The packer follows the manifest, including art dependencies such as model buffers, materials and textures. It skips unrelated files, refuses links in the inputs, validates the completed archive with the game’s reader and leaves existing destinations alone. Rebuilding unchanged inputs with the same tool gives identical ZIP bytes. Check the returned `files` list, `name` and `bytes` under `scope: "pack"`. Then [check the ZIP with your base game](#run-the-checker) to test the combination. The [agent workflow](mods-for-agents.md#pack-only-the-files-you-mean-to-ship) automates both steps.
+The packer follows the manifest, including art dependencies such as model buffers, materials and textures, as well as referenced `vfx.json` and `tilesets.json` images. It skips unrelated files, refuses links in the inputs, validates the completed archive with the game’s reader and leaves existing destinations alone. Rebuilding unchanged inputs with the same tool gives identical ZIP bytes. Check the returned `files` list, `name` and `bytes` under `scope: "pack"`. Then [check the ZIP with your base game](#run-the-checker) to test the combination. The [agent workflow](mods-for-agents.md#pack-only-the-files-you-mean-to-ship) automates both steps.
+
+### Split cosmetics for multiplayer
+
+Client-only visual layers (`vfx.json`, `tilesets.json`, and animated glTF `"animations"` in `glasnost-art/pack.json`) cannot be combined with gameplay fields in one `mod.json` so that optional visuals never alter multiplayer offers, replay dependencies or simulation hashes. To maintain both gameplay and client-only visuals in one source directory, keep the shared gameplay mod at `<dir>/mod.json` and place client-only visuals in `<dir>/visuals/`:
+
+```text
+my-mod/
+├── mod.json                    # shared gameplay mod (rules, ai, maps, static art)
+├── rules/setup.jsonc
+└── visuals/                    # reserved in --split-cosmetics mode
+    ├── manifest.json           # optional; or auto-discover vfx.json / tilesets.json / glasnost-art/pack.json / strings.json / audio.json
+    ├── vfx.json
+    ├── tilesets.json
+    └── glasnost-art/
+        ├── pack.json           # may include glTF "animations"
+        └── unit_rig.glb
+```
+
+Run:
+
+```sh
+cargo run --locked -q -p glasnost-app --example mod_tool -- pack --split-cosmetics my-mod target/My-Mod.zip
+```
+
+* **Immutable base ZIP (`target/My-Mod.zip`):** Packed verbatim from `<dir>/mod.json`. In `--split-cosmetics` mode, the top-level directory `visuals/` (case-insensitive) is reserved at the base reader boundary: any direct or transitive base reference under `visuals/` (such as `"Visuals/dust.png"` or an audio sample in `visuals/`) is rejected before writing either archive. Adding, editing or removing `<dir>/visuals/` therefore leaves `<base.zip>` bytes and multiplayer offers **100% bit-for-bit identical**.
+* **Client-only sidecar (`target/My-Mod-visuals.zip`):** Emitted beside `<base.zip>` whenever `<dir>/visuals/` declares at least one visual asset. If `<dir>/visuals/manifest.json` is present, it may declare `vfx`, `tilesets`, `art`, `strings`, `audio`, `vehicle_destroyed` and `effects` (forbidding gameplay fields); otherwise `vfx.json`, `tilesets.json`, `glasnost-art/pack.json`, `strings.json` and `audio.json` are auto-discovered. The tool synthesizes a canonical `mod.json` with `"client_only": true`, copies `version`, `author`, `description` and `target_game`, derives a unique display `name` and conflict-free slug `id` with `"load_after": [<base_effective_id>]`, validates both archives independently and pairwise before writing, and prints a `"visuals"` object in the JSON report.
+* **Standalone `--lua-map` with cosmetic packs:** On desktop you can combine `--lua-map my-map.lua` with one or more `client_only: true` cosmetic `--mod` / `--mod-dir` packages (for example a tileset pack providing the biome slug returned by `map.biome(slug)`). Passing a gameplay mod alongside `--lua-map` is rejected.
 
 To package by hand, select the **contents** of the staging folder. Opening the ZIP must reveal `mod.json` immediately. Put the output outside that folder. Use a fresh name each time. Updating an old ZIP can keep deleted files. For safety use only regular files you chose, with no links, backups, game archives or exported rules.
 
@@ -129,7 +169,7 @@ Play the version from your checkout, even before a Pages update, with
 cargo run --locked --release -p glasnost-platform-native -- --game --game-dir target/free-pack --mod site/mods/Frost-and-Ember.zip
 ```
 
-For fast local iteration on desktop, pass `--mod-dir DIR` instead of repacking a ZIP on every edit. It packs and loads the unpacked folder in memory, and the Mod Manager shows a one-click **Reload** button on its row to re-read changes from disk. You can also declare optional `strings.json` (labels, unit/building display names, lobby country names), `audio.json` (custom SFX, unit voices, EVA speech, music), `effects` (per-target `destroyed` and named `anim` VFX hooks) and `ais` (up to 16 named Lua AIs selectable per seat) in `mod.json`; see [manifest and limits](mod-packages.md#make-your-own-zip).
+For fast local iteration on desktop, pass `--mod-dir DIR` instead of repacking a ZIP on every edit. It packs and loads the unpacked folder in memory, and the Mod Manager shows a one-click **Reload** button on its row to re-read changes from disk. You can also declare optional `strings.json` (labels, unit/building display names, lobby country names), `audio.json` (custom SFX, unit voices, EVA speech, music), `effects` (per-target `destroyed` and named `anim` VFX hooks), `ais` (up to 16 named Lua AIs selectable per seat), and — in `client_only: true` cosmetic packages — `vfx.json` (particles, beams, decals, status shaders) and `tilesets.json` (custom biomes, terrain, props, ambiance and map/generator biome bindings) in `mod.json`; see [manifest and limits](mod-packages.md#make-your-own-zip).
 
 For the local browser game, follow [hosted site setup](../web.md#hosted-site) and run `cargo xtask site --serve`. Open the printed address, go to **Mods**, download the ZIP and click **Play Now**. The page never opens a mod automatically. A pull request builds and tests the site. Publication follows a push to `main` when Pages is enabled.
 
@@ -273,6 +313,56 @@ game.notify("Rally! The first unit on each side has extra armour.")
 
 Choose **Mods → Add ZIP → Apply → Skirmish**. Check **Gameplay Lua** on the menu and the Rally message in the match. The ability is active even with a non-Lua opponent. To check a change during battle, [try Field Repairs](../dev/lua-gameplay.md#try-it-with-two-files). For a timer, events and per-vehicle memory together, edit [Second Wind](../../crates/app/examples/second_wind/content/wind.lua). Increase `game.tick + 90` to `game.tick + 180` for a longer boost. Rebuild the ZIP and use **Watch game** to observe it. The [API reference](../dev/lua-gameplay.md) explains how to work within the event, command, roster and memory limits.
 
+## Mod options
+
+Give players a choice without shipping several ZIPs. **Lake Guard** combines a starting armour bonus with a choice of lake size. Put this complete `mod.json` beside [guard.lua](../dev/lua-gameplay.md#read-mod-options) and [lake.lua](../dev/lua-mapgen.md#read-mod-options). Copy each linked code block into the named file.
+
+```json
+{
+  "schema": 1,
+  "id": "lake-guard",
+  "name": "Lake Guard",
+  "version": "1.0",
+  "scripts": [{ "file": "guard.lua", "events": ["start"], "units": true }],
+  "generators": [{ "name": "Lake", "file": "lake.lua" }],
+  "options": [
+    {
+      "key": "guard_enabled", "label": "Starting guard", "type": "bool",
+      "description": "Give the first mobile unit on each side extra armour.",
+      "default": true
+    },
+    {
+      "key": "guard_armour", "label": "Guard armour (%)", "type": "int",
+      "min": 110, "max": 200, "step": 10, "default": 150
+    },
+    {
+      "key": "lake_size", "label": "Lake size", "type": "enum",
+      "choices": [
+        { "id": "small", "label": "Pond" },
+        { "id": "large", "label": "Deep lake" }
+      ],
+      "default": "small"
+    }
+  ]
+}
+```
+
+[Pack the three files](#pack-the-files) and [check the ZIP](#run-the-checker). Apply it, open **Skirmish → Mod options**, choose **Deep lake**, then preview **Mod Lake**. Try **Pond** with the same seed. Start a match with **Starting guard** on and look for the guard message. Turn it off for the next match. The declarations supply controls and values. The scripts decide what they do.
+
+### Declaration rules
+
+* `options` is optional in schema 1. Omit it or use `[]` for no options. A nonempty list can be the only content of a ZIP, for example to supply settings to a companion script. Older clients that predate this field reject it, even when empty.
+* Use up to **16 options per ZIP** and **32 across enabled ZIPs**. Keep the whole manifest within 64 KiB. Each option needs `key`, `label`, `type` and `default`. You can add a `description`. Option and choice labels take 1–40 printable ASCII characters, descriptions 1–160. Use one line with no leading or trailing spaces.
+* Give the package a stable `id` matching `[a-z0-9][a-z0-9_.-]{0,47}`. If omitted, the game joins the alphanumeric parts of the name with hyphens and lowercases the result (`Lake Guard` becomes `lake-guard`). An option owner's ID must be nonempty and unique among enabled packages eligible for sharing. A key must match `[a-z][a-z0-9_]{0,31}` and be unique across the full selection. Prefix keys to avoid clashes. Load order cannot resolve a duplicate.
+
+| `type` | Additional required fields | Accepted values and defaults |
+| --- | --- | --- |
+| `bool` | None | JSON `true` or `false` |
+| `int` | `min`, `max`, `step` | Signed 32-bit JSON integers throughout. Require `min < max` and positive `step`. Starting at `min`, whole steps must reach both the default and `max`, with at most 1,000 steps to `max`. Negative bounds are allowed. |
+| `enum` | `choices` | 2–16 objects with `id` and `label`. IDs match `[a-z0-9][a-z0-9_.-]{0,31}`. Within one list, IDs must be unique and labels must differ ignoring ASCII case. Use an ID such as `"large"` for the default. |
+
+The loader rejects missing, repeated, unknown or misplaced fields, explicit `null`, wrong types and out-of-range defaults. For example, `155` misses the armour step, `150.0` and `15e1` fail integer parsing, and `"Deep lake"` is a label. Run `mod_tool check` with the full load order to catch conflicts. With a game folder it exercises generators and matches using manifest defaults, independent of [local choices](mod-packages.md#choose-mod-options).
+
 ## Combine the components
 
 Start with the contents of the [Signal Reach download](../../site/mods/Signal-Reach.zip?raw=1). This is its complete file tree. The [builder](../../crates/app/examples/signal_reach/main.rs) adds [setup.jsonc](../../data/synthetic/user-rules/setup.jsonc) and writes Breakwater from Crosscurrent with `4 104 temperate 71`. The [other files](../../crates/app/examples/signal_reach/content/) already have the right names.
@@ -376,13 +466,16 @@ The first command prints
 
 Add each further ZIP with `--mod FILE.zip` or unpacked folder with `--mod-dir DIR` in [load order](mod-packages.md#combine-mods). You can also use `--mod` or `--mod-dir` for the first input and `--game-dir DIR` for the folder. The same combined limits, overrides and duplicate script notices apply to archive and game checks. Use a game check to resolve the rules, load art, exercise the Lua hosts and play. The checker uses a fresh client, leaves each match and removes the selection without opening a window or changing saved settings.
 
+The checker uses the exact argument order. A live match layers client-only cosmetics after shared mods, preserving order within each group. If `notices` flags a cosmetic before a shared mod, pass all shared mods first and cosmetics last to reproduce the match’s presentation winners.
+
 For a game check, optionally give both country IDs, human first and CPU second. Omit both to use Random. Match seed `--seed` accepts 0 through 4294967295 and defaults to 193. Use `--ticks` from 1 through 1000000 to change the default 90-tick limit **per sample**. Matches can end earlier. These options require a game folder.
 
 | Field | What to assert |
 | --- | --- |
 | `ok`, `scope`, `name` | Exit 0, `true`, `"skirmish"` and either the mod name or a count such as `"2 mods"`. |
 | `mods`, `notices` | Manifest names in load order and any nonblocking warnings. Duplicate gameplay programs still run separately. |
-| `matches` | One sample per effective fixed map, or the first installed map if none were included. Then one per effective generator. Signal Reach gives two samples. |
+| `matches` | One sample per effective fixed map, or the first installed map if none were included. The checker also samples each effective generator and up to four additional installed maps that match tileset bindings. Signal Reach gives two samples. |
+| `tileset_coverage` | Optional top-level array with one result per declared map, generator or theater binding. See the coverage rules below. |
 | `source`, `index` | `maps`, `installed` or `generators` and the one-based position in that group. Generators use four starts, size 80, temperate, map seed 42. |
 | `map`, `seed` | Layout content ID and **match** seed. Changing the match seed leaves the generator recipe alone. |
 | `rules_hash` | Resolved simulation rules for this layout. A weapon edit can change it before any vehicle fires. |
@@ -391,9 +484,23 @@ For a game check, optionally give both country IDs, human first and CPU second. 
 | `lua`, `named_ais` | The selection supplied an AI and a Lua seat was selected. `named_ais` appears when named `ais` are present. Check the actual tactics in play. |
 | `scripts`, `script_activations` | Number of gameplay programs and successful event batches per program in load order. One batch can contain several events or produce no effects. A runtime fault fails the check. |
 | `logs` | Optional array (omitted when empty, up to 64 lines per sample) containing bounded non-hashed `game.log` / `map.log` output from gameplay Lua, AI and mapgen previews. |
+| `diagnostics` | Optional array per sample. Each art warning includes `severity` and `message`, plus the package name in `provider`, one-based `entry` and `named_ai` when applicable. Missing clips and animations on OBJ models use the rest pose and pass with a warning. |
 | `start`, `ticks`, `state` | Simulation hash at launch, ticks run and final simulation hash. Repeat with identical inputs. |
 
-A tool error exits nonzero and prints `{"ok":false,"error":"…"}`. Cargo or an OS failure before the tool starts can give no report. A valid archive can still refer to the wrong game or fail in a match. The checker reports failed simulation ticks, sampled script errors and observed packaged-art fallbacks. One short test cannot cover every seed, country, camera angle, long-game strategy or production chain. If a design deliberately requires two starts, test with `mod_tool map` using two starts and play the result. The default four-start preview will still fail. To ship just that result, use `maps` like Narrows.
+A tool error exits nonzero and prints `{"ok":false,"error":"…"}`. Cargo or an OS failure before the tool starts can give no report. A valid archive can still refer to the wrong game or fail in a match. The checker reports failed simulation ticks, sampled script errors and observed packaged-art fallbacks.
+
+In `tileset_coverage`, use `binding_kind`, `binding_key` and `biome_id` to identify a declaration. Map labels and content hashes share one set of keys. A winning map binding reports how it matched, so even a name like `map-0000000000000000` can win as `map_label`. The zero-based `declaring_provider` indexes `mods`. A winning binding also reports `winning_provider`, which can differ when a later package redefines the biome. When present, `row` indexes `matches` from zero. Script log limits do not truncate coverage or diagnostics.
+
+The checker assigns the first applicable `status` below. A binding that did not win gets a `reason` and can still pass the check.
+
+| Status | Meaning |
+| --- | --- |
+| `won` | The binding selected the biome for at least one sample. An exact generator name takes precedence over its alias with or without the `Mod ` prefix. |
+| `shadowed` | Another binding won a matching sample (`superseded_by_binding`), or a later biome definition dropped the theater and the map used stock art (`superseded_to_stock`). |
+| `budget_skipped` | Only installed maps beyond the four additional samples matched. |
+| `unmatched` | No map or generator matched. |
+
+One short test cannot cover every seed, country, camera angle, long-game strategy or production chain. If a design deliberately requires two starts, test with `mod_tool map` using two starts and play the result. The default four-start preview will still fail. To ship just that result, use `maps` like Narrows.
 
 ### Explain a rules field
 
@@ -424,6 +531,8 @@ Choose a single field under `sim` or `globals.quirks`, or a whole `sides` or `co
 | Duplicate gameplay scripts | Switch off one copy if you only want the ability once. The standalone Second Wind already includes Second Wind Ability. |
 | AI loads but stands still | Look for **Lua AI stopped** during play or in the console. Run `mod_tool check` with the game folder. Verify **Lua**, regular Skirmish, compatible units, vision and available icons. Avoid storing tables in `memory`. Test in Watch mode. |
 | Missing MTL, wrong model or original sprite | Inspect the first `glasnost-art` warning after leaving. Check IDs, target kinds, sibling files, orientation, frame ranges and size. Ensure the object is actually on screen. |
+| `client_only` / `vfx` / `tilesets` or animated glTF rejected in ZIP | Remove gameplay fields (`rules`, `ai`, `ais`, `scripts`, `options`, `generators`, `maps`) from cosmetic ZIPs, or move client-only visuals and animated glTF models into `<dir>/visuals/` and run `mod_tool pack --split-cosmetics`. |
+| `map.biome()` rejected in a mod generator | Packaged mod generators cannot call `map.biome(slug)`. Bind the generator design name via `generator_bindings` in a client-only cosmetic `tilesets.json` instead. |
 | Edits have no effect | Close the match, build a new ZIP and use **Mods → Replace ZIP → Apply**. Check the displayed name and defaults. Files are held in memory during play. |
 
 For a successful change, try both desktop and web, return to the menu, remove the mod and start a base skirmish. If a selection fails, the current game stays usable. If only a particular map fails, try another or return to the menu and remove the mod. Tell players which build and base you used and how to reproduce a working matchup.

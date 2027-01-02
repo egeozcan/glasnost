@@ -6,6 +6,13 @@ use super::*;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
+fn preference_line(id: &str) -> String {
+    let row = serde_json::json!([1, id, null, "ab".repeat(32), [
+        ["enabled", {"Bool":true}], ["offset", {"Int":-3}], ["sky", {"Enum":"cloudy"}]
+    ]]);
+    format!("mod.options={row}\n")
+}
+
 fn custom() -> Settings {
     let mut b = Bindings::default();
     b.rebind(Action::Stop, 'q').unwrap();
@@ -19,12 +26,14 @@ fn custom() -> Settings {
         display_scale: 2,
         enhanced_visuals: true,
         sprite_filter: SpriteFilter::Sharp,
+        vfx_quality: VfxQuality::Low,
         captions: false,
         colour_blind: true,
         bindings: b,
         relay: "ws://relay.example:9000/".into(),
         rejoin: Some(Rejoin {
             content: Some([0x6a; 32]),
+            options_digest: Some([0x15; 32]),
             relay: "ws://relay.example:9000/a b".into(),
             code: "ABCD2345".into(),
             slot: 3,
@@ -47,7 +56,85 @@ fn custom() -> Settings {
             "http://localhost:8080/mods/catalog.json".into(),
         ],
         catalog_active: "https://mods.example/catalog.json".into(),
+        mod_options: Settings::from_text(&preference_line("weather")).mod_options,
     }
+}
+
+#[test]
+fn option_preferences_are_bounded_and_duplicate_owners_are_ambiguous() {
+    let line = preference_line("weather");
+    let other = preference_line("second");
+    assert!(!Settings::default().to_text().contains("mod.options="));
+    assert!(custom().to_text().contains(&line));
+    let duplicate = Settings::from_text(&format!("{line}{other}{}", line.repeat(2)));
+    assert_eq!(
+        duplicate.mod_options,
+        Settings::from_text(&other).mod_options
+    );
+    for bad in [
+        "mod.options={broken\n".to_string(),
+        line.replace("[1,", "[2,"),
+        line.replace("null", "\"bad version\""),
+        line.replace(&"ab".repeat(32), "abcd"),
+        line.replace("weather", "../outside"),
+        line.replace("offset", "enabled"),
+        format!("{}{}\n", line.trim_end(), " ".repeat(4096)),
+    ] {
+        let s = Settings::from_text(&format!("{bad}{other}sound=13\n"));
+        assert_eq!(s.sound, 13);
+        assert_eq!(s.mod_options, Settings::from_text(&other).mod_options);
+    }
+
+    let many: String = (0..40)
+        .map(|i| preference_line(&format!("mod{i}")))
+        .collect();
+    let written = Settings::from_text(&many).to_text();
+    assert_eq!(written.matches("mod.options=").count(), 32);
+    assert!(written.contains(&preference_line("mod31")));
+    assert!(!written.contains(&preference_line("mod32")));
+    let padding = format!(
+        "mod.options={}\n",
+        " ".repeat(4096 - "mod.options=\n".len())
+    );
+    let s = Settings::from_text(&format!("{}{line}sound=23\n", padding.repeat(32)));
+    assert_eq!(s.sound, 23);
+    assert_eq!(s.mod_options, OptionPreferences::default());
+}
+
+#[test]
+fn rejoin_preserves_legacy_forms_and_never_drops_a_bad_options_binding() {
+    let ticket = "a5".repeat(16);
+    let content = "6a".repeat(32);
+    let digest = "15".repeat(32);
+    for (suffix, id, options) in [
+        (String::new(), None, None),
+        (format!(":{content}"), Some([0x6a; 32]), None),
+        (
+            format!(":{content}:options={digest}"),
+            Some([0x6a; 32]),
+            Some([0x15; 32]),
+        ),
+    ] {
+        let line = format!("rejoin=ABCD2345 3 {ticket}{suffix} ws://relay/a b\n");
+        let s = Settings::from_text(&line);
+        let r = s.rejoin.as_ref().unwrap();
+        assert_eq!((r.content, r.options_digest), (id, options));
+        assert!(s.to_text().contains(&line));
+    }
+    for suffix in [
+        format!(":options={digest}"),
+        format!("::options={digest}"),
+        format!(":{content}:options="),
+        format!(":{content}:options={digest}:options={digest}"),
+        format!(":{content}:options={}", "é".repeat(32)),
+        format!(":{content}:unknown={digest}"),
+    ] {
+        let line = format!("rejoin=ABCD2345 3 {ticket}{suffix} ws://relay/\n");
+        assert!(Settings::from_text(&line).rejoin.is_none());
+    }
+    let mut invalid = custom();
+    invalid.rejoin.as_mut().unwrap().content = None;
+    assert!(!invalid.to_text().contains("rejoin="));
 }
 
 /// The map picker's search, filters and sort (design: map picker (lead's
@@ -404,7 +491,7 @@ fn an_unwritable_place_reports_instead_of_panicking() {
     // A file where the folder should be.
     std::fs::write(dir.join("glasnost"), "x").unwrap();
     let store = FileStore(dir.join("glasnost").join("settings.txt"));
-    assert!(store.write("version=1\n").is_err());
+    assert!(store.write(&custom().to_text()).is_err());
     assert_eq!(store.read(), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -495,7 +582,7 @@ fn the_web_storage_layer_round_trips_and_survives_a_block() {
         blocked: true,
     });
     assert_eq!(blocked.read(), None);
-    assert!(blocked.write("x").is_err());
+    assert!(blocked.write(&custom().to_text()).is_err());
     assert_eq!(
         Settings::from_text(&blocked.read().unwrap_or_default()),
         Settings::default()
@@ -531,6 +618,40 @@ fn enhanced_visuals_and_sprite_filter_default_step_and_round_trip() {
     let bad = Settings::from_text("enhanced_visuals=maybe\nsprite_filter=blurry\n");
     assert!(!bad.enhanced_visuals);
     assert_eq!(bad.sprite_filter, SpriteFilter::Crisp);
+}
+
+#[test]
+fn vfx_quality_defaults_steps_and_round_trips() {
+    let def = Settings::default();
+    assert_eq!(def.vfx_quality, VfxQuality::High);
+    assert!(!def.to_text().contains("vfx_quality="));
+
+    let mut s = Settings::default();
+    s.step_vfx_quality(-1);
+    assert_eq!(s.vfx_quality, VfxQuality::Medium);
+    s.step_vfx_quality(-1);
+    assert_eq!(s.vfx_quality, VfxQuality::Low);
+    s.step_vfx_quality(-1);
+    assert_eq!(s.vfx_quality, VfxQuality::Low);
+    s.step_vfx_quality(1);
+    assert_eq!(s.vfx_quality, VfxQuality::Medium);
+
+    let text = s.to_text();
+    assert!(text.contains("vfx_quality=medium\n"), "{text}");
+    assert_eq!(Settings::from_text(&text), s);
+
+    assert_eq!(
+        Settings::from_text("vfx_quality=low\n").vfx_quality,
+        VfxQuality::Low
+    );
+    assert_eq!(
+        Settings::from_text("vfx_quality=high\n").vfx_quality,
+        VfxQuality::High
+    );
+    assert_eq!(
+        Settings::from_text("vfx_quality=ultra\n").vfx_quality,
+        VfxQuality::default()
+    );
 }
 
 #[test]

@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use glasnost_lua::options::{self, Scalar};
 use glasnost_map::{CellXY, NO_OVERLAY};
 use glasnost_sim::combat::damage;
 use glasnost_sim::combat::veterancy::{Rank, rank_of};
@@ -18,6 +19,7 @@ use glasnost_sim::gameplay::{
     superweapon_kind_name, type_speed_supported, valid_house, valid_player_house,
 };
 use glasnost_sim::mod_actions::{self, ModTarget};
+use glasnost_sim::mod_options::{ModOptions, Value as OptionValue};
 use glasnost_sim::orders::{WINDOW_MAX, WINDOW_MIN};
 use glasnost_sim::rules::{Behaviour, Kind};
 use glasnost_sim::superweapons::SwKind;
@@ -121,6 +123,7 @@ impl fmt::Display for Fault {
 }
 
 pub(super) struct Batch<'a> {
+    pub options: &'a ModOptions,
     pub tick: i32,
     pub start: bool,
     pub timed: bool,
@@ -148,6 +151,7 @@ struct PendingToken {
 #[derive(Default)]
 struct Handles {
     v2: bool,
+    options: Option<Table>,
     unit_tables: BTreeMap<ObjectId, Table>,
     unit_ids: BTreeMap<moonseed::ObjectId, ObjectId>,
     building_tables: BTreeMap<ObjectId, Table>,
@@ -731,6 +735,15 @@ fn install(
     }
 
     let mut handles = Handles::new(p.v2);
+    let entries = batch.options.as_slice().iter().map(|entry| {
+        let value = match &entry.value {
+            OptionValue::Bool(b) => Scalar::Bool(*b),
+            OptionValue::Int(n) => Scalar::Int(*n),
+            OptionValue::Enum(id) => Scalar::Enum(id),
+        };
+        (entry.key.as_str(), value)
+    });
+    handles.options = options::install(rt, &game, entries)?;
     let events = rt.create_table()?;
     let mut count: usize = 0;
     if let Some(facts) = batch.facts {
@@ -869,6 +882,9 @@ fn run_inner(
     detail: &mut Option<String>,
 ) -> Result<Output, Fault> {
     let mut registry = HostRegistry::new();
+    if !batch.options.is_empty() {
+        options::register(&mut registry);
+    }
     registry.function(QUERY_SYMBOL, NativePolicy::VmLocal, |cx| {
         if cx.arg_count() > MAX_QUERY_ARGS {
             return Ok(NativeReturn::Wait(WaitRequest {
@@ -976,7 +992,10 @@ fn run_inner(
                 | StepOutcome::Terminated(TerminationReason::FuelLimitExceeded),
             ) => return Err(Fault::Vm(VmFault::Fuel)),
             Ok(StepOutcome::Terminated(_)) => return Err(Fault::Vm(VmFault::Memory)),
-            _ => {
+            outcome => {
+                if let Ok(StepOutcome::LuaError(fault)) = outcome {
+                    *detail = options::write_error(&mut rt, fault).map(str::to_owned);
+                }
                 return Err(Fault::Vm(VmFault::Runtime(traceback_line(
                     &rt,
                     "gameplay:",
@@ -1033,6 +1052,9 @@ fn run_inner(
                 .copied()
                 .collect();
             forbidden.insert(queue.id());
+            if let Some(options) = &handles.options {
+                forbidden.insert(options.id());
+            }
             if let Some(ref prng_tbl) = prng_tbl {
                 forbidden.insert(prng_tbl.id());
             }

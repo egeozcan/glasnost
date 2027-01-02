@@ -24,6 +24,10 @@ Only share files you have permission to distribute. Match files reveal the full 
 
 Read the list and the Lua notices before continuing. Opening a match uses a temporary selection. When you return to the menu your own mod list, order and enabled flags are unchanged.
 
+**[Mod options](game/mod-packages.md#choose-mod-options) travel with both file types**, even with references only. The game uses the recorded choices on load, replay, seek and multiplayer resume. Your local preferences stay unchanged. A private room keeps options off when resumed, even if its rules came from a mod with options.
+
+Keep the ZIP that declared each setting, including a generator whose finished map is already in the file. Even **Try load**, **Try replay** and **Try host** need matching option owners, keys and types, and every recorded value must still be legal. A new default cannot fill a gap. If a replacement adds an option, removes a choice you used or changes the step so your value is unreachable, locate the original ZIP.
+
 | What the review shows | What to do |
 | --- | --- |
 | **Local** | The exact ZIP is already in your library. It can be disabled or in another position. |
@@ -99,7 +103,14 @@ The optional receipt v1 hashes an explicitly ordered projection of tick counts, 
 
 Missing mods and skipped local versions leave slots free when you add replacements. The match selection and the ZIPs you pick manually must each fit the library limits. A manually picked ZIP still uses memory while switched off so you can select it again.
 
-A saved-room offer on protocol 18 binds the frozen setup, seed, original names, speed, absolute tick, state hash and files. Only the checked save, ZIPs and layout travel. The new connection begins at frame zero. An idle seat stays a human army in the simulation but contributes no lockstep input. Rejoin checks use the saved tick plus the new room's relative frame count. A large snapshot also needs room for reconnect history.
+A saved-room offer on protocol 20 binds the frozen setup, seed, original names, speed, absolute tick, state hash and files. Only the checked save, ZIPs and layout travel. The new connection begins at frame zero. An idle seat stays a human army in the simulation but contributes no lockstep input. Rejoin checks use the saved tick plus the new room's relative frame count. A large snapshot also needs room for reconnect history.
+
+### Mod option compatibility
+
+* A `GLASMCH` manifest requires `mod-options-v1` exactly when the journal has nonempty `mod_options` or the multiplayer roster records an `option_source`. Older readers reject that required feature. An absent field in an older journal means no choices. Never infer them from today's mods.
+* `Shared` requires the same nonempty [canonical values](dev/multiplayer.md#mod-options) in the roster setup and journal, even without gameplay scripts. With this source, `option_layout_selected` must agree with the presence of the finished generated layout. `LocalRulesOnly` records a private match using option-capable ZIPs with empty choices and shared scripts off. A network roster without a source cannot acquire option-bearing mods on restore. Local and raw replays check the journal directly against the resolved mods.
+* In postcard, bit 28 of the serialized `Replay` version signals a mandatory nonempty list after `ticks`. The enclosing AI game header marks the same extension independently with bit 28. A mismatch fails decoding. Named JSON journals omit the binary marker. Games without options keep the six-field binary replay, replay identity and state hashes unchanged.
+* Nonempty values contribute to replay identity and game state hashes from the opening, independently of script activation. Snapshots and checkpoints must agree with the journal. Recovery from the journal still requires matching inputs, even when the portable receipt agrees. Multiplayer resume requires an exact save.
 
 ### Reproduce the timing probe
 

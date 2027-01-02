@@ -29,11 +29,15 @@ pub(in crate::game) struct Inputs {
     pub origin: Origin,
 }
 
+const COSMETIC_ONLY_REJECT: &str =
+    "Client-only visual mods apply locally and cannot fill required match mod slots.";
+
 impl Inputs {
     pub fn mods(&self) -> Vec<ModInfo> {
         self.package
             .iter()
             .flat_map(|m| &m.packages)
+            .filter(|p| p.is_shared_eligible())
             .map(|p| p.info())
             .collect()
     }
@@ -42,6 +46,7 @@ impl Inputs {
         self.package
             .iter()
             .flat_map(|m| &m.packages)
+            .filter(|p| p.is_shared_eligible())
             .map(|p| Some(p.archive.clone()))
             .collect()
     }
@@ -66,7 +71,7 @@ impl Source {
         match library
             .entries
             .iter()
-            .find(|e| e.package.name().eq_ignore_ascii_case(name))
+            .find(|e| e.package.is_shared_eligible() && e.package.name().eq_ignore_ascii_case(name))
         {
             Some(e) => Self::Changed {
                 package: e.package.clone(),
@@ -147,6 +152,7 @@ impl Dependencies {
             library
                 .entries
                 .iter()
+                .filter(|e| e.package.is_shared_eligible())
                 .map(|e| e.package.clone())
                 .find(|p| p.name().eq_ignore_ascii_case(name))
         };
@@ -161,9 +167,11 @@ impl Dependencies {
                     && p.info() == *m
                 {
                     Source::Library(p.clone())
-                } else if let Some(p) =
-                    active.and_then(|set| set.packages.iter().find(|p| p.info() == *m))
-                {
+                } else if let Some(p) = active.and_then(|set| {
+                    set.packages
+                        .iter()
+                        .find(|p| p.is_shared_eligible() && p.info() == *m)
+                }) {
                     // A previous file or a manual repair may have supplied
                     // this exact package for the still-open game only.
                     Source::InUse(p.clone())
@@ -279,7 +287,11 @@ impl Dependencies {
     pub async fn locate(bytes: Bytes, work: &mut Work) -> Result<Arc<ModPackage>, String> {
         let mut library = ModLibrary::default();
         library.import(bytes, None, work).await?;
-        Ok(library.entries.remove(0).package)
+        let package = library.entries.remove(0).package;
+        if !package.is_shared_eligible() {
+            return Err(COSMETIC_ONLY_REJECT.into());
+        }
+        Ok(package)
     }
 
     pub fn accept(
@@ -288,6 +300,9 @@ impl Dependencies {
         package: Arc<ModPackage>,
         extra: bool,
     ) -> Result<(), String> {
+        if !package.is_shared_eligible() {
+            return Err(COSMETIC_ONLY_REJECT.into());
+        }
         // A single repair may fit on its own but exceed the joint ZIP
         // or rule budget. Keep the prior selection intact in that case.
         let mut next = self.clone();
@@ -375,6 +390,9 @@ impl Dependencies {
         package: Arc<ModPackage>,
         extra: bool,
     ) -> Result<(), String> {
+        if !package.is_shared_eligible() {
+            return Err(COSMETIC_ONLY_REJECT.into());
+        }
         let same = |name: &str| name.eq_ignore_ascii_case(package.name());
         if let Some(i) = file.core.mods.iter().position(|m| same(&m.name)) {
             if file.core.mods[i] == package.info() {
@@ -418,6 +436,14 @@ impl Dependencies {
             ));
         }
         let mut library = ModLibrary::default();
+        let add_shared =
+            |library: &mut ModLibrary, p: &Arc<ModPackage>| -> Result<(), InputError> {
+                if !p.is_shared_eligible() {
+                    return Err(InputError::Other(COSMETIC_ONLY_REJECT.into()));
+                }
+                library.add(p.clone())?;
+                Ok(())
+            };
         for (i, source) in self.rows.iter().enumerate() {
             work.check()?;
             match source {
@@ -426,13 +452,13 @@ impl Dependencies {
                     selected: false, ..
                 } => {
                     if let Some(p) = self.at(i) {
-                        library.add(p.clone())?;
+                        add_shared(&mut library, p)?;
                     }
                 }
                 Source::Library(p)
                 | Source::InUse(p)
                 | Source::Changed { package: p, .. }
-                | Source::Located(p) => library.add(p.clone())?,
+                | Source::Located(p) => add_shared(&mut library, p)?,
                 Source::Included => {
                     let info = &file.core.mods[i];
                     let bytes = file.zips[i]
@@ -445,20 +471,46 @@ impl Dependencies {
                         .import(Bytes::copy_from_slice(bytes), Some(info), work)
                         .await
                         .map_err(|why| InputError::Included(i, why))?;
+                    if library
+                        .entries
+                        .last()
+                        .is_some_and(|e| !e.package.is_shared_eligible())
+                    {
+                        return Err(InputError::Included(i, COSMETIC_ONLY_REJECT.into()));
+                    }
                 }
             }
         }
         for p in self.extra.iter().filter(|p| p.slot.is_none()) {
-            library.add(p.package.clone())?;
+            add_shared(&mut library, &p.package)?;
         }
+        file.core.check_layout(file.layout.is_some())?;
         let layout = file
             .layout
             .as_ref()
             .map(|bytes| mod_package::shared_layout(bytes.to_vec()).map(Arc::new))
             .transpose()?;
+        if file
+            .core
+            .roster
+            .as_ref()
+            .is_some_and(|r| r.setup.option_layout_selected)
+            && layout.as_ref().is_none_or(|m| {
+                m.hash != file.core.map.hash || m.entry.starts != file.core.map.starts
+            })
+        {
+            return Err(InputError::Other(
+                "The recorded generated map does not match its layout.".into(),
+            ));
+        }
+        let package = library
+            .resolve_for(pack)?
+            .map(|set| set.compose_shared())
+            .transpose()?
+            .flatten();
         Ok(Inputs {
             map: file.core.map.clone(),
-            package: library.resolve_for(pack)?,
+            package,
             layout,
             roster: file.core.roster.clone(),
             loose_rules: file.core.loose_rules,

@@ -2,6 +2,7 @@
 // mod_tool example. Exercise the CLI contract in docs/game/mods-for-agents.md.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -32,7 +33,94 @@ assert.match(run(["check", frost, base, "--seed", "-1"], 1).error, /seed/);
 assert.match(run(["check", frost, "--mod", frost], 1).error, /ZIP 2/);
 
 const work = fs.mkdtempSync(path.join(os.tmpdir(), "glasnost mod "));
+
+// Design #636. Each package can be packed separately. Only the complete
+// selection can link the scripts and apply the imported rules template.
+function checkLibraries() {
+  const lib = path.join(work, "helpers");
+  const libZip = lib + ".zip";
+  const mod = path.join(work, "players");
+  const modZip = mod + ".zip";
+  fs.mkdirSync(lib);
+  fs.mkdirSync(mod);
+  fs.writeFileSync(path.join(lib, "mod.json"), JSON.stringify({
+    schema: 1, id: "helpers", version: "1", name: "Helpers",
+    modules: [{ name: "log.role", file: "log.lua" }, { name: "detail", file: "detail.lua" }],
+    exports: { modules: ["log.role"], rules: [{ name: "funds", file: "setup.jsonc" }] },
+  }));
+  fs.copyFileSync("data/synthetic/user-rules/setup.jsonc", path.join(lib, "setup.jsonc"));
+  fs.writeFileSync(path.join(lib, "log.lua"), "return require('detail')");
+  const detail = path.join(lib, "detail.lua");
+  fs.writeFileSync(detail, "-- malformed import\nreturn require(name)");
+  assert.match(run(["pack", lib, libZip], 1).error, /detail.*line 2.*require/);
+  assert.ok(!fs.existsSync(libZip));
+  fs.writeFileSync(detail, "return function(role)\n  if map then map.log(role) else game.log(role) end\nend");
+  assert.deepEqual(run(["pack", lib, libZip]).files, ["mod.json", "setup.jsonc", "log.lua", "detail.lua"]);
+  const copy = path.join(work, "helpers-copy.zip");
+  run(["pack", lib, copy]);
+  assert.deepEqual(fs.readFileSync(copy), fs.readFileSync(libZip));
+
+  const manifest = {
+    schema: 1, name: "Players", dependencies: [{ id: "helpers", version: "1" }],
+    imports: {
+      modules: [{ from: "helpers", name: "log.role", as: "trace" }],
+      rules: [{ from: "helpers", name: "funds" }],
+    },
+    rules: ["local.jsonc"],
+    ai: "legacy.lua", ais: [{ name: "Scout", file: "scout.lua" }],
+    scripts: [{ file: "start.lua", events: ["start"] }],
+    generators: [{ name: "Inlet", file: "inlet.lua" }],
+  };
+  fs.writeFileSync(path.join(mod, "mod.json"), JSON.stringify(manifest));
+  fs.writeFileSync(path.join(mod, "local.jsonc"), JSON.stringify({
+    schema: 1, mode: "patch", sim: { general: { economy: { money: 14500 } } },
+  }));
+  for (const role of ["legacy", "scout", "start"]) {
+    fs.writeFileSync(path.join(mod, role + ".lua"), "local log = require('trace') log('" + role + "')");
+  }
+  const layout = fs.readFileSync("crates/app/examples/signal_reach/content/crosscurrent.lua", "utf8");
+  fs.writeFileSync(path.join(mod, "inlet.lua"), layout + "\nlocal log = require('trace') log('inlet')");
+  assert.deepEqual(run(["pack", mod, modZip]).files,
+    ["mod.json", "local.jsonc", "legacy.lua", "scout.lua", "inlet.lua", "start.lua"]);
+  assert.match(run(["check", modZip], 1).error, /requires library 'helpers'/);
+  const mixed = ["--mod-dir", lib, "--mod", modZip, base];
+  const checked = run(["check", ...mixed]);
+  assert.deepEqual(checked.mods, ["Helpers", "Players"]);
+  assert.deepEqual(checked.matches.map(m => m.source), ["installed", "generators"]);
+  const money = "sim.general.economy.money";
+  const [unbound] = run(["explain", money, libZip, base]).matches;
+  assert.deepEqual(unbound.history.map(w => w.action), ["base"]);
+  const explained = run(["explain", money, libZip, "--mod-dir", mod, base]);
+  assert.equal(explained.matches.length, checked.matches.length);
+  for (const [i, sample] of checked.matches.entries()) {
+    assert.equal(sample.lua, true);
+    assert.deepEqual(sample.named_ais, ["Scout"]);
+    assert.deepEqual(sample.script_activations, [1]);
+    for (const role of ["legacy", "scout", "start"]) {
+      assert.ok(sample.logs.some(line => line.endsWith(role)), JSON.stringify(sample.logs));
+    }
+    assert.equal(sample.logs.includes("mapgen: inlet"), sample.source === "generators");
+    const value = explained.matches[i];
+    assert.equal(value.map, sample.map);
+    assert.equal(value.rules_hash, sample.rules_hash);
+    assert.equal(value.value, 14500);
+    assert.deepEqual(value.history.map(w => w.value), [13500, 14500]);
+    assert.deepEqual(value.history.map(w => w.effective), [false, true]);
+    assert.equal(sample.credits_setting, value.value);
+  }
+
+  manifest.dependencies[0].sha256 = createHash("sha256").update(fs.readFileSync(libZip)).digest("hex");
+  fs.writeFileSync(path.join(mod, "mod.json"), JSON.stringify(manifest));
+  assert.equal(run(["check", "--mod-dir", lib, "--mod-dir", mod]).scope, "archive");
+  fs.writeFileSync(detail, "return function(role)\n  if role == 'scout' then\n    missing()\n  end\nend");
+  assert.match(run(["check", "--mod-dir", lib, "--mod-dir", mod], 1).error, /SHA-256.*helpers/);
+  // The packed consumer pins only the version. The failing private helper
+  // must be identified even when invoked by the secondary named AI.
+  assert.match(run(["check", ...mixed], 1).error, /Scout.*helpers:detail line 3/);
+}
+
 try {
+  checkLibraries();
   const out = path.join(work, "narrows.map");
   const recipe = ["map", base, "crates/app/examples/frost_and_ember/narrows.lua", out, "2", "80", "temperate", "10"];
   const layout = run(recipe);

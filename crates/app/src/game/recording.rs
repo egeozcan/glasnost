@@ -16,8 +16,12 @@ pub(super) use playback::{Playback, Seek};
 
 use bytes::Bytes;
 use glasnost_ai::game::{GAME_FORMAT_VERSION, Game};
-use glasnost_net::lobby::{MapChoice, content::ModInfo};
+use glasnost_net::lobby::{
+    MapChoice,
+    content::{ModInfo, OptionSource},
+};
 use glasnost_rules::layers::Layers;
+use glasnost_sim::mod_options::ModOptions;
 use glasnost_sim::save::{FORMAT_VERSION, Replay};
 use glasnost_sim::world::HouseId;
 use glasnost_ui::setup::Setup;
@@ -25,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::capture::{self, Index};
+use super::mod_package::ModSet;
 
 const LAYOUT: (u32, u32) = (FORMAT_VERSION, GAME_FORMAT_VERSION);
 const MAX_BOOKMARKS: usize = 128;
@@ -99,10 +104,88 @@ impl View {
 /// Only public information about the match, never a Begin or RoomView.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Roster {
+    #[serde(serialize_with = "recorded_setup")]
     pub setup: Setup,
     pub names: Vec<String>,
     #[serde(default)]
     pub shared_scripts: bool,
+    /// Private rooms can record a local rules ZIP whose options were inactive.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_source"
+    )]
+    pub option_source: Option<OptionSource>,
+}
+
+// Wire Setup always includes both option fields. Keep the original ordered
+// JSON projection for optionless recordings, including their header digest.
+fn recorded_setup<S: serde::Serializer>(setup: &Setup, serializer: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeStruct;
+    if !serializer.is_human_readable()
+        || !setup.mod_options.is_empty()
+        || setup.option_layout_selected
+    {
+        return setup.serialize(serializer);
+    }
+    let Setup {
+        map,
+        slots,
+        credits,
+        units,
+        flags,
+        speed,
+        fixes,
+        mod_options: _,
+        option_layout_selected: _,
+    } = setup;
+    let mut fields = serializer.serialize_struct("Setup", 7)?;
+    fields.serialize_field("map", map)?;
+    fields.serialize_field("slots", slots)?;
+    fields.serialize_field("credits", credits)?;
+    fields.serialize_field("units", units)?;
+    fields.serialize_field("flags", flags)?;
+    fields.serialize_field("speed", speed)?;
+    fields.serialize_field("fixes", fixes)?;
+    fields.end()
+}
+
+fn present_source<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<OptionSource>, D::Error> {
+    OptionSource::deserialize(d).map(Some)
+}
+
+/// Check the actual consented packages, including replacements. Only a
+/// private network recording can carry inactive option declarations.
+pub(in crate::game) fn validate_options(
+    package: Option<&ModSet>,
+    values: &ModOptions,
+    source: Option<OptionSource>,
+    network: bool,
+) -> Result<(), String> {
+    let declared = package.is_some_and(|p| !p.option_constraints().is_empty());
+    if network {
+        match source {
+            Some(OptionSource::LocalRulesOnly) if declared && values.is_empty() => return Ok(()),
+            Some(OptionSource::Shared) if declared && !values.is_empty() => {}
+            None if !declared && values.is_empty() => return Ok(()),
+            _ => {
+                return Err(
+                    "The multiplayer mod options differ. Supply the original mod ZIPs.".into(),
+                );
+            }
+        }
+    }
+    if let Some(p) = package {
+        p.option_constraints()
+            .validate(values)
+            .map_err(|why| format!("The recorded mod options do not match these ZIPs. {why}"))
+    } else if values.is_empty() {
+        Ok(())
+    } else {
+        Err("Missing mod options. Add the original mod ZIPs before opening this match.".into())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -153,6 +236,42 @@ pub(super) fn period_ms(setup: &glasnost_sim::world::GameSetup) -> i64 {
 }
 
 impl Core {
+    fn requires_options(&self) -> bool {
+        !self.journal.mod_options.is_empty()
+            || self
+                .roster
+                .as_ref()
+                .is_some_and(|r| r.option_source.is_some())
+    }
+
+    /// The public setup and the replay must agree before reading any ZIPs.
+    fn check_roster_options(&self) -> Result<(), String> {
+        let Some(r) = &self.roster else { return Ok(()) };
+        let shared = r.option_source == Some(OptionSource::Shared);
+        if self.journal.mod_options != r.setup.mod_options
+            || shared == r.setup.mod_options.is_empty()
+            || r.option_source.is_some() && (self.mods.is_empty() || self.loose_rules)
+            || r.option_source == Some(OptionSource::LocalRulesOnly) && r.shared_scripts
+            || r.setup.option_layout_selected && !shared
+        {
+            return Err("The saved multiplayer mod options disagree with the recording.".into());
+        }
+        Ok(())
+    }
+
+    /// In option-bearing shared games the selector distinguishes even
+    /// byte-identical installed, packaged and generated map rows.
+    fn check_layout(&self, attached: bool) -> Result<(), String> {
+        if let Some(r) = &self.roster
+            && r.option_source == Some(OptionSource::Shared)
+            && (r.setup.option_layout_selected != attached
+                || attached && self.map.label != "Generated map")
+        {
+            return Err("The saved map selection differs from the generated layout.".into());
+        }
+        Ok(())
+    }
+
     /// Headless recordings identify the program and map preview, but
     /// don't say if the Lua strategy was bundled or supplied by the user.
     pub fn legacy_lua(&self) -> bool {
@@ -177,7 +296,11 @@ impl Core {
 
     /// Check only a fully bound opening game, including script identities.
     pub fn check_start(&self, g: &Game) -> Result<(), String> {
+        self.check_roster_options()?;
         let r = g.replay();
+        if self.journal.mod_options != r.mod_options {
+            return Err("The opening mod options differ from this recording.".into());
+        }
         if self.journal.map != r.map || self.journal.setup != r.setup {
             return Err("The opening map, players or seed differ. Check the game folder.".into());
         }
@@ -200,7 +323,8 @@ impl Core {
     }
 
     pub fn verify(&self, g: &Game) -> Origin {
-        if g.replay() != &self.journal
+        if self.check_roster_options().is_err()
+            || g.replay() != &self.journal
             || self.journal.setup.skirmish.network && g.world.game_speed != self.speed
         {
             return Origin::Unverified;

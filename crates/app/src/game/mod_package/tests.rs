@@ -119,7 +119,7 @@ fn one_snapshot_preserves_order_and_ignores_undeclared_members() {
     ]);
     let m = ModPackage::parse(&bytes).unwrap();
     assert_eq!(m.name(), "Signal Reach");
-    assert_eq!(m.scripts.len(), 1);
+    assert_eq!(m.programs.scripts.len(), 1);
     assert_eq!(
         m.contents().summary(None),
         "Rules / Gameplay Lua / Lua AI / Maps / Generators / Art"
@@ -134,9 +134,9 @@ fn one_snapshot_preserves_order_and_ignores_undeclared_members() {
         m.rules.lobby_hash("a".into()),
         standalone.lobby_hash("a".into())
     );
-    assert_eq!(m.generators[0].name, "Mod Two");
-    assert_eq!(m.generators[1].source, "map.require_version(1)");
-    assert!(m.ai.is_some() && m.art.is_some());
+    assert_eq!(m.programs.generators[0].name, "Mod Two");
+    assert_eq!(m.programs.generators[1].source, "map.require_version(1)");
+    assert!(m.programs.ai.is_some() && m.art.is_some());
     assert_eq!(m.maps[0].entry.starts, 2);
     assert_eq!(m.maps[0].entry.label, "Mod Pearl");
     assert_eq!(m.maps[0].bytes, map.as_bytes());
@@ -370,7 +370,7 @@ fn packaged_art_declarations_are_checked_even_without_a_game_folder() {
     for entry in [
         json!({"model":"Other","file":"a.obj","size":0}),
         json!({"model":"Other","file":"a.obj","yaw":400}),
-        json!({"model":"Other","file":"a.obj","kind":"building"}),
+        json!({"model":"Other","file":"a.obj","kind":"invalid"}),
         json!({"icon":"Other","file":"a.png","kind":"invalid"}),
         json!({"icon":"","file":"a.png"}),
         json!({"sprite":"Other.shp","file":"a.png","columns":0}),
@@ -518,8 +518,8 @@ fn gameplay_only_packages_compile_declared_scripts_without_running_them() {
     ]))
     .unwrap();
     assert_eq!(m.contents().summary(None), "Gameplay Lua");
-    assert_eq!(m.scripts.len(), 2);
-    assert!(m.ai.is_none());
+    assert_eq!(m.programs.scripts.len(), 2);
+    assert!(m.programs.ai.is_none());
     for (source, reason) in [
         (b"\nlocal x = 1/2".as_slice(), "Lua line 2"),
         (&[0xff], "UTF-8"),
@@ -732,11 +732,14 @@ fn documented_gameplay_patterns_parse_via_production_manifest_validator() {
     for flag in ["buildings", "houses", "override_victory"] {
         assert_eq!(v1[flag]["const"], json!(false), "{flag}");
         let mut entry = json!({"file":"profile.lua","events":["start"],(flag):true});
-        assert_eq!(parse(entry.clone()).unwrap().scripts[0].api_version(), 2);
+        assert_eq!(
+            parse(entry.clone()).unwrap().programs.scripts[0].api_version(),
+            2
+        );
         entry["api_version"] = json!(1);
         assert!(parse(entry.clone()).unwrap_err().contains("api_version 1"));
         entry[flag] = json!(false);
-        assert_eq!(parse(entry).unwrap().scripts[0].api_version(), 1);
+        assert_eq!(parse(entry).unwrap().programs.scripts[0].api_version(), 1);
     }
 
     let mut parsed = 0usize;
@@ -790,9 +793,13 @@ fn documented_gameplay_patterns_parse_via_production_manifest_validator() {
             ]);
             let pkg = ModPackage::parse(&bytes)
                 .unwrap_or_else(|e| panic!("production ModPackage::parse failed for {file}: {e}"));
-            assert_eq!(pkg.scripts.len(), 1, "{file} must parse 1 gameplay script");
             assert_eq!(
-                pkg.scripts[0].api_version(),
+                pkg.programs.scripts.len(),
+                1,
+                "{file} must parse 1 gameplay script"
+            );
+            assert_eq!(
+                pkg.programs.scripts[0].api_version(),
                 2,
                 "{file} must resolve to API v2 via its published manifest"
             );
@@ -858,7 +865,7 @@ fn same_paths_stay_private_and_each_last_provider_wins_in_its_own_category() {
         assert_eq!(set.name(), "3 mods");
         assert_eq!(
             set.ai.as_ref().unwrap().digest(),
-            winner.ai.as_ref().unwrap().digest()
+            winner.programs.ai.as_ref().unwrap().digest()
         );
         assert_eq!(set.art_provider(), Some(winner.name()));
         assert_eq!(set.art.len(), 3);
@@ -870,7 +877,10 @@ fn same_paths_stay_private_and_each_last_provider_wins_in_its_own_category() {
         assert!(Arc::ptr_eq(&set.maps[0], &c.maps[0]));
         assert!(Arc::ptr_eq(&set.maps[1], &winner.maps[0]));
         assert_eq!(set.generators.len(), 2);
-        assert!(Arc::ptr_eq(&set.generators[1], &winner.generators[0]));
+        assert!(Arc::ptr_eq(
+            &set.generators[1],
+            &winner.programs.generators[0]
+        ));
         assert!(
             set.overrides
                 .iter()
@@ -2878,10 +2888,10 @@ fn named_ais_parse_validate_reject_duplicates_layer_and_cap_at_sixteen() {
         ("turtle.lua", b"memory.style = 'turtle'"),
     ]))
     .unwrap();
-    assert!(pkg.ai.is_none());
-    assert_eq!(pkg.ais.len(), 2);
-    assert_eq!(pkg.ais[0].name, "Rusher");
-    assert_eq!(pkg.ais[1].name, "Turtle");
+    assert!(pkg.programs.ai.is_none());
+    assert_eq!(pkg.programs.ais.len(), 2);
+    assert_eq!(pkg.programs.ais[0].name, "Rusher");
+    assert_eq!(pkg.programs.ais[1].name, "Turtle");
     assert!(pkg.contents().ai);
     assert!(pkg.info().scripts.ai);
 
@@ -3267,6 +3277,333 @@ fn richer_map_layouts_validate_objects_tags_caps_and_elevated_starts() {
 }
 
 #[test]
+fn client_only_vfx_tileset_isolation_partition_and_trial_layering() {
+    let vfx_json = json!({
+        "schema": 1,
+        "beams": {"ray": {"duration_ms": 150, "color": [255, 100, 0, 255]}},
+        "hooks": [{"on": "weapon", "target": "LASER", "beams": ["ray"]}]
+    })
+    .to_string();
+    let tilesets_json = json!({
+        "schema": 1,
+        "biomes": [{"id": "ash", "name": "Ash", "auto_apply_theaters": ["temperate"]}]
+    })
+    .to_string();
+
+    // Gameplay fields cannot be combined with client_only, vfx, or tilesets.
+    for bad_manifest in [
+        json!({"schema": 1, "name": "Bad1", "client_only": true, "rules": ["r.jsonc"]}),
+        json!({"schema": 1, "name": "Bad2", "vfx": "vfx.json", "rules": ["r.jsonc"]}),
+        json!({"schema": 1, "name": "Bad3", "tilesets": "tilesets.json", "ai": "a.lua"}),
+        json!({"schema": 1, "name": "Bad4", "client_only": null, "rules": ["r.jsonc"]}),
+    ] {
+        let err = error(&[
+            ("mod.json", bad_manifest.to_string().as_bytes()),
+            ("r.jsonc", RULE),
+            ("a.lua", SIMPLE),
+            ("vfx.json", vfx_json.as_bytes()),
+            ("tilesets.json", tilesets_json.as_bytes()),
+        ]);
+        assert!(!err.is_empty());
+    }
+
+    // VFX-only and tileset-only packages succeed, are marked local cosmetic only, and set the Art badge.
+    let vfx_bytes = zip(&[
+        (
+            "mod.json",
+            json!({"schema": 1, "name": "Cosmetic VFX", "id": "cos-vfx", "vfx": "vfx.json"})
+                .to_string()
+                .as_bytes(),
+        ),
+        ("vfx.json", vfx_json.as_bytes()),
+    ]);
+    let vfx_pkg = Arc::new(ModPackage::parse(&vfx_bytes).unwrap());
+    assert!(vfx_pkg.is_local_cosmetic_only());
+    assert!(!vfx_pkg.is_shared_eligible());
+    assert!(vfx_pkg.contents().art);
+
+    let tiles_bytes = zip(&[
+        (
+            "mod.json",
+            json!({
+                "schema": 1,
+                "name": "Cosmetic Tiles",
+                "id": "cos-tiles",
+                "tilesets": "tilesets.json"
+            })
+            .to_string()
+            .as_bytes(),
+        ),
+        ("tilesets.json", tilesets_json.as_bytes()),
+    ]);
+    let tiles_pkg = Arc::new(ModPackage::parse(&tiles_bytes).unwrap());
+    assert!(tiles_pkg.is_local_cosmetic_only());
+    assert!(tiles_pkg.contents().art);
+
+    // Verified room import MUST reject client-only cosmetic packages with the exact mismatch message.
+    let forged_info = vfx_pkg.info();
+    let mut recv_lib = ModLibrary::default();
+    let recv_err = pollster::block_on(Box::pin(recv_lib.import(
+        Bytes::from(vfx_bytes.clone()),
+        Some(&forged_info),
+        &mut Work::default(),
+    )))
+    .unwrap_err();
+    assert_eq!(recv_err, "The received mod does not match its description.");
+
+    // all_local_cosmetic_only checks ALL rows including disabled entries.
+    let mut cos_lib = ModLibrary::default();
+    cos_lib.add(vfx_pkg.clone()).unwrap();
+    cos_lib.add(tiles_pkg.clone()).unwrap();
+    assert!(cos_lib.all_local_cosmetic_only());
+    let shared_bytes = zip(&[
+        (
+            "mod.json",
+            json!({"schema": 1, "name": "Shared Base", "id": "base", "rules": ["r.jsonc"]})
+                .to_string()
+                .as_bytes(),
+        ),
+        ("r.jsonc", RULE),
+    ]);
+    let shared_pkg = Arc::new(ModPackage::parse(&shared_bytes).unwrap());
+    assert!(shared_pkg.is_shared_eligible());
+    cos_lib.add(shared_pkg.clone()).unwrap();
+    cos_lib.entries.last_mut().unwrap().enabled = false;
+    assert!(!cos_lib.all_local_cosmetic_only());
+
+    // Partition-first dependency rules:
+    // - Shared requiring a local cosmetic is rejected.
+    let bad_req_bytes = zip(&[
+        (
+            "mod.json",
+            json!({
+                "schema": 1,
+                "name": "Bad Req",
+                "requires": ["cos-vfx"],
+                "rules": ["r.jsonc"]
+            })
+            .to_string()
+            .as_bytes(),
+        ),
+        ("r.jsonc", RULE),
+    ]);
+    let mut bad_req_lib = ModLibrary::default();
+    bad_req_lib.add(vfx_pkg.clone()).unwrap();
+    bad_req_lib
+        .add(Arc::new(ModPackage::parse(&bad_req_bytes).unwrap()))
+        .unwrap();
+    assert!(
+        bad_req_lib
+            .resolve()
+            .unwrap_err()
+            .contains("client-only cosmetic")
+    );
+
+    // - Optional shared load_after targeting a local cosmetic is ignored and never reorders shared mods.
+    let shared_a = Arc::new(
+        ModPackage::parse(&zip(&[
+            (
+                "mod.json",
+                json!({
+                    "schema": 1,
+                    "name": "Shared A",
+                    "id": "shared-a",
+                    "load_after": ["cos-vfx"],
+                    "rules": ["r.jsonc"]
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+            ("r.jsonc", RULE),
+        ]))
+        .unwrap(),
+    );
+    let mut part_lib = ModLibrary::default();
+    part_lib.add(vfx_pkg.clone()).unwrap();
+    part_lib.add(shared_a.clone()).unwrap();
+    assert!(part_lib.resolve().unwrap().is_some());
+    assert!(part_lib.sort_by_dependencies().unwrap());
+    assert_eq!(part_lib.entries[0].package.name(), "Shared A");
+    assert_eq!(part_lib.entries[1].package.name(), "Cosmetic VFX");
+    let full_set = part_lib.resolve().unwrap().unwrap();
+    let shared_only = full_set.compose_shared().unwrap().unwrap();
+    assert_eq!(shared_only.packages.len(), 1);
+    assert_eq!(shared_only.packages[0].name(), "Shared A");
+
+    // Incremental trial-charging rolls back ONLY overflowing optional cosmetics (MAX_MODS = 8)
+    // and wrong-target / missing-requires candidates while keeping the required match intact.
+    let mut eight_lib = ModLibrary::default();
+    for i in 0..8 {
+        let bytes = zip(&[
+            (
+                "mod.json",
+                json!({
+                    "schema": 1,
+                    "name": format!("Shared {i}"),
+                    "id": format!("shared-{i}"),
+                    "rules": ["r.jsonc"]
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+            ("r.jsonc", RULE),
+        ]);
+        eight_lib
+            .add(Arc::new(ModPackage::parse(&bytes).unwrap()))
+            .unwrap();
+    }
+    let eight_set = eight_lib.resolve().unwrap().unwrap();
+    let (pres, warns) = layer_presentation_content(
+        Some(&eight_set),
+        std::slice::from_ref(&vfx_pkg),
+        Pack::Free,
+        crate::settings::VfxQuality::High,
+        false,
+    );
+    assert!(pres.vfx.is_none());
+    assert_eq!(warns.len(), 1);
+    assert!(warns[0].contains("active mod limit"), "{}", warns[0]);
+
+    // Wrong target_game rolls back candidate A and cascade-skips dependent cosmetic B.
+    let yr_cos = Arc::new(
+        ModPackage::parse(&zip(&[
+            (
+                "mod.json",
+                json!({
+                    "schema": 1,
+                    "name": "YR Cosmetic",
+                    "id": "yr-cos",
+                    "target_game": "yr",
+                    "vfx": "vfx.json"
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+            ("vfx.json", vfx_json.as_bytes()),
+        ]))
+        .unwrap(),
+    );
+    let dep_cos = Arc::new(
+        ModPackage::parse(&zip(&[
+            (
+                "mod.json",
+                json!({
+                    "schema": 1,
+                    "name": "Dep Cosmetic",
+                    "id": "dep-cos",
+                    "requires": ["yr-cos"],
+                    "tilesets": "tilesets.json"
+                })
+                .to_string()
+                .as_bytes(),
+            ),
+            ("tilesets.json", tilesets_json.as_bytes()),
+        ]))
+        .unwrap(),
+    );
+    let (pres2, warns2) = layer_presentation_content(
+        Some(&shared_only),
+        &[yr_cos, dep_cos, tiles_pkg.clone()],
+        Pack::Free,
+        crate::settings::VfxQuality::Medium,
+        false,
+    );
+    assert!(pres2.vfx.is_none());
+    assert!(pres2.tilesets.is_some());
+    assert_eq!(warns2.len(), 2);
+    assert!(warns2[0].contains("Yuri's Revenge"), "{}", warns2[0]);
+    assert!(warns2[1].contains("requires 'yr-cos'"), "{}", warns2[1]);
+}
+
+mod split_declarations {
+    use std::fs;
+
+    use super::{AI, SIMPLE, archive, json, pack_split::pack_split_cosmetics};
+
+    // Always include a valid discovery candidate. Silently ignoring an invalid
+    // declaration would otherwise appear to have packed a working sidecar.
+    fn source() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir(root.join("AI")).unwrap();
+        fs::write(root.join("mod.json"), AI).unwrap();
+        fs::write(root.join("AI/first.lua"), SIMPLE).unwrap();
+        fs::create_dir(root.join("visuals")).unwrap();
+        fs::write(
+            root.join("visuals/vfx.json"),
+            br#"{"schema":1,"beams":{"ray":{"duration_ms":150,"color":[255,100,0,255]}}}"#,
+        )
+        .unwrap();
+        tmp
+    }
+
+    fn rejected(tmp: &tempfile::TempDir, name: &str, reason: &str) {
+        let root = tmp.path();
+        let out = root.join("base.zip");
+        let error = pack_split_cosmetics(root, &out).unwrap_err();
+        assert!(error.contains(&format!("visuals/{name}")), "{error}");
+        assert!(error.contains(reason), "{error}");
+        assert!(!out.exists());
+        assert!(!root.join("base-visuals.zip").exists());
+    }
+
+    #[test]
+    fn only_a_missing_manifest_enables_discovery() {
+        let tmp = source();
+        let root = tmp.path();
+        let auto = pack_split_cosmetics(root, &root.join("auto.zip")).unwrap();
+        assert_eq!(auto["visuals"]["files"], json!(["mod.json", "vfx.json"]));
+        fs::copy(root.join("visuals/vfx.json"), root.join("visuals/ray.json")).unwrap();
+        fs::write(root.join("visuals/Manifest.JSON"), br#"{"vfx":"ray.json"}"#).unwrap();
+        let explicit = pack_split_cosmetics(root, &root.join("explicit.zip")).unwrap();
+        assert_eq!(
+            explicit["visuals"]["files"],
+            json!(["mod.json", "ray.json"])
+        );
+    }
+
+    #[test]
+    fn conflicting_manifest_names_prevent_both_outputs() {
+        let tmp = source();
+        let dir = tmp.path().join("visuals");
+        fs::write(dir.join("manifest.json"), "{}").unwrap();
+        if dir.join("Manifest.JSON").exists() {
+            return; // A case-insensitive filesystem cannot represent this pair.
+        }
+        fs::write(dir.join("Manifest.JSON"), "{}").unwrap();
+        rejected(&tmp, "manifest.json", "Ambiguous");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_manifest_prevents_both_outputs() {
+        let tmp = source();
+        std::os::unix::fs::symlink("missing.json", tmp.path().join("visuals/manifest.json"))
+            .unwrap();
+        rejected(&tmp, "manifest.json", "regular");
+    }
+
+    #[test]
+    fn non_regular_declarations_prevent_both_outputs() {
+        for name in ["manifest.json", "tilesets.json", "glasnost-art/pack.json"] {
+            let tmp = source();
+            fs::create_dir_all(tmp.path().join("visuals").join(name)).unwrap();
+            rejected(&tmp, name, "regular");
+        }
+    }
+
+    #[test]
+    fn failed_manifest_read_prevents_both_outputs() {
+        let tmp = source();
+        fs::File::create(tmp.path().join("visuals/manifest.json"))
+            .unwrap()
+            .set_len(archive::MAX_MANIFEST + 1)
+            .unwrap();
+        rejected(&tmp, "manifest.json", "exceeds the remaining limit");
+    }
+}
+
+#[test]
 fn gameplay_v2_manifest_options_and_events_parse_and_validate() {
     let manifest = json!({
         "schema": 1,
@@ -3300,8 +3637,16 @@ fn gameplay_v2_manifest_options_and_events_parse_and_validate() {
         ("koth.lua", b"memory.ready = true"),
     ]))
     .unwrap();
-    assert_eq!(pkg.scripts.len(), 1);
-    assert!(pkg.scripts[0].override_victory());
+    assert_eq!(pkg.programs.scripts.len(), 1);
+    assert!(pkg.programs.scripts[0].override_victory());
+    assert!(pkg.is_shared_eligible());
+    let mut local = manifest;
+    local["client_only"] = json!(true);
+    let why = error(&[
+        ("mod.json", local.to_string().as_bytes()),
+        ("koth.lua", b"memory.ready = true"),
+    ]);
+    assert!(why.contains("cannot be combined with gameplay"), "{why}");
 
     // Invalid types or unknown event names are rejected clearly.
     for bad_scripts in [
@@ -3315,3 +3660,5 @@ fn gameplay_v2_manifest_options_and_events_parse_and_validate() {
         error(&[("mod.json", m.to_string().as_bytes()), ("k.lua", SIMPLE)]);
     }
 }
+
+pub(crate) mod libraries;

@@ -36,7 +36,8 @@ impl Client {
     pub(super) fn open_mod_manager(&mut self, draft: ModLibrary) {
         self.reset_mod_controls();
         let pack = self.active_pack();
-        self.editor = Some(packages::Editor::new(draft, pack));
+        let cosmetic_only = self.lua_map.is_some();
+        self.editor = Some(packages::Editor::new(draft, pack, cosmetic_only));
     }
 
     pub(super) fn cancel_mods(&mut self) {
@@ -74,9 +75,21 @@ impl Client {
 
     pub(super) fn apply_mods_internal(&mut self, persist: bool) {
         let Some(editor) = &self.editor else { return };
+        if self.lua_map.is_some() && !editor.draft.all_local_cosmetic_only() {
+            self.mod_error(packages::LUA_MAP_COSMETIC_ONLY.into());
+            return;
+        }
         let Ok(resolved) = &editor.preview else {
             return;
         };
+        if self.lua_map.is_some()
+            && resolved
+                .as_ref()
+                .is_some_and(|set| !set.packages.iter().all(|p| p.is_local_cosmetic_only()))
+        {
+            self.mod_error(packages::LUA_MAP_COSMETIC_ONLY.into());
+            return;
+        }
         if editor.draft.matches_set(self.package.as_deref()) {
             self.library = self.editor.take().unwrap().draft;
             self.cancel_catalog_fetch();
@@ -113,11 +126,16 @@ impl Client {
         self.menu_targets = Default::default();
         self.mod_picker = Default::default();
         let pack = self.active_pack();
+        let cosmetic_only = self.lua_map.is_some();
         let Some(editor) = &mut self.editor else {
             return;
         };
         let was_valid = editor.preview.is_ok();
-        editor.preview = editor.draft.resolve_for(pack);
+        editor.preview = if cosmetic_only && !editor.draft.all_local_cosmetic_only() {
+            Err(packages::LUA_MAP_COSMETIC_ONLY.into())
+        } else {
+            editor.draft.resolve_for(pack)
+        };
         editor.error = None;
         // Show a new combination error once. Further edits to an invalid
         // draft keep the current row on screen while the player repairs it.
@@ -336,6 +354,7 @@ impl Client {
                     description: e.package.description(),
                     target: (!e.package.target_game().is_any())
                         .then(|| e.package.target_game().label()),
+                    libraries: e.package.library_details(),
                     contents: e.package.contents(),
                     bytes: e.package.archive.len() as u32,
                     enabled: e.enabled,

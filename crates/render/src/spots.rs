@@ -72,6 +72,15 @@ pub enum SpotKind {
         /// where the light-alpha value is 0.
         over_shroud: bool,
     },
+    /// Straight alpha blend over the destination pixel, scaled by light-alpha
+    /// (not drawn when `alpha == 0` or `light_alpha == 0`, strict `<` depth
+    /// test, no depth write).
+    AlphaBlend {
+        /// The colour, 8 bits per channel.
+        rgb: [u8; 3],
+        /// Opacity in `0..=255`.
+        alpha: u8,
+    },
 }
 
 /// One pixel of a spot drawing.
@@ -218,6 +227,22 @@ pub fn marker(colour: u16, over_shroud: bool, v: u8) -> Option<u16> {
     (over_shroud || v != 0).then_some(colour)
 }
 
+/// Straight alpha blend of colour `c` at opacity `alpha` over destination
+/// pixel `d` at light-alpha `a`, or `None` when `alpha == 0` or `a == 0`.
+pub fn alpha_blend(d: u16, c: [u8; 3], alpha: u8, a: u8) -> Option<u16> {
+    if alpha == 0 || a == 0 {
+        return None;
+    }
+    let a_clamped = u32::from(a.min(127));
+    let al = u32::from(alpha);
+    let d = widen(d);
+    let out: [u32; 3] = std::array::from_fn(|i| {
+        let lit = (u32::from(c[i]) * a_clamped + 63) / 127;
+        (lit * al + d[i] * (255 - al) + 127) / 255
+    });
+    Some(pack(out))
+}
+
 /// S-0607 F5: the band pixel made from source pixel `src` with boost `k`.
 pub fn wave(src: u16, k: u16) -> u16 {
     let [r, g, b] = widen(src);
@@ -337,6 +362,10 @@ pub fn apply(frame: &mut Frame, group: &SpotGroup, origin: (i32, i32)) {
                 colour,
                 over_shroud,
             } => match marker(colour, over_shroud, a) {
+                Some(c) => c,
+                None => continue,
+            },
+            SpotKind::AlphaBlend { rgb, alpha } => match alpha_blend(d, rgb, alpha, a) {
                 Some(c) => c,
                 None => continue,
             },
@@ -575,5 +604,51 @@ mod tests {
             (0, 0),
         );
         assert_eq!(f.color, vec![0xF800, 0xF800, 0]);
+    }
+
+    #[test]
+    fn alpha_blend_spot_rules_and_depth_test() {
+        let dst = pack([160, 80, 40]);
+        assert_eq!(alpha_blend(dst, [240, 120, 200], 0, 127), None);
+        assert_eq!(alpha_blend(dst, [240, 120, 200], 128, 0), None);
+        // At full alpha=255, a=127: replaces with packed rgb.
+        assert_eq!(
+            alpha_blend(dst, [240, 120, 200], 255, 127),
+            Some(pack([240, 120, 200]))
+        );
+        // At a > 127 (glow), light-alpha clamps to 127.
+        assert_eq!(
+            alpha_blend(dst, [240, 120, 200], 128, 255),
+            alpha_blend(dst, [240, 120, 200], 128, 127)
+        );
+        // Exact integer math at a = 64, alpha = 100.
+        let d = widen(dst);
+        let rgb = [240u8, 120, 200];
+        let want: [u32; 3] = std::array::from_fn(|i| {
+            let lit = (u32::from(rgb[i]) * 64 + 63) / 127;
+            (lit * 100 + d[i] * 155 + 127) / 255
+        });
+        assert_eq!(alpha_blend(dst, rgb, 100, 64), Some(pack(want)));
+
+        // Strict `<` depth test and no depth write via `apply`.
+        let mut f = frame(3, 1);
+        let d0 = f.row_depth(0) as u16;
+        f.color = vec![dst; 3];
+        f.depth = vec![d0, d0 + 1, d0 + 1];
+        f.alpha = vec![127, 127, 0];
+        let before_depth = f.depth.clone();
+        apply(
+            &mut f,
+            &group(vec![
+                spot(0, 0, SpotKind::AlphaBlend { rgb, alpha: 200 }),
+                spot(1, 0, SpotKind::AlphaBlend { rgb, alpha: 200 }),
+                spot(2, 0, SpotKind::AlphaBlend { rgb, alpha: 200 }),
+            ]),
+            (0, 0),
+        );
+        assert_eq!(f.color[0], dst, "equal depth fails strict <");
+        assert_eq!(f.color[1], alpha_blend(dst, rgb, 200, 127).unwrap());
+        assert_eq!(f.color[2], dst, "alpha_light == 0 is no-op");
+        assert_eq!(f.depth, before_depth, "AlphaBlend never writes depth");
     }
 }

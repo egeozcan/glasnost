@@ -147,6 +147,7 @@ fn work(job: Job) -> Result<Work, Box<Done>> {
             choice,
             vfs,
             pack,
+            cosmetic_only_required,
             ticket,
             lifetime,
         } => {
@@ -162,6 +163,7 @@ fn work(job: Job) -> Result<Work, Box<Done>> {
                 vfs: vfs.into_local(),
                 choice,
                 pack,
+                cosmetic_only_required,
                 ticket,
                 lifetime,
             })
@@ -180,6 +182,7 @@ fn work(job: Job) -> Result<Work, Box<Done>> {
             vfs,
             rule_files,
             package_art,
+            presentation,
             file,
             lobby,
             offered,
@@ -203,6 +206,7 @@ fn work(job: Job) -> Result<Work, Box<Done>> {
                 vfs: vfs.into_local(),
                 rule_files,
                 package_art,
+                presentation,
                 file,
                 lobby,
                 offered,

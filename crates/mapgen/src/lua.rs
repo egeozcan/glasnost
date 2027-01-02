@@ -1,16 +1,18 @@
-//! A fresh Lua VM for one map. No libraries, host callbacks or retained state.
+//! A fresh Lua VM for one map. No libraries, external capabilities or retained state.
 
 use std::sync::LazyLock;
 
-use glasnost_lua::compile;
+use glasnost_lua::options::{self, Scalar};
+use glasnost_lua::{Linked, SourceMap, compile};
 use glasnost_map::CellXY;
+use glasnost_sim::mod_options::{ModOptions, Value as OptionValue};
 use moonseed::{
-    CompiledChunk, Config, Journal, MemoryErrorPolicy, Runtime, StepOutcome, Table,
+    CompiledChunk, Config, HostRegistry, Journal, MemoryErrorPolicy, Runtime, StepOutcome, Table,
     TerminationReason, Value,
 };
 
 use crate::field::{Brush, Field, Material, StructureRole};
-use crate::{MAX_VERSION, Palette, Recipe, VERSION};
+use crate::{BiomeSlug, MAX_VERSION, Palette, Recipe, VERSION};
 
 const FUEL: u64 = 8_000_000;
 const OPERATIONS: i64 = 32_768;
@@ -20,7 +22,12 @@ const MEMORY: &str = "Lua memory limit exceeded";
 static API: LazyLock<CompiledChunk> =
     LazyLock::new(|| compile(include_str!("api.lua"), b"=drawing").expect("checked map API"));
 
-fn run(rt: &mut Runtime, chunk: &CompiledChunk) -> Result<(), String> {
+pub(super) enum Script<'a> {
+    Plain(&'a str),
+    Linked(&'a Linked),
+}
+
+fn run(rt: &mut Runtime, chunk: &CompiledChunk, lines: Option<&SourceMap>) -> Result<(), String> {
     rt.load_main(chunk).map_err(|_| MEMORY)?;
     match rt.run(FUEL, &mut Journal::new()) {
         Ok(StepOutcome::Completed) => Ok(()),
@@ -34,7 +41,13 @@ fn run(rt: &mut Runtime, chunk: &CompiledChunk) -> Result<(), String> {
                 .and_then(|b| std::str::from_utf8(b).ok())
                 .and_then(|s| s.split_once("generator:"))
                 .and_then(|(_, s)| s.split(':').next()?.parse::<u32>().ok());
-            let reason = fault.text();
+            if let Some(lines) = lines {
+                return Err(match line.and_then(|n| lines.location(n)) {
+                    Some(location) => format!("Lua runtime error at {location}"),
+                    None => "Lua runtime error in linked generator".into(),
+                });
+            }
+            let reason = options::write_error(rt, fault).unwrap_or_else(|| fault.text());
             Err(line.map_or_else(
                 || format!("Lua: {reason}"),
                 |n| format!("Lua line {n}: {reason}"),
@@ -95,37 +108,72 @@ pub fn check_script(source: &str) -> Result<(), String> {
 
 #[cfg(test)]
 pub(super) fn draw(recipe: Recipe, source: &str) -> Result<Field, String> {
-    draw_inner(recipe, source, None).map(|(field, _)| field)
+    draw_inner(
+        recipe,
+        Script::Plain(source),
+        None,
+        true,
+        &ModOptions::default(),
+    )
+    .map(|(field, _, _)| field)
 }
 
-pub(super) fn draw_with_logs(
+pub(super) fn draw_with_metadata(
     recipe: Recipe,
-    source: &str,
+    source: Script<'_>,
     palette: &Palette,
-) -> Result<(Field, Vec<String>), String> {
-    draw_inner(recipe, source, Some(palette))
+    allow_biome_call: bool,
+    options: &ModOptions,
+) -> Result<(Field, Vec<String>, Option<BiomeSlug>), String> {
+    draw_inner(recipe, source, Some(palette), allow_biome_call, options)
 }
 
 fn draw_inner(
     recipe: Recipe,
-    source: &str,
+    source: Script<'_>,
     palette: Option<&Palette>,
-) -> Result<(Field, Vec<String>), String> {
-    let chunk = script(source)?;
+    allow_biome_call: bool,
+    options: &ModOptions,
+) -> Result<(Field, Vec<String>, Option<BiomeSlug>), String> {
+    let plain;
+    let (chunk, lines) = match source {
+        Script::Plain(text) => {
+            plain = script(text)?;
+            (&plain, None)
+        }
+        Script::Linked(linked) => (linked.chunk.as_ref(), Some(&linked.lines)),
+    };
     let mut config = Config::default();
     config.fuel_limit = Some(FUEL);
     config.max_objects = 65_536;
     config.max_stack_slots = 4096;
     config.max_logical_heap = 32 * 1024 * 1024;
     config.max_string_bytes = 16 * 1024;
+    let mut registry = HostRegistry::new();
+    if !options.is_empty() {
+        options::register(&mut registry);
+    }
     let mut rt = Runtime::builder()
         .config(config)
+        .registry(registry)
         .memory_error_policy(MemoryErrorPolicy::Terminal)
         .build()
         .map_err(|_| MEMORY)?;
     let (queue, logs_table) = install(&mut rt, recipe, palette).map_err(|_| MEMORY)?;
-    run(&mut rt, &API)?;
-    run(&mut rt, &chunk)?;
+    run(&mut rt, &API, None)?;
+    if !options.is_empty() {
+        let map: Table = rt.globals().raw_get(&mut rt, "map").map_err(|_| MEMORY)?;
+        let entries = options.as_slice().iter().map(|entry| {
+            let value = match &entry.value {
+                OptionValue::Bool(b) => Scalar::Bool(*b),
+                OptionValue::Int(n) => Scalar::Int(*n),
+                OptionValue::Enum(id) => Scalar::Enum(id),
+            };
+            (entry.key.as_str(), value)
+        });
+        options::install(&mut rt, &map, entries).map_err(|_| MEMORY)?;
+    }
+    run(&mut rt, chunk, lines)?;
 
     // The prelude alone owns the packed array. No guest code can run here.
     let count = queue.raw_len(&rt).map_err(|_| MEMORY)?;
@@ -134,17 +182,26 @@ fn draw_inner(
     }
     let ramp_mask = palette.map_or(u16::MAX, Palette::ramp_mask);
     let mut field = Field::new(recipe, ramp_mask);
+    let mut biome = None;
     if count == 0 {
         return Err("Begin with map.require_version(1) or map.require_version(2)".into());
     }
     for i in 1..=count {
         let op: Table = queue.raw_get(&mut rt, i).map_err(|_| MEMORY)?;
-        apply(&mut rt, &mut field, palette, op, i == 1)
-            .map_err(|why| format!("Map operation {i}: {why}"))?;
+        apply(
+            &mut rt,
+            &mut field,
+            &mut biome,
+            palette,
+            op,
+            i == 1,
+            allow_biome_call,
+        )
+        .map_err(|why| format!("Map operation {i}: {why}"))?;
     }
     field.validate()?;
     let logs = read_logs(&mut rt, &logs_table);
-    Ok((field, logs))
+    Ok((field, logs, biome))
 }
 
 fn read_logs(rt: &mut Runtime, logs: &Table) -> Vec<String> {
@@ -186,9 +243,11 @@ fn integer(value: Value) -> Result<i32, String> {
 fn apply(
     rt: &mut Runtime,
     field: &mut Field,
+    biome: &mut Option<BiomeSlug>,
     palette: Option<&Palette>,
     op: Table,
     first: bool,
+    allow_biome_call: bool,
 ) -> Result<(), String> {
     let mut arg = |i: i32| op.raw_get::<_, Value>(rt, i).map_err(|_| MEMORY);
     let Value::String(kind) = arg(1)? else {
@@ -220,6 +279,20 @@ fn apply(
     match kind {
         "version" => return Err("declare the API version only once".into()),
         "bad_range" => return Err("invalid map.rand interval".into()),
+        "biome" => {
+            if !allow_biome_call {
+                return Err(
+                    "map.biome() is not allowed in packaged mod generators; bind biomes via tilesets.json generator_bindings in a client-only cosmetic package"
+                        .into(),
+                );
+            }
+            let Value::String(slug_val) = x else {
+                return Err("map.biome() expects a biome slug string".into());
+            };
+            let slug_str = slug_val.to_str(rt).map_err(|_| "invalid biome slug")?;
+            *biome = Some(BiomeSlug::parse(slug_str)?);
+            return Ok(());
+        }
         _ => {}
     }
     if matches!(kind, "elevate" | "elevate_rect" | "tree" | "structure") && field.api_version < 2 {

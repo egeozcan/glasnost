@@ -144,10 +144,12 @@ ascending integers including both ends. Use decimal integer literals, `//` for
 division, quoted strings and `--` line comments. The compiler rejects floating
 point, exponent and hex literals, `/`, `^`, numeric `for` and long brackets.
 There are no standard libraries, file or network operations, timers, randomness,
-module loading, debug hooks or printing. For debugging, call `game.log(value)`
+dynamic module loading, debug hooks or printing. For debugging, call `game.log(value)`
 (up to 32 lines per invocation, 160 printable ASCII bytes per line); it writes to
 the dev log and `mod_tool check` JSON `logs` without stealing user VM fuel or
 affecting `Program::digest()` or simulation hashes.
+
+Packaged scripts can use [declared Lua modules](../game/mod-packages.md#lua-modules-and-shared-libraries). A literal `require("math.step")` shares its result within one AI decision. All linked code shares the VM and its limits. The 64 KiB limit applies per file, with 256 KiB of source and 32 modules per entry.
 
 - Source is limited to 64 KiB, 32 levels of block and delimiter nesting, 128 functions,
   2,048 constants per function and 16,384 instructions in total.

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use glasnost_ai::{fixture, game::Game, gameplay::Program};
 use glasnost_rules::{de, jsonc};
 use glasnost_sim::mod_actions::{ModTarget, order, status};
+use glasnost_sim::mod_options::{Entry, ModOptions, Value};
 use glasnost_sim::orders;
 use glasnost_sim::rules::{Kind, SimRules};
 use glasnost_sim::save::Replay;
@@ -30,7 +31,7 @@ fn pending_local_action_survives_load_seek_and_replay() {
         r#"local e = game.events[1]
         if e.action_id == "call" and e.target_kind == "self"
             and e.source_id == e.target_id and e.source.id == e.source_id then
-            house.add_credits(e.house, 5)
+            house.add_credits(e.house, game.options.reward)
         end"#,
         &["mod_action"],
         None,
@@ -49,6 +50,15 @@ fn pending_local_action_survives_load_seek_and_replay() {
         setup,
     )
     .unwrap();
+    let reward = |n| {
+        ModOptions::new(vec![Entry {
+            mod_id: "call".into(),
+            key: "reward".into(),
+            value: Value::Int(n),
+        }])
+        .unwrap()
+    };
+    game.set_mod_options(reward(5)).unwrap();
     game.set_gameplay_scripts(&scripts).unwrap();
     while orders::blocked(&game.world) {
         assert!(game.outcome().is_none());
@@ -73,6 +83,25 @@ fn pending_local_action_survives_load_seek_and_replay() {
     let (save, hash) = game.save_and_state_hash();
     assert!(Game::load(&save, rules.clone(), fixture::catalogue()).is_err());
     let replay = Replay::from_bytes(&game.replay().to_bytes()).unwrap();
+    assert_eq!(replay.mod_options, reward(5));
+    let mut incompatible = replay.clone();
+    incompatible.mod_options = reward(6);
+    assert!(
+        game.restore_checkpoint(&game.checkpoint(), &incompatible, 1)
+            .is_err()
+    );
+    assert!(
+        Game::run_replay_with_scripts(
+            &incompatible,
+            rules.clone(),
+            &fixture::map(),
+            fixture::catalogue(),
+            None,
+            &scripts,
+            |_| {},
+        )
+        .is_err()
+    );
     let mut boundary = Game::run_replay_with_scripts(
         &replay,
         rules.clone(),
@@ -129,7 +158,7 @@ fn pending_local_action_survives_load_seek_and_replay() {
     assert_eq!(game.state_hash(), played.state_hash());
 }
 
-fn native_game() -> Game {
+fn native_game(network: bool) -> Game {
     let mut r = fixture::ruleset();
     let defs = jsonc::parse(
         r#"{
@@ -141,6 +170,7 @@ fn native_game() -> Game {
     r.sim.general.mod_actions = Some(de::from_node(&defs).unwrap());
     let rules = Arc::new(SimRules::new(&r, "native"));
     let mut setup = fixture::setup(632);
+    setup.skirmish.network = network;
     for player in &mut setup.houses {
         player.ai = false;
     }
@@ -153,12 +183,27 @@ fn native_game() -> Game {
     game
 }
 
+// spec: S-0213 claims 1–3. Script-free diagnostics load both modes,
+// including a network match with actions but no lobby options.
+#[test]
+fn diagnostics_check_pending_native_room_actions_without_options() {
+    let mut game = native_game(true);
+    let load = |g: &Game| Game::load(&g.save(), g.world.rules_arc(), fixture::catalogue());
+    assert!(game.issue(
+        HouseId(0),
+        order(0, None, ModTarget::Cell(fixture::at(0, 0)))
+    ));
+    assert_eq!(load(&game).unwrap().state_hash(), game.state_hash());
+    game.world.houses[0].pending.clear();
+    assert!(load(&game).is_err());
+}
+
 // spec: S-0213 claims 1–3. One house issues before the save and another
 // after it, both on the same tick. The replay still ends before execution.
 #[test]
 fn native_action_replay_finishes_the_pending_prefix_and_checks_its_setup() {
     use glasnost_sim::{save, tick};
-    let mut game = native_game();
+    let mut game = native_game(false);
     let rules = game.world.rules_arc();
     let map = fixture::map();
     let load = |bytes: &[u8]| Game::load(bytes, rules.clone(), fixture::catalogue());
@@ -208,7 +253,7 @@ fn native_action_replay_finishes_the_pending_prefix_and_checks_its_setup() {
 #[test]
 fn routed_points_share_a_save_boundary_with_unexecuted_actions() {
     use glasnost_sim::{orders::Order, rules::Behaviour, save, world::Target};
-    let mut game = native_game();
+    let mut game = native_game(false);
     let h = HouseId(0);
     let rules = game.world.rules_arc();
     let mason = rules.index_of(Kind::Vehicle, "MASON").unwrap();

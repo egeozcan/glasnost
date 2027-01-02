@@ -555,6 +555,37 @@ fn a_perturbed_house_is_named_and_the_others_agree() {
     assert_eq!(same.first_tick, None);
 }
 
+#[test]
+fn shared_options_without_scripts_load_in_network_diagnostics() {
+    use glasnost_sim::mod_options::{Entry, ModOptions, Value};
+    let mut setup = setup_of(2, 27);
+    setup.skirmish.network = true;
+    let mut g = game(&map4(), &setup);
+    g.set_mod_options(
+        ModOptions::new(vec![Entry {
+            mod_id: "sky".into(),
+            key: "rain".into(),
+            value: Value::Bool(true),
+        }])
+        .unwrap(),
+    )
+    .unwrap();
+    let info = StartInfo::for_game(
+        "test-build",
+        &g,
+        "synthetic-4",
+        Params::default(),
+        Some([9; 32]),
+    );
+    let report = |slot| {
+        Evidence::new("test-build", &info, slot, &g)
+            .bundle_now(&g)
+            .unwrap()
+    };
+    let result = desync::compare(&report(0), &report(1), &inputs()).unwrap();
+    assert!(!result.differs, "{}", result.text);
+}
+
 /// Two bundles of one game with no difference, and the index of a tick
 /// both hold a hash for.
 fn agreeing_bundles() -> (Bundle, Bundle, usize) {

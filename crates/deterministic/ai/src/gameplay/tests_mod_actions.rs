@@ -259,7 +259,7 @@ fn copied_source_id_cannot_authorize_a_write() {
         "#,
     )])
     .unwrap();
-    scripts.before_tick(&mut w, SEED);
+    scripts.before_tick(&mut w, SEED, &Default::default());
     assert!(orders::issue(
         &mut w,
         PLAYER,
@@ -267,7 +267,7 @@ fn copied_source_id_cannot_authorize_a_write() {
     ));
     orders::apply_pending(&mut w);
     w.tick += 1;
-    scripts.after_tick(&mut w, SEED);
+    scripts.after_tick(&mut w, SEED, &Default::default());
     assert_eq!(scripts.faults().next(), Some((1, w.tick, Fault::Target)));
     assert_eq!(w.obj(cart).unwrap().health, before);
 }
@@ -332,10 +332,10 @@ fn target_snapshots_survive_removal_and_live_handles_share_authority() {
         order(3, Some(cart), ModTarget::Unit(yard)),
     ] {
         assert!(orders::issue(&mut w, PLAYER, action));
-        scripts.before_tick(&mut w, SEED);
+        scripts.before_tick(&mut w, SEED, &Default::default());
         orders::apply_pending(&mut w);
         w.tick += 1;
-        scripts.after_tick(&mut w, SEED);
+        scripts.after_tick(&mut w, SEED, &Default::default());
         assert_eq!(scripts.faults().next(), None);
     }
     assert_eq!(scripts.activations(), [4, 4]);
@@ -381,7 +381,7 @@ fn late_commit_survives_overflow_without_displacing_legacy_events() {
     ];
     let mut w = order_world();
     let mut scripts = Scripts::new(&programs).unwrap();
-    scripts.before_tick(&mut w, SEED);
+    scripts.before_tick(&mut w, SEED, &Default::default());
     for i in 0..140 {
         let cell = fixture::at(i % 14 - 7, i / 14 - 5);
         testkit::spawn(&mut w, Kind::Vehicle, "CART", 0, cell, 0);
@@ -393,7 +393,7 @@ fn late_commit_survives_overflow_without_displacing_legacy_events() {
     ));
     orders::apply_pending(&mut w);
     w.tick += 1;
-    scripts.after_tick(&mut w, SEED);
+    scripts.after_tick(&mut w, SEED, &Default::default());
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(scripts.notices, ["mixed", "legacy", "only"]);
 }

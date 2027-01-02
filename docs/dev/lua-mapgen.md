@@ -5,7 +5,7 @@ number of starts, size and theater. Type a seed and press **Preview**, or use
 **Reroll** to try another seed. **Use map** puts that exact preview into the
 local map list and selects it. Play or watch a game as usual. **Back** discards
 a draft. You can keep one generated map at a time until you switch folders,
-load or remove a mod, or quit. Use the map picker to switch between layouts.
+load or remove a mod, change a mod option, or quit. Use the map picker to switch between layouts.
 No files are added to the game folder. To [play the accepted layout together](../multiplayer.md#play-with-a-mod),
 return to the main menu and host a room. Choose **Share map and host** or
 **Share ZIP and map**. Peers load the exact finished layout without running a
@@ -58,6 +58,8 @@ the repository root after a release build, run
 target/release/glasnost --game --game-dir "GAME_FOLDER" --lua-map my-map.lua
 ```
 
+You can also combine `--lua-map` with one or more `client_only: true` cosmetic `--mod` or `--mod-dir` packages (for example a custom [tilesets](../game/mod-packages.md#custom-terrain-tilesets--biomes-tilesetsjson) pack providing the biome selected by `map.biome(slug)`). Gameplay mods (`rules`, `ai`, `maps`, `scripts`, `generators`) remain rejected alongside `--lua-map`.
+
 Open **Generate map**. It starts on **Custom** and previews your file.
 Try changing `width` to `2`, replacing `"pave"` with `"green"`,
 or moving the random draw inside the loop to
@@ -92,7 +94,14 @@ Declare `map.require_version(2)` to unlock elevation, trees and neutral structur
 | `map.has_trees()` | Whether the active theater palette provides trees |
 | `map.has_structure(role)` | Whether the active palette provides that neutral structure role |
 
-Both API versions also expose `map.log(value)` (up to 32 lines per preview, 160 printable ASCII bytes per line), surfaced in `mod_tool check` and `mod_tool map` JSON `logs` without affecting determinism.
+Both API versions also expose:
+
+| Call | Effect |
+| --- | --- |
+| `map.log(value)` | Emit up to 32 developer log lines per preview (160 printable ASCII bytes each), surfaced in `mod_tool check` and `mod_tool map` JSON `logs` without affecting determinism |
+| `map.biome(slug)` | Request a client-side cosmetic biome slug (`1–48` lowercase ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit) from active `tilesets.json` packs. Valid in standalone `--lua-map` / local scripts and built-in designs (last call wins). Purely visual: has **zero effect** on `.map` bytes, `map_id`, `map.theater` or simulation hashes. **Rejected in packaged mod generators** (`generators` in `mod.json`), which must bind biomes through `generator_bindings` in a client-only cosmetic package's [`tilesets.json`](../game/mod-packages.md#custom-terrain-tilesets--biomes-tilesetsjson). |
+
+In **Generate map**, the **Biome** selector defaults to **Auto** (honoring `map.biome(slug)` or `generator_bindings`), and switching to a manual biome updates the preview and match presentation without regenerating `.map` bytes.
 
 ### Inputs
 
@@ -108,10 +117,28 @@ the chosen recipe, reset the random stream or extend the map.
 | `map.players` | Requested start positions, 2 through 8 for Custom and mod designs, 2, 4 or 8 for the presets |
 | `map.size` | Width and height of the square map, 80 or 104 |
 | `map.radius` | 68 or 92, respectively |
+| `map.options` | Read-only [mod options](#read-mod-options) captured at preview time, absent when none are active |
 
 To reproduce a map, keep the same script, API and game version, content pack,
-theater, seed, size and start count. The map seed belongs to this invocation.
+theater, seed, size, start count and mod options. The map seed belongs to this invocation.
 The simulation and lobby have their own random streams.
+
+### Read mod options
+
+Both API versions read the [active settings](../game/mod-authoring.md#mod-options) by key across all enabled ZIPs. Values are booleans, signed integers or choice IDs. Save this as `lake.lua` for **Lake Guard**. The design also works on its own, with a small pond when the option is absent.
+
+```lua
+map.require_version(1)
+local large = map.options and map.options.lake_size == "large"
+map.disc(0, 0, large and 11 or 5, "water")
+local homes = map.ring(map.radius - 20)
+local mines = map.ring(map.radius - 38)
+for i, p in ipairs(homes) do
+    map.base(p.x, p.y, mines[i].x, mines[i].y)
+end
+```
+
+Reading a setting leaves the random stream alone. Assigning to `map.options` or any of its keys, even through an alias, discards the draft. Changing a setting in setup invalidates the old preview and accepted local layout. Generate again before sharing. Guests, replays and saves use the finished layout without rerunning the script.
 
 ### Coordinates
 
@@ -197,9 +224,11 @@ end
 Use functions, closures, tables, decimal integers, quoted strings, booleans,
 `if`, `while`, `repeat` and generic `for`. Use `//` for floor division.
 The shared Lua profile rejects fractions, `/`, `^`, numeric `for`, long bracket
-strings and multiline comments. Standard libraries, modules, file access,
+strings and multiline comments. Standard libraries, dynamic module loading, file access,
 the clock and game objects are unavailable. Only the drawing API, `range`
 and `ipairs` are provided.
+
+Packaged scripts can use [declared Lua modules](../game/mod-packages.md#lua-modules-and-shared-libraries). A literal `require("math.step")` shares its result within one map preview or generation. All linked code shares the VM and its limits. The 64 KiB limit applies per file, with 256 KiB of source and 32 modules per entry.
 
 - Choose a regular UTF-8 file up to 64 KiB. Compilation limits include
   nesting depth 32, 128 functions, 2048 constants and 16384 instructions.

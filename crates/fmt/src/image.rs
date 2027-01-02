@@ -64,6 +64,7 @@ pub struct IndexedImage {
     width: u32,
     height: u32,
     pixels: Vec<u8>,
+    has_nonzero: bool,
 }
 
 /// Error returned when pixel data does not match the stated dimensions.
@@ -100,6 +101,7 @@ impl IndexedImage {
         Ok(Self {
             width,
             height,
+            has_nonzero: pixels.iter().any(|&value| value != 0),
             pixels,
         })
     }
@@ -110,6 +112,7 @@ impl IndexedImage {
             width: 0,
             height: 0,
             pixels: Vec::new(),
+            has_nonzero: false,
         }
     }
 
@@ -126,6 +129,12 @@ impl IndexedImage {
     /// All indices, row-major.
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
+    }
+
+    /// Whether any sample is nonzero. Cached with the immutable pixels so
+    /// replacing an image in a reused scene slot also replaces this result.
+    pub fn has_nonzero(&self) -> bool {
+        self.has_nonzero
     }
 
     /// The index at `(x, y)`, or `None` outside the image.

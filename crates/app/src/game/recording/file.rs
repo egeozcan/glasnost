@@ -13,12 +13,14 @@ use glasnost_net::lobby::{
 use glasnost_sim::{
     deathmatch::Mode,
     orders::{self, Order},
-    save::{FORMAT_VERSION, Replay},
+    save::{FORMAT_VERSION, Replay, accepted_replay_version},
     world::HouseRole,
 };
 use glasnost_ui::setup::{MAX_SLOTS, TEAMS};
 use serde::{Deserialize, Serialize};
+use serde_json::value::{RawValue, to_raw_value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 const MAGIC: &[u8; 8] = b"GLASMCH\0";
 const READER: u32 = 2;
@@ -30,7 +32,7 @@ const MAX_TICKS: i32 = 100_000_000;
 const MAX_ORDERS: usize = 250_000;
 const HEADER: usize = 8 + 4 + 32;
 const MAX_PARTS: usize = Index::COUNT + 32;
-const LEGACY_FORMAT: u32 = 228;
+const OPTIONS_FEATURE: &str = "mod-options-v1";
 
 #[derive(Deserialize, Serialize)]
 struct Manifest<C> {
@@ -67,6 +69,7 @@ fn text(s: &str, max: usize) -> bool {
 }
 
 fn check(core: &Core) -> Result<(), String> {
+    core.check_roster_options()?;
     let r = &core.journal;
     let s = &r.setup;
     let houses = s.houses.len();
@@ -171,6 +174,7 @@ impl MatchFile {
         limit: usize,
     ) -> Result<Vec<u8>, String> {
         check(&self.core)?;
+        self.core.check_layout(self.layout.is_some())?;
         let mut sections = Vec::new();
         let packed;
         if let Some(s) = &self.snapshot {
@@ -231,6 +235,10 @@ impl MatchFile {
             parts,
             skipped_metadata: false,
         };
+        if self.core.requires_options() {
+            // Earlier readers reject any feature beyond journal-v1.
+            manifest.required.push(OPTIONS_FEATURE.into());
+        }
         let room_core;
         if room {
             room_core = Core {
@@ -289,6 +297,15 @@ impl MatchFile {
     }
 
     pub async fn read(bytes: Bytes, work: &mut Work) -> Result<Self, String> {
+        Self::read_with_layout(bytes, work, false).await
+    }
+
+    /// Only a room transfer can supply the selected layout out of band.
+    pub(super) async fn read_with_layout(
+        bytes: Bytes,
+        work: &mut Work,
+        external_layout: bool,
+    ) -> Result<Self, String> {
         work.check()?;
         if bytes.is_empty() || bytes.len() > MAX_FILE {
             return Err("Choose a non-empty Glasnost save or replay under 184 MiB.".into());
@@ -398,6 +415,7 @@ impl MatchFile {
         if offset < bytes.len() {
             return Err("The match has unexpected data past its end.".into());
         }
+        core.check_layout(external_layout || layout.is_some())?;
         if !core.current_layout() {
             warnings.push("Older state layout. Using the order history.".into());
         } else if core.kind == Kind::Save && snapshot.is_none() {
@@ -442,14 +460,11 @@ impl MatchFile {
         let wrong = "Choose a Glasnost .gsave, .greplay or compatible .replay file.";
         if bytes.len() > MAX_MANIFEST
             || !postcard::take_from_bytes::<u32>(bytes)
-                .is_ok_and(|(v, _)| v == LEGACY_FORMAT || v == FORMAT_VERSION)
+                .is_ok_and(|(v, _)| accepted_replay_version(v))
         {
             return Err(wrong.into());
         }
-        let (mut journal, rest) = postcard::take_from_bytes::<Replay>(bytes).map_err(|_| wrong)?;
-        if !rest.is_empty() {
-            return Err(wrong.into());
-        }
+        let mut journal = Replay::from_bytes(bytes).map_err(|_| wrong)?;
         let writer = format!("Headless replay {}", journal.version);
         journal.version = FORMAT_VERSION;
         let core = Core {
@@ -494,18 +509,45 @@ struct ParsedManifest {
     current_index: bool,
 }
 
+/// Keep the original JSON tokens during optional metadata recovery. A Value
+/// round trip could silently collapse repeated keys in a required input.
+fn raw_fields(raw: &RawValue) -> serde_json::Result<BTreeMap<String, &RawValue>> {
+    use serde::de::{Deserializer, MapAccess, Visitor};
+    struct Fields;
+    impl<'de> Visitor<'de> for Fields {
+        type Value = BTreeMap<String, &'de RawValue>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a match object")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut fields = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry()? {
+                if fields.insert(key, value).is_some() {
+                    return Err(serde::de::Error::custom("duplicate match field"));
+                }
+            }
+            Ok(fields)
+        }
+    }
+    serde_json::Deserializer::from_str(raw.get()).deserialize_map(Fields)
+}
+
 /// Check the reader contract before interpreting fields a future build
 /// might have changed. The raw core borrows the header for the common path.
 fn read_manifest(header: &[u8], warnings: &mut Vec<String>) -> Result<ParsedManifest, String> {
     let bad = |e| format!("This file needs a different reader or is damaged. {e}");
-    let m: Manifest<&serde_json::value::RawValue> = serde_json::from_slice(header).map_err(bad)?;
+    let m: Manifest<&RawValue> = serde_json::from_slice(header).map_err(bad)?;
     if m.version == 0 || m.min_reader > READER {
         return Err(format!(
             "This file needs match reader {}. Update Glasnost.",
             m.min_reader
         ));
     }
-    if let Some(feature) = m.required.iter().find(|f| f.as_str() != "journal-v1") {
+    if let Some(feature) = m
+        .required
+        .iter()
+        .find(|f| !matches!(f.as_str(), "journal-v1" | OPTIONS_FEATURE))
+    {
         return Err(format!(
             "Update Glasnost for required feature {}.",
             feature.chars().take(40).collect::<String>()
@@ -519,55 +561,70 @@ fn read_manifest(header: &[u8], warnings: &mut Vec<String>) -> Result<ParsedMani
     } else {
         // The v1 draft used recording and setup.speed. Normalize the old
         // field before applying the default values for later additions.
-        let mut v: serde_json::Value = serde_json::from_str(m.core.get()).map_err(bad)?;
+        let normalized;
+        let mut fields = raw_fields(m.core).map_err(bad)?;
         if m.version == 1
-            && let Some(setup) = v
-                .pointer_mut("/recording/setup")
-                .and_then(|v| v.as_object_mut())
-            && let Some(speed) = setup.remove("speed")
+            && let Some(&raw) = fields.get("recording")
         {
-            setup.entry("game_speed").or_insert(speed);
+            let migrated;
+            let mut recording = raw_fields(raw).map_err(bad)?;
+            if let Some(&raw) = recording.get("setup") {
+                let mut setup = raw_fields(raw).map_err(bad)?;
+                if let Some(speed) = setup.remove("speed") {
+                    setup.entry("game_speed".into()).or_insert(speed);
+                    migrated = to_raw_value(&setup).map_err(bad)?;
+                    recording.insert("setup".into(), &migrated);
+                    normalized = to_raw_value(&recording).map_err(bad)?;
+                    fields.insert("recording".into(), &normalized);
+                }
+            }
         }
         // A later client may change how it stores camera, annotations
         // or binary layout hints. Only discard optional fields we cannot
         // read. Never drop a required input, a trust marker or an order.
-        if let Some(fields) = v.as_object_mut() {
-            for name in [
-                "view",
-                "bookmarks",
-                "formats",
-                "checkpoint_formats",
-                "receipt_v1",
-            ] {
-                let Some(value) = fields.get(name) else {
-                    continue;
-                };
-                let usable = match name {
-                    "view" => View::deserialize(value).is_ok(),
-                    "bookmarks" => Vec::<i32>::deserialize(value).is_ok(),
-                    "formats" | "checkpoint_formats" => {
-                        Option::<(u32, u32)>::deserialize(value).is_ok()
-                    }
-                    _ => Option::<[u8; 32]>::deserialize(value).is_ok(),
-                };
-                if !usable {
-                    fields.remove(name);
-                    let label = match name {
-                        "receipt_v1" => "extra state check",
-                        "checkpoint_formats" => {
-                            // Only an absent hint inherits the snapshot layout.
-                            readable_index_format = false;
-                            continue;
-                        }
-                        "formats" => "snapshot format",
-                        _ => name,
-                    };
-                    warnings.push(format!("Unsupported {label} skipped."));
+        for name in [
+            "view",
+            "bookmarks",
+            "formats",
+            "checkpoint_formats",
+            "receipt_v1",
+        ] {
+            let Some(value) = fields.get(name) else {
+                continue;
+            };
+            let usable = match name {
+                "view" => serde_json::from_str::<View>(value.get()).is_ok(),
+                "bookmarks" => serde_json::from_str::<Vec<i32>>(value.get()).is_ok(),
+                "formats" | "checkpoint_formats" => {
+                    serde_json::from_str::<Option<(u32, u32)>>(value.get()).is_ok()
                 }
+                _ => serde_json::from_str::<Option<[u8; 32]>>(value.get()).is_ok(),
+            };
+            if !usable {
+                fields.remove(name);
+                let label = match name {
+                    "receipt_v1" => "extra state check",
+                    "checkpoint_formats" => {
+                        // Only an absent hint inherits the snapshot layout.
+                        readable_index_format = false;
+                        continue;
+                    }
+                    "formats" => "snapshot format",
+                    _ => name,
+                };
+                warnings.push(format!("Unsupported {label} skipped."));
             }
         }
-        serde_json::from_value(v).map_err(bad)?
+        serde_json::from_slice(&serde_json::to_vec(&fields).map_err(bad)?).map_err(bad)?
     };
+    let marked = m
+        .required
+        .iter()
+        .filter(|f| f.as_str() == OPTIONS_FEATURE)
+        .count();
+    if marked != usize::from(core.requires_options()) {
+        return Err("The required mod-options-v1 feature and recorded inputs disagree.".into());
+    }
     if m.skipped_metadata || core.skipped_metadata || core.view.skipped_metadata {
         warnings.push("Unknown optional metadata skipped. New copies leave it out.".into());
     }

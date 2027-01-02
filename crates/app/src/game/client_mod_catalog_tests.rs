@@ -306,6 +306,69 @@ fn flattened_text(draw: &DrawList) -> String {
 }
 
 #[test]
+fn remote_cosmetics_disclose_capabilities_and_lua_maps_block_gameplay_even_disabled() {
+    let (visuals, digest) = make_mod_zip(
+        json!({"schema":1,"name":"Dusk","client_only":true,
+               "art":"glasnost-art/pack.json","vfx":"vfx.json","tilesets":"tilesets.json"}),
+        &[
+            ("glasnost-art/pack.json", br#"{"version":1,"entries":[{"model":"CART","file":"cart.glb","animations":{"move":"move"}}]}"#),
+            ("glasnost-art/cart.glb", &crate::art::tests::synthetic_skinned_glb()),
+            ("vfx.json", br#"{"schema":1,"beams":{"ray":{"duration_ms":150,"color":[255,100,0,255]}}}"#),
+            ("tilesets.json", br#"{"schema":1,"biomes":[{"id":"dusk","name":"Dusk"}]}"#),
+        ],
+    );
+    let (gameplay, game_digest) = money_zip("Rules", 12000, None);
+    let art_url = "https://catalog.example/mods/dusk.zip";
+    let game_url = "https://catalog.example/mods/rules.zip";
+    let mut c = base_with_fetcher(fetcher_from_map(BTreeMap::from([
+        (art_url.into(), Ok(visuals)),
+        (game_url.into(), Ok(gameplay)),
+    ])));
+    c.resize((1100, 1200));
+    let download = |c: &mut Client, url: &str, expected_sha256: String| {
+        c.start_remote_mod_download(RemoteModRequest {
+            url: ValidatedUrl::parse(url).unwrap(),
+            expected_sha256,
+            expected_bytes: None,
+            catalog_meta: None,
+            label: None,
+        });
+        finish(c);
+        assert_eq!(c.mods_probe(), "review:ready");
+    };
+    download(&mut c, art_url, digest);
+    let text = flattened_text(&c.frame().0);
+    for label in ["Animated models", "VFX", "Tilesets", "Client only"] {
+        assert!(text.contains(label), "{text}");
+    }
+    assert!(c.library.entries.is_empty());
+    click(&mut c, Action::ReviewInstall);
+    finish(&mut c);
+    assert!(c.active_mod().unwrap().compose_shared().unwrap().is_none());
+    assert_eq!(c.library.entries.len(), 1);
+    c.lua_map = Some(Ok("map.ring()".into()));
+    open_manager(&mut c);
+    for pending in [false, true] {
+        if pending {
+            click(&mut c, Action::Toggle(0));
+        }
+        assert_eq!(c.has_pending_selection(), pending);
+        download(&mut c, game_url, game_digest.clone());
+        let text = flattened_text(&c.frame().0);
+        assert!(text.contains("client-only cosmetic"), "{text}");
+        for action in [Action::ReviewInstall, Action::ReviewAddDisabled] {
+            let hit = MenuHit::Manage(action);
+            assert!(c.menu_targets.rect_of(&hit).is_none());
+            c.menu_press(hit);
+            assert_eq!(c.mods_probe(), "review:ready");
+            assert!(c.library.all_local_cosmetic_only());
+            assert!(c.editor.as_ref().unwrap().draft.all_local_cosmetic_only());
+        }
+        click(&mut c, Action::ReviewClose);
+    }
+}
+
+#[test]
 fn catalog_browsing_search_compatibility_and_custom_feed_persistence_survives_reset() {
     let (free_zip, free_sha) = money_zip("Field Command", 12500, None);
     let (yr_zip, yr_sha) = money_zip("Tactical Patch", 14500, Some(json!({"target_game": "yr"})));
@@ -2437,4 +2500,49 @@ fn deferred_empty_hydration_restores_ready_status_after_leaving_settings() {
         "status={}",
         c.status
     );
+}
+
+#[test]
+fn consent_discloses_libraries_and_requires_a_complete_set_before_activation() {
+    let list = crate::game::mod_package::tests::libraries::chain(b"return {n=7}");
+    let archive = |i: usize| &list.entries[i].package.archive;
+    for (i, label) in [(0, "Lua modules"), (2, "Requires middle version 2")] {
+        let url = "https://catalog.example/mods/link.zip";
+        let store = MemoryModStore::new();
+        let mut c = Client::new();
+        c.resize((960, 1100));
+        c.attach_mod_store(Box::new(store.clone()));
+        c.set_remote_fetcher(fetcher_from_map(BTreeMap::from([(
+            url.into(),
+            Ok(archive(i).clone()),
+        )])));
+        c.set_startup_mod_link(Some(Ok(ModLink {
+            url: ValidatedUrl::parse(url).unwrap(),
+            sha256: sha256_hex(archive(i)),
+        })));
+        c.mount(files());
+        finish(&mut c);
+        assert_eq!(c.mods_probe(), "review:ready");
+        let text = flattened_text(&c.frame().0);
+        assert!(
+            text.contains(label) && !text.contains("No Lua scripts"),
+            "{text}"
+        );
+        if i == 0 {
+            click(&mut c, Action::ReviewAddDisabled);
+            assert!(!c.library.entries[0].enabled);
+        } else {
+            click(&mut c, Action::ReviewInstall);
+            assert!(c.editor.as_ref().unwrap().preview.is_err());
+            assert!(c.library.entries.is_empty());
+            assert!(store.state().is_none());
+        }
+        assert!(c.active_mod().is_none());
+    }
+    let store = seeded_store(&[(archive(0), true), (archive(1), true), (archive(2), true)]);
+    let mut c = Client::new();
+    c.attach_mod_store(Box::new(store));
+    c.mount(files());
+    finish(&mut c);
+    assert_eq!(c.active_mod().unwrap().packages.len(), 3);
 }

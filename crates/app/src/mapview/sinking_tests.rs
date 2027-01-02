@@ -174,6 +174,8 @@ pub(super) fn images(
             turret_index: None,
             walk: Default::default(),
             deck: false,
+            allow_custom_model: true,
+            anim_pose: None,
         };
         let (entries, _) = painter.mobiles(&inputs, &mut scene, &[m]);
         let items = &entries[0].items;

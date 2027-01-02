@@ -54,12 +54,15 @@ pub struct Import {
     source: Source,
 }
 
+pub(super) const LUA_MAP_COSMETIC_ONLY: &str = "Custom --lua-map only allows client-only cosmetic mods (no gameplay rules, AI, maps or scripts).";
+
 enum Source {
     Local {
         draft: ModLibrary,
         committed: ModLibrary,
         replace: Option<usize>,
         choice: ModChoice,
+        cosmetic_only: bool,
         lifetime: Weak<()>,
     },
     Room(Offer, Bytes, Work),
@@ -114,6 +117,7 @@ impl Import {
                 committed,
                 replace,
                 choice,
+                cosmetic_only,
                 lifetime,
             } => {
                 let mut work = Work::until_cancelled(lifetime);
@@ -123,18 +127,21 @@ impl Import {
                 let old = replace.map(|i| (i, draft.entries.remove(i).enabled));
                 Box::pin(choice.add_to(&mut draft, &mut work))
                     .await
-                    .map(|()| {
+                    .and_then(|()| {
                         if let Some((i, enabled)) = old {
                             draft.entries[i..].rotate_right(1);
                             draft.entries[i].enabled = enabled;
                             replaced = Some(i);
                         }
+                        if cosmetic_only && !draft.all_local_cosmetic_only() {
+                            return Err(LUA_MAP_COSMETIC_ONLY.into());
+                        }
                         draft.reuse(&committed);
-                        FilesRead {
+                        Ok(FilesRead {
                             library: draft,
                             layout: None,
                             saved: None,
-                        }
+                        })
                     })
             }
             Source::Room(offer, bytes, work) => Box::pin(Self::receive(offer, bytes, work)).await,
@@ -259,6 +266,7 @@ impl ModChoice {
         self,
         mut vfs: Vfs,
         pack: Option<glasnost_mapgen::Pack>,
+        cosmetic_only_required: bool,
         ticket: Arc<()>,
         lifetime: Option<Weak<()>>,
     ) -> Done {
@@ -274,6 +282,18 @@ impl ModChoice {
                 };
             }
         };
+        if cosmetic_only_required
+            && package
+                .as_ref()
+                .is_some_and(|p| !p.packages.iter().all(|pkg| pkg.is_local_cosmetic_only()))
+        {
+            return Done::Mod {
+                vfs,
+                ticket,
+                package: None,
+                menu: Err(LUA_MAP_COSMETIC_ONLY.into()),
+            };
+        }
         if let Some(p) = &package
             && let Some(pack) = pack
             && let Err(why) = p.check_target(pack)
@@ -360,10 +380,19 @@ pub(super) struct Editor {
 }
 
 impl Editor {
-    pub(super) fn new(draft: ModLibrary, pack: Option<glasnost_mapgen::Pack>) -> Self {
+    pub(super) fn new(
+        draft: ModLibrary,
+        pack: Option<glasnost_mapgen::Pack>,
+        cosmetic_only: bool,
+    ) -> Self {
+        let preview = if cosmetic_only && !draft.all_local_cosmetic_only() {
+            Err(LUA_MAP_COSMETIC_ONLY.into())
+        } else {
+            draft.resolve_for(pack)
+        };
         Self {
             lifetime: Arc::new(()),
-            preview: draft.resolve_for(pack),
+            preview,
             draft,
             error: None,
             reveal: false,
@@ -524,7 +553,7 @@ impl Client {
         }
     }
 
-    fn apply_restored_library(&mut self, hydrated: mod_store::Hydrated) {
+    pub(super) fn apply_restored_library(&mut self, hydrated: mod_store::Hydrated) {
         if hydrated.had_io_error {
             self.mod_store_read_only = true;
             self.mod_persist_notice = Some(PersistNotice::ReadOnly(
@@ -546,6 +575,10 @@ impl Client {
             }
             self.preserve_pending_mount_error();
             self.surface_persist_notice_on_status();
+            return;
+        }
+        if self.lua_map.is_some() && !hydrated.library.all_local_cosmetic_only() {
+            self.status = mod_package::diagnostic(LUA_MAP_COSMETIC_ONLY);
             return;
         }
         let pack = self.active_pack();
@@ -593,6 +626,10 @@ impl Client {
         };
         match done.result {
             Ok(FilesRead { mut library, .. }) => {
+                if self.lua_map.is_some() && !library.all_local_cosmetic_only() {
+                    self.mod_error(LUA_MAP_COSMETIC_ONLY.into());
+                    return;
+                }
                 let row = done.replaced.unwrap_or(library.entries.len() - 1);
                 library.active_profile = None;
                 editor.draft = library;
@@ -659,7 +696,11 @@ impl Client {
 
     pub(super) fn allows_mod_store(&self) -> bool {
         !self.benchmark
-            && self.lua_map.is_none()
+            && (self.lua_map.is_none()
+                || self
+                    .active_mod()
+                    .is_some_and(|m| m.packages.iter().all(|p| p.is_local_cosmetic_only()))
+                || (!self.library.entries.is_empty() && self.library.all_local_cosmetic_only()))
             && self.lua_ai.is_none()
             && (self.rule_files.is_empty() || self.active_mod().is_some())
     }
@@ -711,6 +752,7 @@ impl Client {
                     committed: self.library.clone(),
                     replace,
                     choice,
+                    cosmetic_only: self.lua_map.is_some(),
                     lifetime: Arc::downgrade(&editor.lifetime),
                 },
             }));
@@ -749,6 +791,7 @@ impl Client {
             choice,
             vfs,
             pack: self.active_pack(),
+            cosmetic_only_required: self.lua_map.is_some(),
             ticket: Arc::new(()),
             lifetime: self.editor.as_ref().map(|e| Arc::downgrade(&e.lifetime)),
         });
@@ -770,6 +813,7 @@ impl Client {
             .as_ref()
             .map(|p| p.rules.clone())
             .unwrap_or_default();
+        self.close_options();
         self.package = package;
         self.shell.setup = None;
         // Deathmatch supplies its own credits and opponents. Leave the
@@ -826,8 +870,12 @@ impl Client {
             {
                 self.pending_web_hydrated = None;
             }
-            self.open_mod_manager(library);
-            self.apply_mods_internal(false);
+            if self.lua_map.is_some() && !library.all_local_cosmetic_only() {
+                self.status = mod_package::diagnostic(LUA_MAP_COSMETIC_ONLY);
+            } else {
+                self.open_mod_manager(library);
+                self.apply_mods_internal(false);
+            }
         } else if is_base_mount && self.offer_mod() && !self.mod_store_restored {
             #[cfg(any(target_arch = "wasm32", test))]
             if let Some(outcome) = self.pending_web_hydrated.take() {
@@ -867,6 +915,7 @@ impl Client {
         else {
             return;
         };
+        s.mod_options = self.settings.mod_options.resolve(m);
         if m.ai.is_some() {
             s.slots[1].ai.script = glasnost_ai::lua::ID;
         } else if !m.ais.is_empty() {

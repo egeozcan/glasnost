@@ -521,6 +521,13 @@ pub fn play(o: &Options, g: &Ground, job: Job) -> Result<Played, String> {
     s.ai = vec![o.entrants[job.a], o.entrants[job.b]];
     let mut game = Game::new(g.rules.clone(), &g.map, &g.name, g.tiles.clone(), s)
         .map_err(|e| format!("{e:?}"))?;
+    game.set_mod_options(
+        o.mods
+            .as_deref()
+            .map(ModSet::option_defaults)
+            .unwrap_or_default(),
+    )
+    .map_err(|e| e.to_string())?;
     let default_ai = o
         .lua
         .as_ref()
@@ -720,6 +727,7 @@ pub fn replay_with_mods(
     mods: Option<&ModSet>,
 ) -> Result<String, String> {
     let rep = glasnost_sim::save::Replay::from_bytes(bytes).map_err(|e| e.to_string())?;
+    crate::headless::check_replay_options(&rep, mods)?;
     let mod_scripts = mods.map(ModSet::scripts).unwrap_or(&[]);
     if glasnost_ai::gameplay::required_by(&rep) && mod_scripts.is_empty() {
         crate::headless::check_replay_scripts(&rep)?;
@@ -1354,6 +1362,55 @@ mod tests {
         run_on(&options, &grounds).unwrap();
         assert!(out.join("report.txt").is_file());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tournament_uses_defaults_once_and_ai_replay_requires_compatible_options() {
+        use glasnost_sim::save::Replay;
+        let manifest = r#"{"schema":1,"name":"Waves","options":[
+            {"key":"enabled","type":"bool","label":"Enabled","default":true}
+        ],"scripts":[{"file":"check.lua","events":["start"]}]}"#;
+        let script = [(
+            "check.lua",
+            "if game.options.enabled ~= true then missing() end",
+        )];
+        let (dir, mods) = temp_mod("options", manifest, &script);
+        let options = Options {
+            mods: Some(mods.clone()),
+            ticks: 8,
+            ..Default::default()
+        };
+        let played = play(&options, &fixture_grounds()[0], jobs(&options, 1)[0]).unwrap();
+        let replay = Replay::from_bytes(&played.replay).unwrap();
+        assert_eq!(replay.mod_options, mods.option_defaults());
+        assert!(
+            crate::headless::replay(&replay)
+                .unwrap_err()
+                .contains("--mod")
+        );
+        assert!(
+            replay_with_mods(&played.replay, None, None, None)
+                .unwrap_err()
+                .contains("--mod")
+        );
+        let (new_dir, changed) = temp_mod(
+            "changed-default",
+            &manifest.replace("true", "false"),
+            &script,
+        );
+        assert_ne!(changed.option_defaults(), replay.mod_options);
+        let report = replay_with_mods(&played.replay, None, None, Some(&changed)).unwrap();
+        assert!(report.contains(&played.hash));
+        let (bad_dir, bad) = temp_mod(
+            "changed-key",
+            &manifest.replace("enabled", "active"),
+            &script,
+        );
+        let error = replay_with_mods(&played.replay, None, None, Some(&bad)).unwrap_err();
+        assert!(error.contains("mod options"), "{error}");
+        for d in [dir, new_dir, bad_dir] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     #[test]

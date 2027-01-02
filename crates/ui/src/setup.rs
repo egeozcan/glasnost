@@ -9,11 +9,13 @@
 //! for a room, so the model serializes; there a [`SlotKind::Human`] row is a
 //! person's row, taken by one member of the room or open.
 
+pub mod options;
 pub mod resume;
 
 use glasnost_ai::scripts::{self, REGISTRY};
 use glasnost_rules::layers::{Layers, PLAY_FIXES_NAME};
 use glasnost_sim::econ::setup::{self, HouseValues, LobbyChoice, Player, Settings};
+use glasnost_sim::mod_options::{Constraint, ModOptions, Value};
 use glasnost_sim::rules::SimRules;
 use glasnost_sim::world::{AiDifficulty, AiSeat, GameSetup};
 use serde::{Deserialize, Serialize};
@@ -176,6 +178,22 @@ const FLAGS: [(Flag, &str); 5] = [
     (Flag::Redeploy, "Redeploy"),
 ];
 
+/// Presentation and defaults from a verified package, in declaration order.
+/// Only the resolved values travel with the setup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModOption {
+    /// Owner, key and allowed values.
+    pub constraint: Constraint,
+    /// Human-readable name.
+    pub label: String,
+    /// Optional explanation of the effect.
+    pub description: Option<String>,
+    /// The value restored by Reset.
+    pub default: Value,
+    /// Display names parallel to enum IDs, empty for other types.
+    pub choice_labels: Vec<String>,
+}
+
 /// The screen's state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Setup {
@@ -195,6 +213,12 @@ pub struct Setup {
     /// `glasnost_rules::layers`): not a setting of the original's lobby.
     /// In a network room the host sets it, like the game-wide values.
     pub fixes: bool,
+    /// Canonical match inputs, including the values left at their defaults.
+    #[serde(default)]
+    pub mod_options: ModOptions,
+    /// The selected map is the shared generated layout bound to these values.
+    #[serde(default)]
+    pub option_layout_selected: bool,
 }
 
 /// The label of the setup screen's *Dummy mode* box (#439).
@@ -266,6 +290,8 @@ pub struct Lobby {
     /// Our own AI's script and difficulty for each player, in house order
     /// ([`GameSetup::ai`], #449): a person's entry is the default.
     pub ai: Vec<AiSeat>,
+    /// Resolved inputs to freeze before running any mod scripts.
+    pub mod_options: ModOptions,
 }
 
 /// The name of the house of the person (the client renames it as it
@@ -324,6 +350,8 @@ impl Setup {
             // spec: S-0201 claim 7 (position p sets index 6 − p)
             speed: 6 - rules.game_speed.min(6),
             fixes: FIXES_BY_DEFAULT,
+            mod_options: ModOptions::default(),
+            option_layout_selected: false,
         }
     }
 
@@ -554,6 +582,7 @@ impl Setup {
             // design: #439 (the skirmish screen's shell sets dummy mode; a room's setup never has it)
             dummy: false,
             ai: seats,
+            mod_options: self.mod_options.clone(),
         })
     }
 
@@ -890,26 +919,36 @@ impl Setup {
             Some(_) => "(no map matches)".to_owned(),
             None => "(none)".to_owned(),
         };
+        let map_width = if self.mod_options.is_empty() {
+            600
+        } else {
+            494
+        };
         match list {
             None => choice(
                 &mut d,
                 &mut t,
-                Rect::new(x0, y, 600, 16),
+                Rect::new(x0, y, map_width, 16),
                 "Map",
                 &map_label,
                 &SetupHit::Map,
             ),
             Some(_) => {
                 // design: map picker (lead's request 2026-11-13): the arrows step through the picker's list; a button opens it
-                let r = Rect::new(x0, y, 494, 16);
+                let r = Rect::new(x0, y, map_width - 106, 16);
                 let (a, b) = widget::choice(&mut d, r, "Map", &map_label, matched);
                 if matched {
                     t.push_choice(a, SetupHit::Map(-1), b, SetupHit::Map(1));
                 }
-                let open = Rect::new(x0 + 500, y, 100, 16);
+                let open = Rect::new(x0 + map_width - 100, y, 100, 16);
                 widget::button(&mut d, open, "Choose map", hot(open), true);
                 t.push(open, SetupHit::OpenMaps);
             }
+        }
+        if !self.mod_options.is_empty() {
+            let button = Rect::new(x0 + 500, y, 100, 16);
+            widget::button(&mut d, button, "Mod options", hot(button), true);
+            t.push(button, SetupHit::ModOptions);
         }
         y += 24;
         // Player table header.
@@ -1168,9 +1207,14 @@ impl Setup {
             360
         };
         if let Some((text, bad)) = note {
-            let ink = if bad { colour::BAD } else { colour::TEXT };
-            let text = crate::font::fit(&text, note_width);
-            d.text_left(Rect::new(x0, by, note_width, 20), &text, ink);
+            footer_note(
+                &mut d,
+                Rect::new(x0, by, note_width, 20),
+                room,
+                &text,
+                bad,
+                false,
+            );
         }
         let back = Rect::new(outer.right() - 230, by, 100, 20);
         let go = Rect::new(outer.right() - 120, by, 110, 20);
@@ -1268,6 +1312,9 @@ impl Setup {
         if invite {
             content_h += 44 + gap;
         }
+        if !self.mod_options.is_empty() {
+            content_h += 44 + gap;
+        }
         // Map section: label + choice + optional preview/buttons row
         content_h += 14 + row_h + gap;
         if list.is_some() {
@@ -1359,6 +1406,12 @@ impl Setup {
             let button = Rect::new(x0, y, inner_w, 44);
             widget::button_primary(&mut body, button, "Invite player", hot_in(button), true, 1);
             t.push_scrolled(button, viewport, SetupHit::Invite);
+            y += button.h + gap;
+        }
+        if !self.mod_options.is_empty() {
+            let button = Rect::new(x0, y, inner_w, 44);
+            widget::button(&mut body, button, "Mod options", hot_in(button), true);
+            t.push_scrolled(button, viewport, SetupHit::ModOptions);
             y += button.h + gap;
         }
 
@@ -2023,23 +2076,30 @@ impl Setup {
                 let go = Rect::new(foot_right - go_w, by, go_w, bh);
                 let back = Rect::new(go.x - 8 - back_w, by, back_w, bh);
                 if let Some((text, bad)) = note {
-                    let ink = if bad { colour::BAD } else { colour::TEXT };
                     let nw = (back.x - foot_left - 8).max(0);
-                    d.text_left(Rect::new(foot_left, by, nw, bh), &font::fit(&text, nw), ink);
+                    footer_note(
+                        &mut d,
+                        Rect::new(foot_left, by, nw, bh),
+                        room,
+                        &text,
+                        bad,
+                        false,
+                    );
                 }
                 (back, go)
             } else {
+                let double = room.is_some_and(|f| f.option_warning.is_some());
                 if let Some((text, bad)) = note {
-                    let ink = if bad { colour::BAD } else { colour::TEXT };
                     let nw = (foot_right - foot_left).max(0);
-                    d.text_centred(
-                        Rect::new(foot_left, footer.y + 4, nw, 14),
-                        &font::fit(&text, nw),
-                        ink,
-                    );
+                    let r = if double {
+                        Rect::new(foot_left, footer.y + 2, nw, 2 * font::LINE_HEIGHT)
+                    } else {
+                        Rect::new(foot_left, footer.y + 4, nw, 14)
+                    };
+                    footer_note(&mut d, r, room, &text, bad, true);
                 }
-                let by = footer.y + 21;
-                let bh = (foot_usable_h - 26).clamp(38, 44);
+                let by = footer.y + if double { 26 } else { 21 };
+                let bh = (footer.y + foot_usable_h - by - 5).clamp(38, 44);
                 let fw = (foot_right - foot_left).max(160);
                 let back_w = (fw * 32 / 100).clamp(76, 118);
                 let go_w = fw - back_w - 8;
@@ -2146,8 +2206,34 @@ pub struct RoomFrame {
     /// A line in place of the setup's problem: a refusal, a missing map,
     /// what the room waits for; and whether it is bad.
     pub note: Option<(String, bool)>,
+    /// Local feedback that must remain visible alongside a relay message.
+    pub option_warning: Option<&'static str>,
     /// Chat shown inside a compact room view (ignored on desktop).
     pub chat: Option<RoomChat>,
+}
+
+fn footer_note(
+    d: &mut DrawList,
+    r: Rect,
+    room: Option<&RoomFrame>,
+    text: &str,
+    bad: bool,
+    centred: bool,
+) {
+    let draw = if centred {
+        DrawList::text_centred
+    } else {
+        DrawList::text_left
+    };
+    let ink = if bad { colour::BAD } else { colour::TEXT };
+    if let Some(warning) = room.and_then(|f| f.option_warning) {
+        let line = font::LINE_HEIGHT;
+        let mid = r.y + r.h / 2;
+        draw(d, Rect::new(r.x, mid - line, r.w, line), text, ink);
+        draw(d, Rect::new(r.x, mid, r.w, line), warning, colour::BAD);
+    } else {
+        draw(d, r, text, ink);
+    }
 }
 
 fn offered_scripts(rules: &SetupRules) -> impl Iterator<Item = u8> + '_ {
@@ -2188,9 +2274,15 @@ pub struct Listed<'a> {
 /// A column of a player row: offset, width, value and target maker.
 type Cell = (i32, i32, String, fn(usize, i32) -> SetupHit);
 
-/// A target of the setup screen; the `i32` is the step (−1 or +1).
+/// A target of the setup screen. Steps are usually −1 or +1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetupHit {
+    /// Inspect or edit the active packages' match options.
+    ModOptions,
+    /// Return from the options panel.
+    OptionsDone,
+    /// Declaration index and signed step count. Zero resets to the default.
+    OptionEdit(usize, i32),
     /// Select a member to move in a saved room, or cancel the selection.
     Assign(usize),
     /// Change which player operates an army in a saved room.
@@ -2810,6 +2902,83 @@ mod tests {
     }
 
     #[test]
+    fn mod_options_are_reachable_in_skirmish_and_all_room_roles_only_when_present() {
+        let rules = rules();
+        let maps = maps();
+        let list = Listed {
+            any: true,
+            shown: Shown::NONE,
+            dummy: false,
+            deathmatch: false,
+        };
+        let safe = SafeArea {
+            top: 16,
+            bottom: 20,
+            left: 8,
+            right: 8,
+        };
+        let mut setup = Setup::new(&rules);
+        assert!(!setup.option_layout_selected);
+        for enabled in [false, true] {
+            if enabled {
+                setup.mod_options = ModOptions::new(vec![glasnost_sim::mod_options::Entry {
+                    mod_id: "waves".into(),
+                    key: "enabled".into(),
+                    value: Value::Bool(true),
+                }])
+                .unwrap();
+            }
+            assert_eq!(
+                setup.lobby(&rules, &maps).unwrap().mod_options,
+                setup.mod_options
+            );
+            for size in [(1024, 720), (320, 280), (640, 280)] {
+                let check =
+                    |t: Targets<SetupHit>| {
+                        let hit = SetupHit::ModOptions;
+                        let mut focus = widget::Focus::new();
+                        assert_eq!(focus.set(&t, &hit), enabled);
+                        assert_eq!(t.rect_of(&hit).is_some(), enabled);
+                        if let Some(rect) = t.rect_of(&hit) {
+                            assert_eq!(focus.nav(&t, widget::Nav::Activate), Some(hit));
+                            assert_eq!(t.hit(rect.centre()), Some(hit));
+                            assert!(rect.x >= safe.left && rect.right() <= size.0 - safe.right);
+                            assert!(rect.y >= safe.top && rect.bottom() <= size.1 - safe.bottom);
+                            assert!(t.list.iter().all(|(other, action)| *action == hit
+                                || rect.intersect(other).is_empty()));
+                        }
+                    };
+                let (_, t, _) = setup.view_listed_safe(size, safe, &rules, &maps, None, &list, 0);
+                check(t);
+                for host in [true, false] {
+                    let frame = RoomFrame {
+                        host,
+                        invite: host,
+                        chat: Some(RoomChat::default()),
+                        ..Default::default()
+                    };
+                    check(
+                        setup
+                            .view_framed_safe(size, safe, &rules, &maps, None, Some(&frame), 0)
+                            .1,
+                    );
+                    let seats = resume::SavedSeats {
+                        room: &frame,
+                        setup: &setup,
+                        rules: &rules,
+                        map: "Dunes",
+                        tick: 17,
+                        original: [None; MAX_SLOTS],
+                        idle: [false; MAX_SLOTS],
+                        selected: None,
+                    };
+                    check(seats.view(size, safe, None, 0).1);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn saved_seats_keep_the_tick_team_and_both_names_on_small_screens() {
         let r = rules();
         let mut s = Setup::new(&r);
@@ -2947,6 +3116,7 @@ mod tests {
             go: "Ready".into(),
             go_enabled: true,
             note: None,
+            option_warning: None,
             chat: None,
         };
         f.names[0] = Some("Ann".into());

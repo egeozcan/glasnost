@@ -80,6 +80,8 @@ pub mod live;
 #[cfg(test)]
 mod live_tests;
 pub mod load;
+pub(crate) mod mod_vfx_play;
+pub(crate) mod model_anim;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod modern_tests;
 #[cfg(test)]
@@ -116,6 +118,7 @@ pub mod strike_line;
 mod strike_line_tests;
 #[cfg(test)]
 mod tests;
+pub(crate) mod tileset_apply;
 #[cfg(test)]
 mod transient_tests;
 #[cfg(test)]

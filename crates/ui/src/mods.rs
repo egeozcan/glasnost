@@ -142,6 +142,8 @@ impl Action {
 /// The same content labels appear on the menu and in the load order.
 #[derive(Clone, Copy, Default)]
 pub struct Contents {
+    /// Configurable match options.
+    pub options: bool,
     /// One or more rule changes.
     pub rules: bool,
     /// Number of gameplay programs.
@@ -154,6 +156,12 @@ pub struct Contents {
     pub generators: bool,
     /// An art pack.
     pub art: bool,
+    /// Art declares one or more model animation bindings.
+    pub animated_models: bool,
+    /// Custom visual effects or unit status styles.
+    pub vfx: bool,
+    /// Custom terrain or biomes.
+    pub tilesets: bool,
     /// Custom strings, display names or tooltip overrides.
     pub strings: bool,
     /// Custom sound effects, voices, announcements or music.
@@ -163,12 +171,16 @@ pub struct Contents {
 impl Contents {
     /// Update the menu badge with one more enabled row.
     pub fn include(&mut self, row: Self) {
+        self.options |= row.options;
         self.rules |= row.rules;
         self.gameplay += row.gameplay;
         self.ai |= row.ai;
         self.maps |= row.maps;
         self.generators |= row.generators;
         self.art |= row.art;
+        self.animated_models |= row.animated_models;
+        self.vfx |= row.vfx;
+        self.tilesets |= row.tilesets;
         self.strings |= row.strings;
         self.audio |= row.audio;
     }
@@ -180,6 +192,7 @@ impl Contents {
             .map(|n| script_range(n, self.gameplay));
         [
             ("Rules", self.rules),
+            ("Options", self.options),
             (
                 gameplay.as_deref().unwrap_or("Gameplay Lua"),
                 self.gameplay > 0,
@@ -188,6 +201,9 @@ impl Contents {
             ("Maps", self.maps),
             ("Generators", self.generators),
             ("Art", self.art),
+            ("Animated models", self.animated_models),
+            ("VFX", self.vfx),
+            ("Tilesets", self.tilesets),
             ("Strings", self.strings),
             ("Audio", self.audio),
         ]
@@ -208,6 +224,8 @@ pub struct Item<'a> {
     pub author: Option<&'a str>,
     /// Optional short single-line summary from the manifest.
     pub description: Option<&'a str>,
+    /// Verified module, import, export and dependency declarations.
+    pub libraries: Vec<String>,
     /// Optional base-game target label (omitted when compatible with any base game).
     pub target: Option<&'a str>,
     /// Original byte length.
@@ -506,7 +524,10 @@ impl Manager<'_> {
                     meta.push(target.to_owned());
                 }
                 meta.push(file_size(m.bytes));
-                meta.push(kinds);
+                if !kinds.is_empty() {
+                    meta.push(kinds);
+                }
+                meta.extend(m.libraries.iter().cloned());
                 let description = meta.join("   /   ");
                 if m.enabled {
                     next += m.contents.gameplay;
@@ -1041,7 +1062,9 @@ mod tests {
                     author: None,
                     description: None,
                     target: None,
+                    libraries: vec![],
                     contents: Contents {
+                        options: false,
                         rules: true,
                         gameplay: 1,
                         ai: true,
@@ -1050,6 +1073,7 @@ mod tests {
                         art: true,
                         strings: true,
                         audio: true,
+                        ..Contents::default()
                     },
                     bytes: 42,
                     enabled: i % 2 == 0,
@@ -1080,6 +1104,7 @@ mod tests {
         let reason = format!("unknown ID {}  v2. Remove an unused mod.", "X".repeat(140));
         m.error = Some(&reason);
         let share = Dialog {
+            has_options: false,
             saved: None,
             mods: m
                 .items
@@ -1145,6 +1170,7 @@ mod tests {
             ];
             let manager = manager(&names);
             let consent = Dialog {
+                has_options: false,
                 saved: None,
                 mods: names
                     .iter()
@@ -1334,6 +1360,7 @@ mod tests {
                     author: Some("Jane Doe"),
                     description: Some("Rebalances naval units and opening credits."),
                     target: Some("Free Pack"),
+                    libraries: vec![],
                     contents: Contents {
                         rules: true,
                         ..Contents::default()
@@ -1348,6 +1375,7 @@ mod tests {
                     author: None,
                     description: None,
                     target: None,
+                    libraries: vec![],
                     contents: Contents {
                         ai: true,
                         ..Contents::default()

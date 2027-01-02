@@ -41,6 +41,12 @@ pub struct ReviewMod<'a> {
     pub metadata_warning: Option<&'a str>,
     /// High-level content capabilities detected in the verified archive.
     pub contents: Contents,
+    /// Library capabilities and pins from the verified manifest.
+    pub libraries: &'a [String],
+    /// Local or imported Lua modules, including export-only libraries.
+    pub has_modules: bool,
+    /// The package is excluded from room offers and replay dependencies.
+    pub client_only: bool,
     /// Number of named Lua AI opponents bundled in the archive.
     pub named_ais: usize,
     /// Number of playable maps bundled in the archive.
@@ -179,8 +185,20 @@ impl ReviewMod<'_> {
         if self.contents.rules {
             caps.push("Rules".to_owned());
         }
+        if self.contents.options {
+            caps.push("Options".to_owned());
+        }
         if self.contents.art {
             caps.push("Art".to_owned());
+        }
+        if self.contents.animated_models {
+            caps.push("Animated models".to_owned());
+        }
+        if self.contents.vfx {
+            caps.push("VFX".to_owned());
+        }
+        if self.contents.tilesets {
+            caps.push("Tilesets".to_owned());
         }
         if self.contents.audio {
             caps.push("Audio".to_owned());
@@ -212,6 +230,12 @@ impl ReviewMod<'_> {
         if !caps.is_empty() {
             details.push((format!("Capabilities: {}", caps.join(" / ")), colour::TEXT));
         }
+        if self.client_only {
+            details.push((
+                "Client only. Excluded from room offers and replay requirements.".to_owned(),
+                colour::DIM,
+            ));
+        }
         if self.contents.gameplay > 0 {
             details.push(("Gameplay Lua affects all sides.".to_owned(), colour::ACCENT));
         }
@@ -220,7 +244,12 @@ impl ReviewMod<'_> {
             || self.named_ais > 0
             || self.contents.generators
             || self.generators > 0;
-        if !has_lua {
+        details.extend(
+            self.libraries
+                .iter()
+                .map(|line| (line.clone(), colour::TEXT)),
+        );
+        if !has_lua && !self.has_modules {
             details.push(("No Lua scripts".to_owned(), colour::DIM));
         }
 
@@ -423,7 +452,10 @@ mod tests {
             metadata_warning: Some(
                 "Catalog metadata differs from verified mod.json (verified manifest takes precedence).",
             ),
+            libraries: &[],
+            has_modules: false,
             contents: Contents {
+                options: false,
                 rules: true,
                 gameplay: 2,
                 ai: true,
@@ -432,7 +464,9 @@ mod tests {
                 art: true,
                 strings: true,
                 audio: true,
+                ..Contents::default()
             },
+            client_only: false,
             named_ais: 1,
             maps: 2,
             generators: 1,
@@ -531,6 +565,30 @@ mod tests {
     }
 
     #[test]
+    fn options_alone_are_disclosed_without_implying_lua() {
+        let mut m = sample_mod(&[], &[], &[]);
+        m.contents = Contents {
+            options: true,
+            ..Contents::default()
+        };
+        m.named_ais = 0;
+        m.maps = 0;
+        m.generators = 0;
+        m.effects = 0;
+        let mut total = Contents::default();
+        total.include(m.contents);
+        total.include(Contents::default());
+        assert_eq!(total.summary(None), "Options");
+        let dialog = ReviewDialog {
+            stage: ReviewStage::Review(m),
+        };
+        let (draw, ..) = dialog.view((320, 480), inset(), None, 0);
+        let text = draw.texts().concat();
+        assert!(text.contains("Capabilities: Options"));
+        assert!(text.contains("No Lua scripts"));
+    }
+
+    #[test]
     fn review_stage_handles_no_lua_blocked_install_and_already_installed_close() {
         let m = ReviewMod {
             name: "Pure Rules",
@@ -547,10 +605,13 @@ mod tests {
             target_incompatible: true,
             catalog_target_note: None,
             metadata_warning: None,
+            libraries: &[],
+            has_modules: false,
             contents: Contents {
                 rules: true,
                 ..Contents::default()
             },
+            client_only: false,
             named_ais: 0,
             maps: 0,
             generators: 0,

@@ -26,6 +26,177 @@ fn program(script: &str) -> Program {
     Program::compile(script, &["start"], None, true).unwrap()
 }
 
+// Synthetic match inputs shared across program versions and package owners.
+fn match_options() -> ModOptions {
+    use glasnost_sim::mod_options::{Entry, Value};
+    ModOptions::new(vec![
+        Entry {
+            mod_id: "companion".into(),
+            key: "weather".into(),
+            value: Value::Enum("dry-2".into()),
+        },
+        Entry {
+            mod_id: "mode".into(),
+            key: "offset".into(),
+            value: Value::Int(i32::MIN),
+        },
+        Entry {
+            mod_id: "mode".into(),
+            key: "waves".into(),
+            value: Value::Bool(false),
+        },
+    ])
+    .unwrap()
+}
+
+#[test]
+fn match_options_reach_start_timers_restore_and_replay_in_both_apis() {
+    let programs = [ProgramOptions::default(), ProgramOptions::v2()].map(|api| {
+        Program::compile_with(
+            r#"
+            local o = game.options
+            if game.api_version == 2 then
+                game.cell(0, 0)
+                memory.roll = game.rand()
+            end
+            if o ~= game.options or o.waves ~= false or o.offset ~= -2147483648
+                or o.weather ~= "dry-2" or o.missing ~= nil or o.companion ~= nil
+                or game.scratch or rawset or getmetatable or setmetatable or debug
+                or guard_options_field or reject_option_write then missing() end
+            game.scratch = o.offset
+            if game.scratch ~= -2147483648 then missing() end
+            memory.sum = (memory.sum or 0) + o.offset
+            game.notify(o.weather)
+            "#,
+            &["start"],
+            Some(1),
+            false,
+            api,
+        )
+        .unwrap()
+    });
+    let mut g = game();
+    g.set_mod_options(match_options()).unwrap();
+    g.set_gameplay_scripts(&programs).unwrap();
+    g.step();
+    assert_eq!(g.gameplay_faults().next(), None);
+    assert_eq!(g.gameplay_activations(), [2, 2]);
+    assert_eq!(g.gameplay_notices(), ["dry-2"; 4]);
+    let mut resumed = load(&g.save(), &programs).unwrap();
+    g.step();
+    resumed.step();
+    assert_eq!(resumed.gameplay_faults().next(), None);
+    assert_eq!(resumed.gameplay_notices(), ["dry-2"; 2]);
+    assert_eq!(resumed.save_and_state_hash(), g.save_and_state_hash());
+    let replayed = Game::run_replay_with_scripts(
+        g.replay(),
+        fixture::rules(),
+        &fixture::map(),
+        fixture::catalogue(),
+        None,
+        &programs,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(replayed.state_hash(), g.state_hash());
+    assert_eq!(replayed.gameplay_activations(), [3, 3]);
+}
+
+#[test]
+fn event_only_batches_read_options_without_advancing_the_rng() {
+    let programs = [ProgramOptions::default(), ProgramOptions::v2()].map(|api| {
+        Program::compile_with(
+            "memory.id = game.options.weather",
+            &["damaged"],
+            None,
+            false,
+            api,
+        )
+        .unwrap()
+    });
+    let options = match_options();
+    let mut scripts = Scripts::new(&programs).unwrap();
+    let mut w = testkit::combat_game(193);
+    let id = cart(&w);
+    scripts.before_tick(&mut w, 193, &options);
+    hit(&mut w, id, None, 1);
+    w.tick += 1;
+    scripts.after_tick(&mut w, 193, &options);
+    assert_eq!(scripts.faults().next(), None);
+    assert_eq!(scripts.activations(), [1, 1]);
+    for state in &scripts.states {
+        assert_eq!(state.memory.0["id"], MemValue::Text("dry-2".into()));
+    }
+    assert!(!scripts.has_ext_state());
+}
+
+#[test]
+fn option_writes_and_persisted_aliases_abort_only_the_offending_batch() {
+    let options = match_options();
+    for api in [ProgramOptions::default(), ProgramOptions::v2()] {
+        for action in [
+            "o.waves = true",
+            "o.offset = nil",
+            "o.extra = 1",
+            "game.options = {}",
+            "local g = game; g['opt' .. 'ions'] = nil",
+            "memory.alias = o",
+            "memory.alias = {nested = {o}}",
+        ] {
+            let source = format!(
+                "local o = game.options
+                 unit.set_health(game.units[1], 1)
+                 game.notify('wrong')
+                 memory.x = 2
+                 if game.rand then game.rand() end
+                 {action}"
+            );
+            let mut scripts = Scripts::new(&[
+                Program::compile_with(&source, &["start"], None, true, api).unwrap(),
+                program("game.notify(game.options.weather)"),
+            ])
+            .unwrap();
+            let mut w = testkit::combat_game(193);
+            let before = glasnost_sim::save::state_hash(&w);
+            scripts.before_tick(&mut w, 193, &options);
+            let fault = scripts.faults().next();
+            if action.starts_with("memory") {
+                assert_eq!(fault, Some((1, 0, Fault::Vm(VmFault::State))), "{action}");
+            } else {
+                assert!(
+                    matches!(fault, Some((1, 0, Fault::Vm(VmFault::Runtime(_))))),
+                    "{action}: {fault:?}"
+                );
+                assert_eq!(scripts.fault_detail(1), Some("options are read-only"));
+            }
+            assert!(scripts.states[0].memory.is_empty());
+            assert!(!scripts.has_ext_state());
+            assert_eq!(scripts.notices, ["dry-2"]);
+            assert_eq!(glasnost_sim::save::state_hash(&w), before);
+        }
+    }
+}
+
+#[test]
+fn empty_options_preserve_the_ordinary_absent_game_field() {
+    let programs = [ProgramOptions::default(), ProgramOptions::v2()].map(|api| {
+        Program::compile_with(
+            "if game.options ~= nil then missing() end
+             game.options = { custom = true }
+             if not game.options.custom then missing() end",
+            &["start"],
+            None,
+            false,
+            api,
+        )
+        .unwrap()
+    });
+    let mut scripts = Scripts::new(&programs).unwrap();
+    scripts.before_tick(&mut testkit::combat_game(193), 193, &ModOptions::default());
+    assert_eq!(scripts.faults().next(), None);
+    assert_eq!(scripts.activations(), [1, 1]);
+}
+
 fn hit(w: &mut World, id: ObjectId, attacker: Option<ObjectId>, amount: i32) {
     damage::apply(
         w,
@@ -113,7 +284,7 @@ fn roster_and_event_handles_expose_current_combat_state_without_granting_writes(
     ])
     .unwrap();
     let before = glasnost_sim::save::state_hash(&w);
-    scripts.before_tick(&mut w, 193);
+    scripts.before_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(scripts.states[0].memory.0["saw_unit"], MemValue::Bool(true));
     assert_eq!(glasnost_sim::save::state_hash(&w), before);
@@ -128,7 +299,7 @@ fn roster_and_event_handles_expose_current_combat_state_without_granting_writes(
         c.rearm_until = rearm;
     }
     w.tick = 2;
-    scripts.after_tick(&mut w, 193);
+    scripts.after_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(scripts.states[1].memory.0["saw_hit"], MemValue::Bool(true));
 }
@@ -168,7 +339,7 @@ fn a_real_handle_controls_the_unit_even_after_mutating_its_lua_copy() {
     "#,
     )])
     .unwrap();
-    scripts.before_tick(&mut w, 193);
+    scripts.before_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(scripts.notices, ["Boost ready"]);
     assert_eq!(
@@ -227,7 +398,7 @@ fn entry_capture_and_hits_are_a_single_ordered_batch_with_live_handles() {
     .unwrap()])
     .unwrap();
     let source = cart(&w);
-    scripts.before_tick(&mut w, 193);
+    scripts.before_tick(&mut w, 193, &ModOptions::default());
     let id = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 0, testkit::cell(0, 0), 0);
     w.obj_mut(id).unwrap().owner = Some(HouseId(1));
     econ::events::owner_changed(&mut w, id, Some(HouseId(0)));
@@ -238,7 +409,7 @@ fn entry_capture_and_hits_are_a_single_ordered_batch_with_live_handles() {
     hit(&mut w, id, Some(source), 500);
     w.effects.clear();
     w.tick = 1;
-    scripts.after_tick(&mut w, 193);
+    scripts.after_tick(&mut w, 193, &ModOptions::default());
     assert!(w.gameplay_events.is_none());
     assert_eq!(scripts.faults().next(), None);
     let m = &scripts.states[0].memory.0;
@@ -263,21 +434,21 @@ fn quiet_ticks_and_unsubscribed_events_do_not_invoke_lua() {
     let mut scripts =
         Scripts::new(&[Program::compile("missing()", &["damaged"], None, true).unwrap()]).unwrap();
     for _ in 0..5 {
-        scripts.before_tick(&mut w, 193);
+        scripts.before_tick(&mut w, 193, &ModOptions::default());
         hit(&mut w, id, None, -10);
         w.tick += 1;
-        scripts.after_tick(&mut w, 193);
+        scripts.after_tick(&mut w, 193, &ModOptions::default());
         assert_eq!(scripts.faults().next(), None);
     }
-    scripts.before_tick(&mut w, 193);
+    scripts.before_tick(&mut w, 193, &ModOptions::default());
     hit(&mut w, id, None, 2);
     w.tick += 1;
-    scripts.after_tick(&mut w, 193);
+    scripts.after_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(
         scripts.faults().next(),
         Some((1, 6, Fault::Vm(VmFault::Runtime(Some(1)))))
     );
-    scripts.before_tick(&mut w, 193);
+    scripts.before_tick(&mut w, 193, &ModOptions::default());
     assert!(w.gameplay_events.is_none());
 }
 
@@ -311,7 +482,7 @@ fn no_access_and_no_leaks_across_scripts_or_ticks() {
         .unwrap(),
     ])
     .unwrap();
-    scripts.before_tick(&mut w, 193);
+    scripts.before_tick(&mut w, 193, &ModOptions::default());
     let id = w
         .objects
         .values()
@@ -320,7 +491,7 @@ fn no_access_and_no_leaks_across_scripts_or_ticks() {
         .id;
     assert_eq!(w.obj(id).unwrap().health, 12);
     w.tick += 1;
-    scripts.after_tick(&mut w, 193);
+    scripts.after_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(scripts.states[0].memory.0["runs"], MemValue::Int(2));
     assert_eq!(scripts.states[1].memory.0["hp"], MemValue::Int(9));
@@ -370,7 +541,7 @@ fn rejected_batches_commit_neither_early_commands_notices_nor_memory() {
             program("game.notify('ok')"),
         ])
         .unwrap();
-        scripts.before_tick(&mut w, 193);
+        scripts.before_tick(&mut w, 193, &ModOptions::default());
         assert_eq!(
             scripts.faults().collect::<Vec<_>>(),
             [(1, 0, fault)],
@@ -387,7 +558,7 @@ fn notices_are_bounded_and_unsupported_movement_has_no_speed_handle() {
     let mut w = testkit::combat_game(193);
     for text in ["''", "'\\n'", "'é'", "42", &format!("'{}'", "x".repeat(97))] {
         let mut scripts = Scripts::new(&[program(&format!("game.notify({text})"))]).unwrap();
-        scripts.before_tick(&mut w, 193);
+        scripts.before_tick(&mut w, 193, &ModOptions::default());
         assert_eq!(
             scripts.faults().next(),
             Some((1, 0, Fault::Message)),
@@ -409,7 +580,7 @@ fn notices_are_bounded_and_unsupported_movement_has_no_speed_handle() {
         id.0
     ))])
     .unwrap();
-    scripts.before_tick(&mut w, 193);
+    scripts.before_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(scripts.faults().next(), Some((1, 0, Fault::Value)));
 }
 
@@ -476,13 +647,13 @@ fn bursts_preserve_the_matching_prefix_independent_subscriptions_and_the_timer()
         "#, &["entered"], None, false).unwrap(),
     ]).unwrap();
     let before = w.obj(id).unwrap().health;
-    scripts.before_tick(&mut w, 193);
+    scripts.before_tick(&mut w, 193, &ModOptions::default());
     for _ in 0..140 {
         hit(&mut w, id, None, 1);
     }
     testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 0, testkit::cell(0, 0), 0);
     w.tick += 1;
-    scripts.after_tick(&mut w, 193);
+    scripts.after_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(scripts.notices, ["fresh"]);
     assert_eq!(w.obj(id).unwrap().health, before - 12);
@@ -513,10 +684,10 @@ fn the_roster_is_bounded_and_event_subjects_outside_it_still_work() {
     )
     .unwrap()])
     .unwrap();
-    scripts.before_tick(&mut w, 193);
+    scripts.before_tick(&mut w, 193, &ModOptions::default());
     let extra = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 0, testkit::cell(0, 0), 0);
     w.tick += 1;
-    scripts.after_tick(&mut w, 193);
+    scripts.after_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(w.obj(extra).unwrap().health, 5);
 }
@@ -554,12 +725,12 @@ fn combat_snapshots_fit_the_vm_budget_at_both_observation_limits() {
     )
     .unwrap()])
     .unwrap();
-    scripts.before_tick(&mut w, 193);
+    scripts.before_tick(&mut w, 193, &ModOptions::default());
     for &[subject, attacker] in ids[256..].as_chunks::<2>().0 {
         hit(&mut w, subject, Some(attacker), 1);
     }
     w.tick += 1;
-    scripts.after_tick(&mut w, 193);
+    scripts.after_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(scripts.activations(), [1]);
 }
@@ -589,10 +760,10 @@ fn a_sparse_map_caps_the_scan_even_when_the_roster_is_not_full() {
     )
     .unwrap()])
     .unwrap();
-    scripts.before_tick(&mut w, 193);
+    scripts.before_tick(&mut w, 193, &ModOptions::default());
     let id = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 0, testkit::cell(0, 0), 0);
     w.tick += 1;
-    scripts.after_tick(&mut w, 193);
+    scripts.after_tick(&mut w, 193, &ModOptions::default());
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(w.obj(id).unwrap().health, 8);
 }
@@ -988,4 +1159,168 @@ fn gameplay_log_is_bounded_sanitized_non_hashed_and_preserves_command_budget() {
     )
     .unwrap();
     assert_eq!(a.state_hash(), rerun.state_hash());
+}
+
+#[test]
+fn linked_gameplay_binds_options_subscriptions_and_modules_through_save_and_replay() {
+    let entry = "local t = require('lib')
+        if t ~= require('lib') or t.tick ~= game.tick then missing() end
+        memory.last = t";
+    let module = "game.order_group({}, 'stop')
+        for i in range(1, 32) do game.house(0) end
+        game.log(game.tick)
+        return {tick = game.tick, roll = game.rand()}";
+    let plan = crate::lua_host::test_plan(entry, module);
+    let v2 = ProgramOptions::v2();
+    let compile = |plan, events: &[&str], every, units, options| {
+        Program::compile_linked(plan, events, every, units, options).unwrap()
+    };
+    let p = compile(&plan, &["start"], Some(1), true, v2);
+    let changed = crate::lua_host::test_plan(entry, &format!("{module}\n-- revision"));
+    let other = compile(&changed, &["start"], Some(1), true, v2);
+    for different in [
+        other.clone(),
+        compile(&plan, &[], Some(1), true, v2),
+        compile(&plan, &["start"], Some(2), true, v2),
+        compile(&plan, &["start"], Some(1), false, v2),
+        compile(&plan, &["start"], Some(1), true, ProgramOptions::default()),
+        compile(
+            &plan,
+            &["start"],
+            Some(1),
+            true,
+            ProgramOptions { houses: true, ..v2 },
+        ),
+        Program::compile_with(entry, &["start"], Some(1), true, v2).unwrap(),
+    ] {
+        assert_ne!(p.digest(), different.digest());
+        assert_ne!(
+            derive_prng_seed(193, 0, p.digest()),
+            derive_prng_seed(193, 0, different.digest())
+        );
+    }
+    assert!(Program::compile_linked(&plan, &[], None, false, v2).is_err());
+    assert!(
+        Program::compile_linked(
+            &plan,
+            &["victory"],
+            None,
+            false,
+            ProgramOptions {
+                api_version: Some(VERSION),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+
+    let failure = crate::lua_host::test_plan("require('lib')", "game.log('discard')\r\nmissing()");
+    let sibling = compile(&failure, &["start"], None, false, ProgramOptions::default());
+    let programs = [p, sibling.clone()];
+    let mut g = game();
+    g.set_gameplay_scripts(&programs).unwrap();
+    g.step();
+    assert_eq!(g.gameplay_activations(), [2, 0]);
+    assert_eq!(g.take_gameplay_logs(), [(1, "0".into()), (1, "1".into())]);
+    assert_eq!(g.gameplay_fault_location(1), None);
+    assert_eq!(
+        g.gameplay_fault_location(2).as_deref(),
+        Some("base:helper line 2")
+    );
+    let bytes = g.save();
+    assert!(load(&bytes, &[other, sibling]).is_err());
+    let mut restored = load(&bytes, &programs).unwrap();
+    assert_eq!(
+        restored.gameplay_fault_location(2),
+        g.gameplay_fault_location(2)
+    );
+    assert_eq!(restored.save(), bytes);
+    g.step();
+    restored.step();
+    assert_eq!(g.gameplay_activations(), [3, 0]);
+    assert_eq!(restored.state_hash(), g.state_hash());
+    let replayed = Game::run_replay_with_scripts(
+        g.replay(),
+        fixture::rules(),
+        &fixture::map(),
+        fixture::catalogue(),
+        None,
+        &programs,
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(replayed.state_hash(), g.state_hash());
+}
+
+#[test]
+fn linked_gameplay_shares_batch_limits_and_discards_failed_work() {
+    let v1 = ProgramOptions::default();
+    let v2 = ProgramOptions::v2();
+    let point = fixture::at(0, 0);
+    let spawn = format!("game.spawn_unit('CART', 0, {}, {})", point.x, point.y);
+    let spawns = format!("for i in range(1, 16) do {spawn} end");
+    let text = "x".repeat(128);
+    let weighted = format!("for i in range(1, 60) do memory['v' .. i] = '{text}' end");
+    let weighted_more = format!("for i in range(1, 60) do memory['w' .. i] = '{text}' end");
+    let commands = "for i in range(1, 65) do unit.set_health(game.units[1], 1) end";
+    let invalid_state = Fault::Vm(VmFault::State);
+    for (options, module, after, expected, category) in [
+        (v1, "memory.t = {}", "", invalid_state, None),
+        (
+            v1,
+            "for i in range(1, 64) do memory['k' .. i] = i end",
+            "memory.extra = 1",
+            invalid_state,
+            None,
+        ),
+        (v1, commands, commands, Fault::TooMany, None),
+        (
+            v2,
+            weighted.as_str(),
+            weighted_more.as_str(),
+            invalid_state,
+            None,
+        ),
+        (
+            v2,
+            "for i in range(1, 32) do game.house(0) end",
+            "game.house(0)",
+            Fault::Budget,
+            Some("queries"),
+        ),
+        (
+            v2,
+            spawns.as_str(),
+            spawn.as_str(),
+            Fault::Budget,
+            Some("spawn"),
+        ),
+        // Each group validation wait pays the query fuel surcharge even for
+        // empty groups. The loop alone takes about 196,000 instructions.
+        (
+            v2,
+            "local i = 0 while i < 49000 do i = i + 1 end",
+            "for i in range(1, 10) do game.order_group({}, 'stop') end",
+            Fault::Vm(VmFault::Fuel),
+            None,
+        ),
+    ] {
+        let init = if options == v2 { "game.rand()" } else { "" };
+        let entry = format!("game.log('discard') {init} require('lib')\n{after}");
+        let plan = crate::lua_host::test_plan(&entry, module);
+        let p = Program::compile_linked(&plan, &["start"], None, true, options).unwrap();
+        let mut scripts = Scripts::new(&[p]).unwrap();
+        let mut w = game().world;
+        let before = glasnost_sim::save::state_hash(&w);
+        scripts.before_tick(&mut w, 193, &ModOptions::default());
+        assert_eq!(scripts.faults().next(), Some((1, 0, expected)), "{module}");
+        if let Some(category) = category {
+            assert!(scripts.fault_detail(1).unwrap().contains(category));
+        }
+        assert_eq!(glasnost_sim::save::state_hash(&w), before);
+        assert!(scripts.states[0].memory.is_empty());
+        assert_eq!(scripts.prng, [None]);
+        assert!(scripts.logs.is_empty());
+        assert_eq!(scripts.activations(), [0]);
+    }
 }

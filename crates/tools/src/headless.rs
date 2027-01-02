@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+use glasnost_app::game::mod_package::ModSet;
 use glasnost_sim::combat::effects::Effect;
 use glasnost_sim::load::{new_game, sandbox_setup};
 use glasnost_sim::rules::SimRules;
@@ -26,12 +27,27 @@ pub fn run_synthetic(seed: u32, ticks: i32) -> Vec<String> {
     replay(&rep).unwrap_or_default()
 }
 
-/// Neither replay command can supply a mod's gameplay programs. Check this
-/// before suggesting the other command or trying a tournament map lookup.
+/// Match the recorded values to the supplied definitions. Defaults are
+/// only for a new game, even if a replacement mod declares the same keys.
+pub(crate) fn check_replay_options(rep: &Replay, mods: Option<&ModSet>) -> Result<(), String> {
+    if let Some(mods) = mods {
+        mods.option_constraints()
+            .validate(&rep.mod_options)
+            .map_err(|why| {
+                format!("The recorded mod options do not match the supplied mods. {why}")
+            })
+    } else if rep.mod_options.is_empty() {
+        Ok(())
+    } else {
+        Err("Missing recorded mod options. Supply the original mods with --mod ZIP or --mod-dir DIR.".into())
+    }
+}
+
+/// Check for missing gameplay programs before trying a tournament map lookup.
 pub(crate) fn check_replay_scripts(rep: &Replay) -> Result<(), String> {
     if glasnost_ai::gameplay::required_by(rep) {
         return Err(
-            "This replay requires the original mod's gameplay scripts. The headless replay commands cannot load them."
+            "This replay requires the original mod's gameplay scripts. For tournaments use ai-replay FILE --mod ZIP or --mod-dir DIR."
                 .into(),
         );
     }
@@ -42,6 +58,9 @@ pub(crate) fn check_replay_scripts(rep: &Replay) -> Result<(), String> {
 /// with AI houses (an AI tournament's) is refused with the command that
 /// plays it (#466): its AI has to play again.
 pub fn replay(rep: &Replay) -> Result<Vec<String>, String> {
+    if !rep.mod_options.is_empty() {
+        return Err("This replay needs mod options. Open it with the original mods in Glasnost or use ai-replay FILE --mod ZIP for a tournament.".into());
+    }
     check_replay_scripts(rep)?;
     if rep.setup.houses.iter().any(|h| h.ai) {
         return Err(format!(

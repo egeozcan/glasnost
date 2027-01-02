@@ -73,7 +73,7 @@ pub const MAGIC: [u8; 2] = *b"GN";
 /// Version 16 binds each ZIP in an ordered offer to its length and digest.
 /// Version 17 adds saved rooms, seat changes and idle human slots.
 /// Version 18 adds the optional skirmish upgrade purchase order.
-/// Version 19 is reserved for mod-defined lobby options (#629).
+/// Version 19 adds typed lobby options and binds the generated map source.
 /// Version 20 adds mod-defined actions with optional sources and typed targets.
 // nocite: our own netcode
 pub const WIRE_VERSION: u8 = 20;

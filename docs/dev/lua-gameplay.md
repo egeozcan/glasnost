@@ -111,6 +111,29 @@ Every successful action, including one with a native effect, broadcasts once to 
 
 An `"effect": "custom"` action requires at least one configured subscriber across the active mods. Payment and cooldown commit when a listener is active at application time, even if every script ignores this particular ID. A script fault rolls back that script's batch and disables it for the match. The action stays committed and the other listeners continue. Once all listeners have faulted, subsequent custom actions spend nothing, including after a reload. Native effects still work.
 
+## Read mod options
+
+Both gameplay API versions expose `game.options` on every batch, including `start`, when the match has [mod options](../game/mod-authoring.md#mod-options). Each gameplay script sees the same fixed values from all enabled option owners. Lua opponents have a separate API without this table.
+
+Look up a key directly. A toggle is a Lua boolean, a number is a signed integer and a choice is its string ID. For an optional companion, guard the lookup with `if game.options and game.options.guard_enabled then`. The table is absent when there are no active options.
+
+Save this as `guard.lua` for **Lake Guard**. Its manifest requests the mobile roster at the start of the match.
+
+```lua
+local options = game.options
+if not options.guard_enabled then return end
+local seen = {}
+for _, u in ipairs(game.units) do
+    if not seen[u.owner] then
+        unit.set_armour(u, options.guard_armour)
+        seen[u.owner] = true
+    end
+end
+game.notify("Starting guards equipped.")
+```
+
+Read values again in later batches. Replacing `game.options`, writing or deleting a key through any alias, or saving the table anywhere in `memory` faults the script and discards the batch. Individual scalars can be copied. Reading a setting consumes no random draw.
+
 ## Read the batch
 
 * `game.version` is `1` (retained for v1 compatibility). In v2 scripts, `game.api_version` is `2` (legacy v1 scripts omit `game.api_version`, `game.map`, `u.tags`, and `e.attacker_building`). `game.tick` counts completed ticks.
@@ -206,11 +229,13 @@ Assigning to a handle's fields edits the Lua copy only. All commands queue into 
 
 ### Building commands (`building.*`)
 
+`game.spawn_building` and `building.transform` require a registered building with positive strength. Walls, upgrades and types with `ToTile` are ineligible. An invalid type faults the whole batch. For `game.spawn_building`, each foundation dimension must be 1–512 cells, width × height must be at most 16,384, and every foundation cell must lie in the usable area. An invalid spawn foundation faults the batch. If another object blocks placement when the command runs, only that spawn fails. A transform whose new foundation does not fit leaves the original building intact.
+
 | Call | Effect |
 | --- | --- |
 | `building.set_health(b, hp)` / `building.repair(b, amount)` | Nonlethal HP setter (`1..=max_health`) and repair (`> 0`). |
 | `building.despawn(b)` | Cleanly removes `b` and prunes its tags. |
-| `building.transform(b, new_type)` | Replaces `b` at its top-left cell with non-wall/non-upgrade `new_type`, preserving owner, scaled HP and tags; returns a building token. Safely no-ops if `b` is selling, holds garrisoned/absorbed/bunkered occupants, or the new foundation does not fit. |
+| `building.transform(b, new_type)` | Replaces `b` at its top-left cell with an eligible `new_type`, preserving owner, scaled HP and tags. Returns a building token. Safely no-ops if `b` is selling, holds garrisoned/absorbed/bunkered occupants, or the new foundation does not fit. |
 | `building.set_owner(b, house_id)` | Transfers `b` to `house_id`, detaching mind control and ending unissued route points. |
 | `building.set_tag(b, key, value)` / `clear_tags(b)` / `get_tag(b, key)` | Per-building lifetime tags (same bounds and snapshot-read semantics as `unit.*`). |
 
@@ -233,7 +258,7 @@ Assigning to a handle's fields edits the Lua copy only. All commands queue into 
 | Call | Effect |
 | --- | --- |
 | `game.spawn_unit(type, house_id, x, y [, facing])` | Spawns infantry, vehicle or flying aircraft (airborne at cruise height; rockets and spawner-only aircraft rejected) on usable cell `(x, y)` with `facing` (`0..=255`, default `0`); returns a unit token. |
-| `game.spawn_building(type, house_id, x, y [, instant])` | Spawns a non-wall/non-upgrade building at top-left usable cell `(x, y)`. `instant = true` skips construction buildup; default `false` plays normal buildup. Returns a building token. |
+| `game.spawn_building(type, house_id, x, y [, instant])` | Spawns an eligible building with its top-left cell at `(x, y)`. The foundation must fit the usable area. See Building commands above. `instant = true` skips construction buildup. The default `false` plays normal buildup. Returns a building token. |
 | `game.trigger_weapon(weapon, x, y [, owner])` / `game.trigger_weapon_on(weapon, target [, owner])` | Detonates an ordinary damaging rules `weapon` at cell `(x, y)` or live unit/building `target`. `trigger_weapon_on` also supports `bomb_disarm` weapons (removing a planted bomb without dealing ordinary damage); firer-dependent special warheads (mind control, Ivan bomb, electric assault, parasite, temporal, locomotor seize, airstrike, direct rocker, disguise, missile maker) fault with `Fault::Value`. |
 | `game.trigger_superweapon(name_or_kind, house_id, x, y [, src_x, src_y])` | Triggers a rules superweapon (by name or kind alias: `"nuke"`, `"iron_curtain"`, `"lightning_storm"`, `"chrono_warp"`, `"paradrop"`, `"amer_paradrop"`, `"spy_plane"`, `"force_shield"`, `"psychic_reveal"`, `"genetic_mutator"`, `"psychic_dominator"`). `chrono_warp` requires explicit legal `(src_x, src_y)`. |
 | `game.trigger_paradrop(house_id, x, y [, american])` | Dispatches a paradrop flight at usable cell `(x, y)`. |
@@ -249,14 +274,17 @@ Assigning to a handle's fields edits the Lua copy only. All commands queue into 
 
 ## Keep state and stay within budget
 
-Each batch gets a fresh VM with the shared integer Lua profile. Use local functions, conditionals, `ipairs`, `#`, `//` for integer division and `for i in range(1, 4) do` for an inclusive loop. Use decimal integers and quoted strings. Numeric `for`, floats, `/`, `^` and long bracket strings or comments are rejected. There are no standard libraries, system clock, files, network, `require`, `load` or `print`.
+Each batch gets a fresh VM with the shared integer Lua profile. Use local functions, conditionals, `ipairs`, `#`, `//` for integer division and `for i in range(1, 4) do` for an inclusive loop. Use decimal integers and quoted strings. Numeric `for`, floats, `/`, `^` and long bracket strings or comments are rejected. There are no standard libraries, system clock, files, network, dynamic module loading, `load` or `print`.
 
 ### Persistent `memory` and lifetime tags
 
 * `memory` persists across batches and saves. Top-level keys must be UTF-8 strings (`<= 128` bytes). In **v1** scripts (`api_version` 1), `memory` holds up to **64** flat scalar entries (integers, booleans, or UTF-8 strings `<= 128` bytes). In **v2** scripts (`api_version` 2), values may also be nested tables (with integer or string keys) up to **depth 4**, **256 total keys**, and **16 KiB weighted size**. Cyclic tables, aliased shared table references, functions, host handles/tokens, or replacing the `memory` global itself stop the script with `VmFault::State`.
+* For the v2 `memory` limit of 16 KiB, count both keys and values at every depth. Each integer costs 8 bytes, each boolean 1 byte, and each string 8 bytes plus its UTF-8 length. String keys and values are limited to 128 UTF-8 bytes each. Add 16 bytes per nested table. The root table has no overhead. For example, `memory.score = 1` costs 21 bytes.
 * Per-entity tags (`unit.set_tag` / `building.set_tag`) are capped at **512 tagged objects** globally, **8 tags per object**, **32-byte keys**, and **64-byte string values**. Tags are automatically pruned whenever an object is destroyed, sold or despawned, and migrated across `transform`. Decode-time capacity accounting is conservative for `despawn`: when operating at the 512-object cap and freeing a slot for a newly tagged object in the same batch, call `clear_tags` before `despawn`.
 
 ### Hard budgets and failure isolation
+
+Packaged scripts can use [declared Lua modules](../game/mod-packages.md#lua-modules-and-shared-libraries). A literal `require("math.step")` shares its result within one gameplay batch. All linked code shares the VM and its limits. The 64 KiB limit applies per file, with 256 KiB of source and 32 modules per entry.
 
 * Source: 64 KiB, 16,384 compiled instructions, 2,048 constants, 128 functions.
 * Each invocation has 200,000 units of fuel, an 8 MiB logical Lua heap, 32,768 objects, 4,096 stack slots and a 16 KiB string limit. Prelude initialization is free. Each host query and each `game.order_group` array check costs 500 fuel. Array checks leave the 32 world queries available.
@@ -702,7 +730,7 @@ end
 
 Run [mod_tool check](../game/mod-authoring.md#run-the-checker) with a game folder. The default sample runs up to 90 ticks. Use `--ticks` to sample longer and `--seed` to vary the match. A sampled script fault fails the check. The `scripts` count is separate from the `lua` opponent flag. Each entry in `script_activations` counts successful batches for one gameplay script in global order, including any start batch.
 
-Unshared rooms, Deathmatch and the map viewer exclude gameplay Lua. In shared rooms, the start handshake binds the exact ZIPs and the ordered program identities. A reconnect uses the same accepted programs and restores the snapshot's memory, PRNG state, world extensions and faults. Saves retain the ordered program identifiers, memory, PRNG state, power offsets, tags, `override_victory` and fault state. Replays identify the inputs and rerun the match. Neither carries executable code. Keep the same build, resolved rules, map, exact script sources, order, options and any AI strategy.
+Unshared rooms, Deathmatch and the map viewer exclude gameplay Lua. In rooms sharing ZIPs, the start handshake binds the exact ZIPs, ordered program identities and mod options. A reconnect uses the same accepted programs and restores the snapshot's memory, PRNG state, world extensions and faults. Saves retain the ordered program identifiers, memory, PRNG state, power offsets, tags, `override_victory` and fault state. Replays identify the inputs and rerun the match. Both preserve the chosen options. Script sources come from the original ZIPs, which players can [include in either file](../match-files.md#take-mods-with-you).
 
 ## Measure the cost
 

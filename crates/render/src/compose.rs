@@ -189,6 +189,57 @@ pub enum DepthSource<'a> {
     },
 }
 
+/// Per-instance status or terrain tint mode applied by the CPU compositor and
+/// `map_gpu.wgsl`'s `fs_main`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TintMode {
+    /// No tint applied.
+    #[default]
+    None = 0,
+    /// Linear blend toward `tint.rgb` by `intensity / 31`.
+    Mix = 1,
+    /// Saturating additive boost of `tint.rgb * intensity / 31`.
+    Additive = 2,
+    /// Blend toward `c * tint.rgb / 255` by `intensity / 31`.
+    Multiply = 3,
+    /// Desaturate to luma tinted by `tint.rgb`, blended by `intensity / 31`.
+    Desaturate = 4,
+    /// Edge-emphasized rim highlight using 1-texel neighbor transparency check.
+    Rim = 5,
+    /// Alternating scanline tint using logical row parity `(iy & 1) != 0`.
+    Scanline = 6,
+    /// Biome terrain grading (`rho` + `emissive` + `[lr, lg, lb]` + `biome_fog`).
+    TerrainGrade = 7,
+}
+
+/// Per-instance status tint or terrain-grade parameters carried on [`Shade`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct StatusTint {
+    /// Tint RGB colour (or `[lr, lg, lb]` fixed-point `128 = 1.0×` multipliers
+    /// when `mode == TintMode::TerrainGrade`).
+    pub rgb: [u8; 3],
+    /// Tint blend mode.
+    pub mode: TintMode,
+    /// Intensity in `0..=31` (or emissive strength `0..=31` when
+    /// `mode == TintMode::TerrainGrade`).
+    pub intensity: u8,
+}
+
+impl StatusTint {
+    /// No tint applied.
+    pub const NONE: Self = Self {
+        rgb: [0, 0, 0],
+        mode: TintMode::None,
+        intensity: 0,
+    };
+
+    /// Whether no tint is active.
+    pub fn is_none(self) -> bool {
+        self.mode == TintMode::None
+    }
+}
+
 /// A shade table and a brightness: the rows `base … base + rows − 1` of
 /// the scene, of which each pixel takes the row its light-alpha value
 /// gives (S-0104 claim 15), and the protection colour mask an opaque pixel
@@ -203,6 +254,11 @@ pub struct Shade {
     pub rho: u16,
     /// The protection colour mask *K* (5-6-5), 0 for none.
     pub mask: u16,
+    /// Optional status tint or terrain grading parameters.
+    pub tint: StatusTint,
+    /// Whether a custom status style is active on this drawing (gates legacy
+    /// protection mask application when `light_alpha == 0`).
+    pub styled: bool,
 }
 
 impl Shade {
@@ -215,12 +271,26 @@ impl Shade {
             rho: crate::light::brightness_rho(b) as u16,
             // spec: S-0102 F9 (with no selected adjustment, K = 0)
             mask: 0,
+            tint: StatusTint::NONE,
+            styled: false,
         }
     }
 
     /// The same shading with protection colour mask `k` (S-0102 claim 34).
     pub fn with_mask(self, k: u16) -> Self {
         Self { mask: k, ..self }
+    }
+
+    /// The same shading with status tint or terrain grading `tint`.
+    pub fn with_tint(mut self, tint: StatusTint) -> Self {
+        self.tint = tint;
+        self
+    }
+
+    /// The same shading with custom status styling flag `styled`.
+    pub fn with_styled(mut self, styled: bool) -> Self {
+        self.styled = styled;
+        self
     }
 
     /// The row a pixel of light-alpha `alpha` takes.
@@ -251,6 +321,9 @@ pub enum Paint {
     /// As `Lit`, but each pixel blends with the pixel already painted by a
     /// translucency code of 1 to 3 (S-0102 claim 32, F8). Code 0 is `Lit`.
     Translucent(Shade, Translucency),
+    /// As `Lit`, but each pixel adds its shaded+tinted colour scaled by
+    /// `coverage * opacity` onto the destination without writing depth.
+    Additive(Shade, u8),
     /// Each non-zero pixel darkens the pixel beneath: every hi-colour
     /// channel halved, rounded down (S-0102 claim 26, F7).
     Shadow,
@@ -391,6 +464,9 @@ pub struct Frame {
     /// Light-alpha value per pixel (S-0104 claim 15, S-0110 claim 5): 127
     /// unless covers or glows changed it ([`Frame::set_light_alpha`]).
     pub alpha: Vec<u8>,
+    /// Biome fog parameters `[r, g, b, strength]` (`strength` in `0..=204`)
+    /// applied by [`TintMode::TerrainGrade`] where `light_alpha < 127`.
+    pub biome_fog: [u8; 4],
 }
 
 /// Exact integer pixel-centre mapping from a coordinate in `[0, logical)` to
@@ -436,7 +512,14 @@ impl Frame {
             reference,
             // spec: S-0110 claim 5 (127 before any cover or glow acts in a drawn frame)
             alpha: vec![crate::light::DEFAULT_LIGHT_ALPHA as u8; n],
+            biome_fog: [0, 0, 0, 0],
         }
+    }
+
+    /// Sets the biome fog parameters `[r, g, b, strength]` for terrain-graded
+    /// drawings.
+    pub fn set_biome_fog(&mut self, biome_fog: [u8; 4]) {
+        self.biome_fog = biome_fog;
     }
 
     /// Sets the light-alpha values the covers and glows of this drawn frame
@@ -512,9 +595,10 @@ impl Frame {
         let (r0, r1) = (d.y, d.y + h - 1);
         let first_row = match d.paint {
             Paint::Row(i) | Paint::Diamond(i) => rows.get(i),
-            Paint::Lit(s) | Paint::LitDiamond(s) | Paint::Translucent(s, _) => {
-                rows.get(s.base as usize)
-            }
+            Paint::Lit(s)
+            | Paint::LitDiamond(s)
+            | Paint::Translucent(s, _)
+            | Paint::Additive(s, _) => rows.get(s.base as usize),
             Paint::Shadow | Paint::Pixel(_) => None,
         };
         if d.paint.uses_image_colour() && first_row.is_none() {
@@ -565,6 +649,10 @@ impl Frame {
                             painted += usize::from(self.paint(
                                 x,
                                 y,
+                                iy,
+                                tx,
+                                ty,
+                                d.image,
                                 index,
                                 d.paint,
                                 rows,
@@ -591,6 +679,8 @@ impl Frame {
                 let i = (y as u32 * self.width + x as u32) as usize;
                 let stored = i32::from(self.depth[i]);
                 let pass = match d.test {
+                    // Paint::Additive never uses tile depth <= or depth writes (matches GPU Role::BlendReader).
+                    DepthTest::Tile if matches!(d.paint, Paint::Additive(..)) => depth < stored,
                     // spec: S-0102 claim 9 (a tile pixel is drawn where depth ≤ stored)
                     DepthTest::Tile => depth <= stored,
                     // spec: S-0102 claim 10, F2 (drawn iff pixel depth < stored)
@@ -600,6 +690,10 @@ impl Frame {
                         painted += usize::from(self.paint(
                             x,
                             y,
+                            iy,
+                            tx,
+                            ty,
+                            d.image,
                             index,
                             d.paint,
                             rows,
@@ -614,12 +708,26 @@ impl Frame {
                 }
                 // A pixel the paint does not draw (its shade row missing, a
                 // pixel particle in full shroud) stores no depth either.
-                if !self.paint(x, y, index, d.paint, rows, colour, shaded_palette) {
+                if !self.paint(
+                    x,
+                    y,
+                    iy,
+                    tx,
+                    ty,
+                    d.image,
+                    index,
+                    d.paint,
+                    rows,
+                    colour,
+                    shaded_palette,
+                ) {
                     continue;
                 }
                 painted += 1;
                 // spec: S-0102 claim 27 (a cell-pass shadow stores its depth, quirks.cell_pass_shadows_write_depth)
+                // Paint::Additive never writes depth (matches GPU Role::BlendReader / BlendIgnore).
                 let stores = d.test != DepthTest::Reader
+                    && !matches!(d.paint, Paint::Additive(..))
                     && (q.cell_pass_shadows_write_depth || !matches!(d.paint, Paint::Shadow));
                 if stores {
                     // spec: S-0102 F2 (a writer stores the pixel depth, reduced modulo 65536)
@@ -662,6 +770,10 @@ impl Frame {
         &mut self,
         x: i32,
         y: i32,
+        iy: u32,
+        tx: u32,
+        ty: u32,
+        image: &IndexedImage,
         index: u8,
         paint: Paint,
         rows: &[Row565],
@@ -669,42 +781,87 @@ impl Frame {
         shaded_palette: bool,
     ) -> bool {
         let i = (y as u32 * self.width + x as u32) as usize;
+        let light_alpha = self.alpha[i];
+        let biome_fog = self.biome_fog;
         let source = |row: &Row565, shade: Option<Shade>| {
-            if shaded_palette
+            let mut c = if shaded_palette
                 && index != 0
                 && let Some([mul, spec, _, _]) = rgba
             {
                 let (r, g, b) = expand565(row[usize::from(index)]);
-                let spec = highlight(spec, shade.map(|s| (self.alpha[i], s.rho)));
+                let spec = highlight(spec, shade.map(|s| (light_alpha, s.rho)));
                 let ch = |c: u8| ((u32::from(c) * u32::from(mul) + 64) / 128 + spec).min(255) as u8;
                 pack565(Rgb8::new(ch(r), ch(g), ch(b)))
             } else if index == 0
                 && let Some([r, g, b, _]) = rgba
             {
-                // At normal brightness and normal visibility both factors
-                // are 127. Keep continuous colour between palette steps.
-                let gain = shade.map_or(127 * 127, |s| u32::from(self.alpha[i]) * u32::from(s.rho));
-                let lit = |c: u8| (u32::from(c) * gain / (127 * 127)).min(255) as u8;
-                pack565(Rgb8::new(lit(r), lit(g), lit(b)))
+                if let Some(s) = shade
+                    && s.tint.mode == TintMode::TerrainGrade
+                {
+                    terrain_grade_direct([r, g, b], light_alpha, s.rho, s.tint, biome_fog)
+                } else {
+                    // At normal brightness and normal visibility both factors
+                    // are 127. Keep continuous colour between palette steps.
+                    let gain =
+                        shade.map_or(127 * 127, |s| u32::from(light_alpha) * u32::from(s.rho));
+                    let lit = |c: u8| (u32::from(c) * gain / (127 * 127)).min(255) as u8;
+                    pack565(Rgb8::new(lit(r), lit(g), lit(b)))
+                }
             } else {
-                row[usize::from(index)]
+                let base = row[usize::from(index)];
+                if let Some(s) = shade
+                    && s.tint.mode == TintMode::TerrainGrade
+                {
+                    terrain_grade_indexed(base, light_alpha, biome_fog)
+                } else {
+                    base
+                }
+            };
+            if let Some(s) = shade
+                && light_alpha > 0
+                && !matches!(s.tint.mode, TintMode::None | TintMode::TerrainGrade)
+                && s.tint.intensity > 0
+            {
+                c = apply_status_tint565(c, s.tint, iy, tx, ty, image);
             }
+            c
         };
+        if let Paint::Additive(s, opacity) = paint {
+            if opacity == 0 || (s.rows > 0 && light_alpha == 0) {
+                return false;
+            }
+            let coverage = rgba.map_or(255u32, |[_, _, _, a]| u32::from(a));
+            let w = (coverage * u32::from(opacity) + 127) / 255;
+            if w == 0 {
+                return false;
+            }
+            let Some(row) = rows.get(s.row(light_alpha)) else {
+                return false;
+            };
+            let src = source(row, Some(s));
+            self.color[i] = additive565(src, self.color[i], w);
+            return true;
+        }
         let colour = match paint {
             Paint::Row(r) | Paint::Diamond(r) => rows.get(r).map(|row| source(row, None)),
             // spec: S-0104 claim 15, S-0110 claim 5 (the pixel's light-alpha value picks the row)
             // spec: S-0102 claim 34, F9 (an opaque, depth-passing pixel becomes S ∨ K after
             // palette conversion and shade selection)
-            Paint::Lit(s) | Paint::LitDiamond(s) => rows
-                .get(s.row(self.alpha[i]))
-                .map(|row| source(row, Some(s)) | s.mask),
+            Paint::Lit(s) | Paint::LitDiamond(s) => rows.get(s.row(light_alpha)).map(|row| {
+                let mut c = source(row, Some(s));
+                if s.mask != 0 && !(s.styled && light_alpha == 0) {
+                    c |= s.mask;
+                }
+                c
+            }),
             // spec: S-0102 claim 32 (the selected, lit hi-colour source pixel blends with the
             // already-painted destination by F8)
             Paint::Translucent(s, t) => rows
-                .get(s.row(self.alpha[i]))
+                .get(s.row(light_alpha))
                 .map(|row| blend(source(row, Some(s)), self.color[i], t, PixelLayout::Rgb565)),
+            Paint::Additive(..) => unreachable!(),
             Paint::Shadow => Some(darken565(self.color[i])),
-            Paint::Pixel(c) => pixel_colour(c, self.alpha[i]).map(pack565),
+            Paint::Pixel(c) => pixel_colour(c, light_alpha).map(pack565),
         };
         match colour {
             Some(c) => {
@@ -729,6 +886,135 @@ impl Frame {
         }
         out
     }
+}
+
+/// Exact integer direct-RGBA `TerrainGrade` lighting + `emissive` + unified
+/// `light_alpha`-driven `biome_fog`, matching `map_gpu.wgsl` bit-for-bit.
+fn terrain_grade_direct(
+    baked: [u8; 3],
+    light_alpha: u8,
+    rho: u16,
+    tint: StatusTint,
+    biome_fog: [u8; 4],
+) -> u16 {
+    let a = u32::from(light_alpha);
+    if a == 0 {
+        return 0;
+    }
+    const NEUTRAL_GAIN: u32 = 127 * 127; // 16_129
+    let base_gain = a * u32::from(rho);
+    let em = u32::from(tint.intensity.min(31));
+    let eff_gain = if base_gain < NEUTRAL_GAIN {
+        base_gain + ((NEUTRAL_GAIN - base_gain) * em + 15) / 31
+    } else {
+        base_gain
+    };
+    let mut out = [0u32; 3];
+    for c in 0..3 {
+        out[c] = ((u32::from(baked[c]) * eff_gain * u32::from(tint.rgb[c])) / 2_064_512).min(255);
+    }
+    let fog_s = u32::from(biome_fog[3]);
+    if a < 127 && fog_s > 0 {
+        let dim = 127 - a;
+        let f_w = ((fog_s * dim * (31 - em) + 1968) / 3937).min(255);
+        for c in 0..3 {
+            out[c] = (out[c] * (255 - f_w) + u32::from(biome_fog[c]) * f_w + 127) / 255;
+        }
+    }
+    pack565(Rgb8::new(out[0] as u8, out[1] as u8, out[2] as u8))
+}
+
+/// Exact integer indexed-terrain `TerrainGrade` unified `light_alpha`-driven
+/// `biome_fog` (`em = 0`), matching `map_gpu.wgsl` bit-for-bit.
+fn terrain_grade_indexed(base: u16, light_alpha: u8, biome_fog: [u8; 4]) -> u16 {
+    let a = u32::from(light_alpha);
+    if a == 0 {
+        return 0;
+    }
+    let fog_s = u32::from(biome_fog[3]);
+    if a < 127 && fog_s > 0 {
+        let (r, g, b) = expand565(base);
+        let graded = [u32::from(r), u32::from(g), u32::from(b)];
+        let dim = 127 - a;
+        let f_w = ((fog_s * dim * 31 + 1968) / 3937).min(255);
+        let mut out = [0u32; 3];
+        for c in 0..3 {
+            out[c] = (graded[c] * (255 - f_w) + u32::from(biome_fog[c]) * f_w + 127) / 255;
+        }
+        pack565(Rgb8::new(out[0] as u8, out[1] as u8, out[2] as u8))
+    } else {
+        base
+    }
+}
+
+/// Exact integer `StatusTint` modes `1..=6` in RGB565, matching `map_gpu.wgsl`
+/// bit-for-bit.
+fn apply_status_tint565(
+    base: u16,
+    tint: StatusTint,
+    iy: u32,
+    tx: u32,
+    ty: u32,
+    image: &IndexedImage,
+) -> u16 {
+    let (cr, cg, cb) = expand565(base);
+    let c = [u32::from(cr), u32::from(cg), u32::from(cb)];
+    let t = tint.rgb.map(u32::from);
+    let s = u32::from(tint.intensity.min(31));
+    let mix = |c: [u32; 3], t: [u32; 3], s: u32| -> [u32; 3] {
+        std::array::from_fn(|k| (c[k] * (31 - s) + t[k] * s + 15) / 31)
+    };
+    let out = match tint.mode {
+        TintMode::Mix => mix(c, t, s),
+        TintMode::Additive => std::array::from_fn(|k| (c[k] + (t[k] * s + 15) / 31).min(255)),
+        TintMode::Multiply => {
+            let mul: [u32; 3] = std::array::from_fn(|k| (c[k] * t[k] + 127) / 255);
+            mix(c, mul, s)
+        }
+        TintMode::Desaturate => {
+            let luma = (c[0] * 77 + c[1] * 150 + c[2] * 29 + 128) >> 8;
+            let tinted: [u32; 3] =
+                std::array::from_fn(|k| ((luma * t[k] * 3 + 255) / 510).min(255));
+            mix(c, tinted, s)
+        }
+        TintMode::Rim => {
+            let (tw, th) = (image.width(), image.height());
+            let is_edge = tx == 0
+                || tx + 1 >= tw
+                || ty == 0
+                || ty + 1 >= th
+                || image.get(tx - 1, ty).unwrap_or(0) == 0
+                || image.get(tx + 1, ty).unwrap_or(0) == 0
+                || image.get(tx, ty - 1).unwrap_or(0) == 0
+                || image.get(tx, ty + 1).unwrap_or(0) == 0;
+            let eff_s = if is_edge {
+                ((s * 5 + 2) / 4).min(31)
+            } else {
+                s / 4
+            };
+            mix(c, t, eff_s)
+        }
+        TintMode::Scanline => {
+            if (iy & 1) != 0 {
+                let odd_s = (s * 9 + 10) / 20;
+                let odd_t = [t[0] >> 1, t[1] >> 1, t[2] >> 1];
+                mix(c, odd_t, odd_s)
+            } else {
+                mix(c, t, s)
+            }
+        }
+        TintMode::None | TintMode::TerrainGrade => c,
+    };
+    pack565(Rgb8::new(out[0] as u8, out[1] as u8, out[2] as u8))
+}
+
+/// Saturating additive blend in RGB565 with weight `w` in `0..=255`, matching
+/// `map_gpu.wgsl` bit-for-bit.
+fn additive565(src: u16, dst: u16, w: u32) -> u16 {
+    let (sr, sg, sb) = expand565(src);
+    let (dr, dg, db) = expand565(dst);
+    let ch = |s: u8, d: u8| (u32::from(d) + (u32::from(s) * w + 127) / 255).min(255) as u8;
+    pack565(Rgb8::new(ch(sr, dr), ch(sg, dg), ch(sb, db)))
 }
 
 /// Straight-alpha source-over in the map's channel precision, rounded
@@ -1467,6 +1753,8 @@ mod tests {
             rows: 1,
             rho: 0,
             mask: 0,
+            tint: StatusTint::NONE,
+            styled: false,
         };
         let mut f = Frame::new(3, 1, 0, DEPTH_REFERENCE);
         let ground = img(3, 1, 1);
@@ -1673,6 +1961,8 @@ mod tests {
             rows: 200,
             rho: 254,
             mask: 0,
+            tint: StatusTint::NONE,
+            styled: false,
         };
         assert_eq!(shade.row(127), 199);
         for paint in [
@@ -1723,5 +2013,326 @@ mod tests {
     fn a_light_alpha_buffer_of_another_size_is_an_error() {
         let mut f = Frame::new(2, 2, 0, DEPTH_REFERENCE);
         f.set_light_alpha(vec![127; 3]);
+    }
+
+    #[test]
+    fn status_tint_all_six_modes_and_shroud_gate() {
+        let q = ComposeQuirks::default();
+        // 3×3 sprite: opaque everywhere except (0,0) transparent so (1,1) is
+        // interior (all 4 cardinal neighbors non-zero) and (1,0) is an edge
+        // (left neighbor (0,0) is 0 and top is OOB).
+        let sprite = IndexedImage::new(3, 3, vec![0, 1, 1, 1, 1, 1, 1, 1, 1]).unwrap();
+        let base_rgb = Rgb8::new(120, 180, 60);
+        let base_565 = pack565(base_rgb);
+        let (cr, cg, cb) = expand565(base_565);
+        let c = [u32::from(cr), u32::from(cg), u32::from(cb)];
+        let rows: Vec<Row565> = vec![[base_565; 256]];
+        let tint_rgb = [240u8, 80, 200];
+        let t = tint_rgb.map(u32::from);
+        let s = 16u32;
+
+        let draw_tint = |tint: StatusTint, alpha: u8| -> Frame {
+            let mut f = Frame::new(3, 3, 0, DEPTH_REFERENCE);
+            f.set_light_alpha(vec![alpha; 9]);
+            let shade = Shade::new(0, 1, 1000).with_tint(tint);
+            f.draw(
+                &Drawing {
+                    image: &sprite,
+                    x: 0,
+                    y: 0,
+                    test: DepthTest::Ignore,
+                    depth: profile(Profile::Flat, 0),
+                    paint: Paint::Lit(shade),
+                },
+                &rows,
+                &q,
+            );
+            f
+        };
+
+        let mix = |a: [u32; 3], b: [u32; 3], k: u32| -> u16 {
+            let out: [u8; 3] =
+                std::array::from_fn(|i| ((a[i] * (31 - k) + b[i] * k + 15) / 31) as u8);
+            pack565(Rgb8::new(out[0], out[1], out[2]))
+        };
+
+        // Mix
+        let f_mix = draw_tint(
+            StatusTint {
+                rgb: tint_rgb,
+                mode: TintMode::Mix,
+                intensity: s as u8,
+            },
+            127,
+        );
+        assert_eq!(f_mix.color[4], mix(c, t, s));
+        // Additive
+        let f_add = draw_tint(
+            StatusTint {
+                rgb: tint_rgb,
+                mode: TintMode::Additive,
+                intensity: s as u8,
+            },
+            127,
+        );
+        let exp_add: [u8; 3] =
+            std::array::from_fn(|i| (c[i] + (t[i] * s + 15) / 31).min(255) as u8);
+        assert_eq!(
+            f_add.color[4],
+            pack565(Rgb8::new(exp_add[0], exp_add[1], exp_add[2]))
+        );
+        // Multiply
+        let f_mul = draw_tint(
+            StatusTint {
+                rgb: tint_rgb,
+                mode: TintMode::Multiply,
+                intensity: s as u8,
+            },
+            127,
+        );
+        let mul: [u32; 3] = std::array::from_fn(|i| (c[i] * t[i] + 127) / 255);
+        assert_eq!(f_mul.color[4], mix(c, mul, s));
+        // Desaturate
+        let f_des = draw_tint(
+            StatusTint {
+                rgb: tint_rgb,
+                mode: TintMode::Desaturate,
+                intensity: s as u8,
+            },
+            127,
+        );
+        let luma = (c[0] * 77 + c[1] * 150 + c[2] * 29 + 128) >> 8;
+        let tinted: [u32; 3] = std::array::from_fn(|i| ((luma * t[i] * 3 + 255) / 510).min(255));
+        assert_eq!(f_des.color[4], mix(c, tinted, s));
+        // Rim: (1, 1) interior vs (1, 0) edge
+        let f_rim = draw_tint(
+            StatusTint {
+                rgb: tint_rgb,
+                mode: TintMode::Rim,
+                intensity: s as u8,
+            },
+            127,
+        );
+        assert_eq!(
+            f_rim.color[4],
+            mix(c, t, s / 4),
+            "interior pixel uses s / 4"
+        );
+        assert_eq!(
+            f_rim.color[1],
+            mix(c, t, ((s * 5 + 2) / 4).min(31)),
+            "edge pixel uses min(31, (s * 5 + 2) / 4)"
+        );
+        // Scanline: row 0 even vs row 1 odd
+        let f_scan = draw_tint(
+            StatusTint {
+                rgb: tint_rgb,
+                mode: TintMode::Scanline,
+                intensity: s as u8,
+            },
+            127,
+        );
+        assert_eq!(f_scan.color[1], mix(c, t, s), "even row");
+        assert_eq!(
+            f_scan.color[4],
+            mix(c, [t[0] >> 1, t[1] >> 1, t[2] >> 1], (s * 9 + 10) / 20),
+            "odd row"
+        );
+
+        // Strictly skipped at light_alpha == 0 for modes 1..=6.
+        for mode in [
+            TintMode::Mix,
+            TintMode::Additive,
+            TintMode::Multiply,
+            TintMode::Desaturate,
+            TintMode::Rim,
+            TintMode::Scanline,
+        ] {
+            let f_shroud = draw_tint(
+                StatusTint {
+                    rgb: tint_rgb,
+                    mode,
+                    intensity: 31,
+                },
+                0,
+            );
+            assert_eq!(
+                f_shroud.color[4], base_565,
+                "mode {mode:?} must skip when alpha == 0"
+            );
+        }
+
+        // Styled shroud protection gate: styled == true suppresses mask at alpha == 0,
+        // while styled == false preserves legacy S | K behavior.
+        let k = protection_mask([7, 19, 3], PixelLayout::Rgb565);
+        let dot = img(1, 1, 1);
+        let black_rows: Vec<Row565> = vec![[0u16; 256]];
+        for (styled, alpha, want) in [(false, 0, k), (true, 0, 0), (true, 64, k), (false, 64, k)] {
+            let mut f = Frame::new(1, 1, 0, DEPTH_REFERENCE);
+            f.set_light_alpha(vec![alpha]);
+            f.draw(
+                &Drawing {
+                    image: &dot,
+                    x: 0,
+                    y: 0,
+                    test: DepthTest::Ignore,
+                    depth: profile(Profile::Flat, 0),
+                    paint: Paint::Lit(Shade::new(0, 1, 1000).with_mask(k).with_styled(styled)),
+                },
+                &black_rows,
+                &q,
+            );
+            assert_eq!(f.color[0], want, "styled={styled} alpha={alpha}");
+        }
+    }
+
+    #[test]
+    fn terrain_grade_direct_and_indexed_with_biome_fog_and_emissive() {
+        let q = ComposeQuirks::default();
+        let dot = img(1, 1, 1);
+        let cov = img(1, 1, 255);
+        let fog = [40u8, 80, 160, 180];
+        let base_idx = pack565(Rgb8::new(200, 100, 50));
+        let rows: Vec<Row565> = vec![[base_idx; 256]];
+
+        // Direct RGBA TerrainGrade: alpha == 0 -> exact 0x0000 black even with emissive & fog.
+        let mut f0 = Frame::new(1, 1, 0, DEPTH_REFERENCE);
+        f0.set_light_alpha(vec![0]);
+        f0.set_biome_fog(fog);
+        let direct_tint = StatusTint {
+            rgb: [160, 128, 96],
+            mode: TintMode::TerrainGrade,
+            intensity: 15,
+        };
+        let shade = Shade::new(0, 1, 1000).with_tint(direct_tint);
+        f0.draw_with_rgba_scaled(
+            &Drawing {
+                image: &cov,
+                x: 0,
+                y: 0,
+                test: DepthTest::Ignore,
+                depth: profile(Profile::Flat, 0),
+                paint: Paint::Lit(shade),
+            },
+            &rows,
+            &q,
+            Some(&[[180, 140, 100, 0]]),
+            (1, 1),
+        );
+        assert_eq!(
+            f0.color[0], 0,
+            "direct TerrainGrade at alpha==0 must be 0x0000"
+        );
+
+        // Direct RGBA TerrainGrade at alpha == 64 (dimmed + emissive + fog).
+        let mut f64 = Frame::new(1, 1, 0, DEPTH_REFERENCE);
+        f64.set_light_alpha(vec![64]);
+        f64.set_biome_fog(fog);
+        f64.draw_with_rgba_scaled(
+            &Drawing {
+                image: &cov,
+                x: 0,
+                y: 0,
+                test: DepthTest::Ignore,
+                depth: profile(Profile::Flat, 0),
+                paint: Paint::Lit(shade),
+            },
+            &rows,
+            &q,
+            Some(&[[180, 140, 100, 0]]),
+            (1, 1),
+        );
+        let expected_direct =
+            terrain_grade_direct([180, 140, 100], 64, shade.rho, direct_tint, fog);
+        assert_eq!(f64.color[0], expected_direct);
+        assert_ne!(f64.color[0], 0);
+
+        // Indexed TerrainGrade: alpha == 0 -> exact 0x0000, alpha == 64 -> fogged, alpha == 127 -> base.
+        let idx_shade = Shade::new(0, 1, 1000).with_tint(StatusTint {
+            rgb: [128, 128, 128],
+            mode: TintMode::TerrainGrade,
+            intensity: 0,
+        });
+        for (alpha, expected) in [
+            (0u8, 0u16),
+            (64, terrain_grade_indexed(base_idx, 64, fog)),
+            (127, base_idx),
+        ] {
+            let mut fi = Frame::new(1, 1, 0, DEPTH_REFERENCE);
+            fi.set_light_alpha(vec![alpha]);
+            fi.set_biome_fog(fog);
+            fi.draw(
+                &Drawing {
+                    image: &dot,
+                    x: 0,
+                    y: 0,
+                    test: DepthTest::Ignore,
+                    depth: profile(Profile::Flat, 0),
+                    paint: Paint::Lit(idx_shade),
+                },
+                &rows,
+                &q,
+            );
+            assert_eq!(fi.color[0], expected, "indexed TerrainGrade alpha={alpha}");
+        }
+    }
+
+    #[test]
+    fn paint_additive_blends_saturating_and_never_writes_depth() {
+        let q = ComposeQuirks::default();
+        let bg = pack565(Rgb8::new(100, 200, 50));
+        let src = pack565(Rgb8::new(120, 150, 80));
+        let rows: Vec<Row565> = vec![[src; 256]];
+        let cov = img(1, 1, 128);
+        let shade = Shade::new(0, 1, 1000);
+
+        // opacity == 0 and light_alpha == 0 are strict no-ops.
+        for (opacity, alpha) in [(0u8, 127u8), (200, 0)] {
+            let mut f = Frame::new(1, 1, 0, DEPTH_REFERENCE);
+            f.color[0] = bg;
+            f.set_light_alpha(vec![alpha]);
+            let n = f.draw_with_rgba_scaled(
+                &Drawing {
+                    image: &cov,
+                    x: 0,
+                    y: 0,
+                    test: DepthTest::Reader,
+                    depth: profile(Profile::Flat, -10),
+                    paint: Paint::Additive(shade, opacity),
+                },
+                &rows,
+                &q,
+                Some(&[[120, 150, 80, 0]]),
+                (1, 1),
+            );
+            assert_eq!(n, 0);
+            assert_eq!(f.color[0], bg);
+            assert_eq!(f.depth[0], DEPTH_CLEAR);
+        }
+
+        // Non-zero opacity + partial coverage combines w = (128 * 200 + 127) / 255,
+        // skips trailing alpha-over, and never writes depth even with DepthTest::Writer.
+        let mut f = Frame::new(1, 1, 0, DEPTH_REFERENCE);
+        f.color[0] = bg;
+        f.depth[0] = 40000;
+        let painted = f.draw_with_rgba_scaled(
+            &Drawing {
+                image: &cov,
+                x: 0,
+                y: 0,
+                test: DepthTest::Writer,
+                depth: profile(Profile::Flat, -10),
+                paint: Paint::Additive(shade, 200),
+            },
+            &rows,
+            &q,
+            Some(&[[120, 150, 80, 0]]),
+            (1, 1),
+        );
+        assert_eq!(painted, 1);
+        let w = (128u32 * 200 + 127) / 255;
+        let src_565 = pack565(Rgb8::new(120, 150, 80));
+        assert_eq!(f.color[0], additive565(src_565, bg, w));
+        assert_eq!(f.depth[0], 40000, "Paint::Additive must never write depth");
     }
 }

@@ -389,6 +389,7 @@ fn mod_actions_bind_the_issuing_seat_and_survive_snapshot_and_replay() {
     use glasnost_ai::gameplay::Program;
     use glasnost_rules::{de, jsonc};
     use glasnost_sim::mod_actions::{self, ModTarget};
+    use glasnost_sim::mod_options::{Entry, ModOptions, Value};
     use glasnost_sim::rules::SimRules;
     use glasnost_sim::save::Replay;
     use glasnost_sim::world::ObjectId;
@@ -415,7 +416,7 @@ fn mod_actions_bind_the_issuing_seat_and_survive_snapshot_and_replay() {
     let scripts = [Program::compile(
         r#"for _, event in ipairs(game.events) do
             if event.action_id == "report" then
-                house.add_credits(event.house, 15)
+                house.add_credits(event.house, game.options.reward)
             end
         end"#,
         &["mod_action"],
@@ -425,7 +426,7 @@ fn mod_actions_bind_the_issuing_seat_and_survive_snapshot_and_replay() {
     .unwrap()];
     let mut setup = setup_of(&[Seat::Scripted, Seat::Scripted], 37);
     setup.skirmish.network = true;
-    let make = || {
+    let make = |reward| {
         let mut game = Game::new(
             rules.clone(),
             &fixture::map(),
@@ -434,12 +435,24 @@ fn mod_actions_bind_the_issuing_seat_and_survive_snapshot_and_replay() {
             setup.clone(),
         )
         .unwrap();
+        game.set_mod_options(
+            ModOptions::new(vec![Entry {
+                mod_id: "radio".into(),
+                key: "reward".into(),
+                value: Value::Int(reward),
+            }])
+            .unwrap(),
+        )
+        .unwrap();
         assert!(game.validate_action_scripts().is_err());
         game.install_room_scripts(None, &scripts).unwrap();
         game
     };
-    let opening = make();
+    let opening = make(15);
+    let other = make(16);
     let info = StartInfo::for_game("test-build", &opening, "duel", params(), Some([7; 32]));
+    let wrong = StartInfo::for_game("test-build", &other, "duel", params(), Some([7; 32]));
+    assert!(info.mismatch(&wrong).is_some());
     let a = HouseId(info.slots[0].house);
     let b = HouseId(info.slots[1].house);
     let mut h = Harness::new(
@@ -447,7 +460,7 @@ fn mod_actions_bind_the_issuing_seat_and_survive_snapshot_and_replay() {
         Config::new(TICK_MS),
         37,
         bad_link(&mut SplitMix::new(37)),
-        make,
+        || make(15),
     );
     let relay = mod_actions::order(0, None, ModTarget::None);
     let scan = mod_actions::order(1, None, ModTarget::Cell(fixture::at(0, 0)));
@@ -485,6 +498,7 @@ fn mod_actions_bind_the_issuing_seat_and_survive_snapshot_and_replay() {
         }
         let (save, hash) = game.save_and_state_hash();
         assert!(save == game.save());
+        assert!(other.restore_snapshot(&save).is_err());
         assert_eq!(opening.restore_snapshot(&save).unwrap().state_hash(), hash);
         let played = Game::run_replay_with_scripts(
             &replay,

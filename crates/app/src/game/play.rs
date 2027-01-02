@@ -31,6 +31,15 @@ use crate::mapview::credits::{CreditCounter, Tick};
 use crate::mapview::live::guarded;
 use crate::mapview::sidebar::{self, Action};
 
+/// Keep generated line numbers in the saved fault only. Both the checker and
+/// the status display use the original location when the program is linked.
+pub(super) fn fault_text(fault: impl std::fmt::Display, location: Option<&str>) -> String {
+    match location {
+        Some(location) => format!("Lua runtime error at {location}"),
+        None => fault.to_string(),
+    }
+}
+
 /// How long a status line stays, in units of the presentation clock.
 // spec: S-0213 claim 25 (each line expires 480 units of the 16 ms clock after it was added)
 pub const MESSAGE_CLOCKS: i64 = 480;
@@ -622,6 +631,7 @@ impl Play {
         }
         if let Some((house, reason)) = fault {
             self.reported_lua.push(house);
+            let reason = fault_text(reason, self.game.lua_fault_location(house).as_deref());
             let message = format!(
                 "Lua AI stopped for player {}: {reason}",
                 usize::from(house.0) + 1
@@ -695,7 +705,9 @@ impl Play {
     fn gameplay_fault(&mut self, i: usize, tick: i32, reason: glasnost_ai::gameplay::Fault) {
         use glasnost_ai::gameplay::{Fault, VmFault};
 
-        let full = format!("Gameplay script {i} stopped at tick {tick}: {reason}");
+        let location = self.game.gameplay_fault_location(i);
+        let text = fault_text(reason, location.as_deref());
+        let full = format!("Gameplay script {i} stopped at tick {tick}: {text}");
         log::warn!("{full}");
         let Some(font) = self.status_font.as_ref() else {
             return;
@@ -709,7 +721,7 @@ impl Play {
         };
         if let Some((name, local)) = self.script_sources.get(i - 1) {
             let source = format!("Script {i} / {name} #{local}");
-            let message = format!("{source} stopped at tick {tick}: {reason}");
+            let message = format!("{source} stopped at tick {tick}: {text}");
             if fits(&message) {
                 self.status_text(&message, false);
                 return;
@@ -725,7 +737,9 @@ impl Play {
             return;
         }
         let detail = match reason {
-            Fault::Vm(VmFault::Runtime(Some(line))) => format!("line {line}"),
+            Fault::Vm(VmFault::Runtime(Some(line))) => {
+                location.clone().unwrap_or_else(|| format!("line {line}"))
+            }
             Fault::Vm(VmFault::Runtime(None)) => "Lua error".into(),
             Fault::Vm(VmFault::Fuel) => "instruction limit".into(),
             Fault::Vm(VmFault::Memory) => "VM memory limit".into(),
@@ -741,6 +755,10 @@ impl Play {
         if fits(&brief) {
             self.say(brief);
         } else {
+            if let Some(location) = location {
+                self.pending_sources
+                    .push_back(format!("Script {i} / {location}").encode_utf16().collect());
+            }
             self.say(format!("Script {i} stopped (tick {tick})"));
         }
     }

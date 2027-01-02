@@ -2,6 +2,7 @@ use super::*;
 use crate::field::{Field, Material};
 use glasnost_map::CellXY;
 use glasnost_sim::econ::resource::TOP_STAGE;
+use glasnost_sim::mod_options::{Entry, Value};
 
 fn recipe() -> Recipe {
     Recipe {
@@ -11,6 +12,112 @@ fn recipe() -> Recipe {
         size: 80,
         theater: Theater::Temperate,
     }
+}
+
+fn match_options() -> ModOptions {
+    ModOptions::new(vec![
+        Entry {
+            mod_id: "companion".into(),
+            key: "surface".into(),
+            value: Value::Enum("sand".into()),
+        },
+        Entry {
+            mod_id: "mode".into(),
+            key: "offset".into(),
+            value: Value::Int(-3),
+        },
+        Entry {
+            mod_id: "mode".into(),
+            key: "paint".into(),
+            value: Value::Bool(true),
+        },
+    ])
+    .unwrap()
+}
+
+#[test]
+fn match_options_drive_reproducible_maps_in_both_apis() {
+    let r = recipe();
+    let p = palette(r.theater);
+    for version in [VERSION, MAX_VERSION] {
+        let source = format!(
+            r#"
+            map.require_version({version})
+            local o = map.options
+            if o ~= map.options or o.paint ~= true or o.offset >= 0 or o.surface ~= "sand"
+                or o.missing ~= nil or o.companion ~= nil or map.version ~= {version}
+                or rawset or getmetatable or setmetatable or debug
+                or guard_options_field or reject_option_write then missing() end
+            map.scratch = o.surface
+            map.log(o.offset)
+            map.log(map.rand(1, 1000))
+            map.start(-20, 0)
+            map.start(20, 0)
+            if o.paint then map.cell(o.offset, 0, map.scratch) end
+            "#
+        );
+        let mut options = match_options();
+        let first = generate_with_options(r, &source, &p, &options).unwrap();
+        assert_eq!(
+            first,
+            generate_with_options(r, &source, &p, &options).unwrap()
+        );
+        assert_eq!(first.1[0], "-3");
+        options.set("mode", "offset", Value::Int(-6)).unwrap();
+        let changed = generate_with_options(r, &source, &p, &options).unwrap();
+        assert!(first.0 != changed.0);
+        assert_eq!(changed.1[0], "-6");
+        assert_eq!(first.1[1], changed.1[1]);
+    }
+}
+
+#[test]
+fn map_option_writes_discard_a_complete_drawing() {
+    let r = recipe();
+    let p = palette(r.theater);
+    let options = match_options();
+    for version in [VERSION, MAX_VERSION] {
+        for action in [
+            "o.surface = 'rough'",
+            "o.paint = nil",
+            "o.extra = false",
+            "map.options = {}",
+            "local m = map; m['opt' .. 'ions'] = nil",
+        ] {
+            let source = format!(
+                "map.require_version({version})
+                 map.start(-20, 0)
+                 map.start(20, 0)
+                 local o = map.options
+                 {action}"
+            );
+            let err = generate_with_options(r, &source, &p, &options).unwrap_err();
+            assert!(err.contains("options are read-only"), "{action}: {err}");
+        }
+    }
+}
+
+#[test]
+fn empty_options_preserve_map_bytes_and_leave_map_options_available_to_scripts() {
+    let r = recipe();
+    let p = palette(r.theater);
+    let plain =
+        "map.require_version(1) map.start(-20, 0) map.start(20, 0) map.log(map.rand(1, 1000))";
+    let legacy = format!(
+        "if map.options ~= nil then missing() end
+         map.options = {{ custom = true }}
+         if not map.options.custom then missing() end
+         {plain}"
+    );
+    let expected = generate_with_logs(r, plain, &p).unwrap();
+    assert_eq!(
+        generate_with_options(r, &legacy, &p, &ModOptions::default()).unwrap(),
+        expected
+    );
+    assert_eq!(
+        generate_with_options(r, plain, &p, &match_options()).unwrap(),
+        expected
+    );
 }
 
 fn palette(theater: Theater) -> Palette {
@@ -945,4 +1052,196 @@ fn map_log_is_bounded_sanitized_and_never_changes_map_bytes_or_op_budget() {
         logs.iter()
             .all(|l| l.bytes().all(|b| (0x20..=0x7E).contains(&b)))
     );
+}
+
+fn linked_generator(entry: &str, module: &str) -> glasnost_lua::Linked {
+    use glasnost_lua::{LinkPlan, Module, Unit};
+    use std::collections::BTreeMap;
+
+    LinkPlan::new(
+        &Unit::parse(entry).unwrap(),
+        &[Module {
+            name: "atlas:layout",
+            unit: &Unit::parse(module).unwrap(),
+            bindings: &BTreeMap::new(),
+        }],
+        &BTreeMap::from([("layout".into(), 0)]),
+    )
+    .unwrap()
+    .compile(b"=generator")
+    .unwrap()
+}
+
+#[test]
+fn linked_generator_draws_and_logs_once_per_fresh_sample() {
+    let r = recipe();
+    let p = palette(r.theater);
+    let linked = linked_generator(
+        "map.log('entry') map.require_version(2)
+         local place = require('layout')
+         if place ~= require('layout') then missing() end
+         place(20)",
+        "map.log('module') map.start(-20, 0)
+         return function(x) map.start(x, 0) end",
+    );
+    let expected = generate(
+        r,
+        "map.require_version(2) map.start(-20, 0) map.start(20, 0)",
+        &p,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let GeneratedMap { bytes, logs, .. } =
+            generate_linked_with_metadata(r, &linked, &p).unwrap();
+        assert_eq!(logs, ["entry", "module"]);
+        assert_eq!(bytes, expected);
+    }
+    assert!(generate_linked_with_metadata(r, &linked, &palette(Theater::Snow)).is_err());
+    assert!(generate_linked_with_metadata(Recipe { players: 1, ..r }, &linked, &p).is_err());
+}
+
+#[test]
+fn linked_generator_shares_drawing_and_vm_quotas_and_maps_faults() {
+    let r = recipe();
+    let p = palette(r.theater);
+    let work = "local i = 0 while i < 1100000 do i = i + 1 end";
+    let paint = "for i in range(1, 16384) do map.cell(1, 1, 'clear') end";
+    for (before, module, after, why) in [
+        (
+            "",
+            "map.start(0, 0)",
+            "map.require_version(1)",
+            "begin with",
+        ),
+        (
+            "map.require_version(1)",
+            "map.elevate(0, 0, 1, 1)",
+            "",
+            "require_version(2)",
+        ),
+        (
+            "map.require_version(1)",
+            "map.biome('island')",
+            "",
+            "not allowed in packaged mod generators",
+        ),
+        ("map.require_version(1)", paint, paint, "32768"),
+        (work, work, "", "instruction limit"),
+        (
+            "",
+            "local t = {} while true do t[#t+1] = {} end",
+            "",
+            "memory",
+        ),
+        ("", "\r\nlocal x = 1\rmissing(x)", "", "atlas:layout line 3"),
+        ("", "return 1", "missing()", "entry line 3"),
+    ] {
+        let linked = linked_generator(&format!("{before}\nrequire('layout')\n{after}"), module);
+        let err = generate_linked_with_metadata(r, &linked, &p).unwrap_err();
+        assert!(err.contains(why), "{err}, expected {why}");
+    }
+}
+
+#[test]
+fn preview_roles_preserve_unclassified_pixels_and_partial_coverage() {
+    // spec: S-0009 claim 24. Sidecar sampling follows the encoded RGB rows.
+    let r = recipe();
+    let source = r#"
+        map.require_version(1)
+        map.rect(-3, -3, 3, 3, "ore")
+        map.start(-20, 0)
+        map.start(20, 0)
+    "#;
+    let generated = generate_with_metadata(r, source, &palette(r.theater), true).unwrap();
+    let doc = glasnost_ini::Document::parse(&generated.bytes, Default::default(), &mut Vec::new());
+    let preview = glasnost_convert::map::list_facts(&doc, Default::default())
+        .preview
+        .unwrap()
+        .decode();
+    let mut rgb = preview.rgb.clone();
+    generated.preview_roles.remap(&mut rgb, |_| None);
+    assert!(rgb == preview.rgb);
+    generated.preview_roles.remap(&mut rgb, |role| {
+        (role == PreviewRole::Clear).then_some([12, 24, 36])
+    });
+    let n = r.size as usize;
+    let at = |x: usize| (n + x) * preview.width as usize + 2 * (n + x);
+    let before = preview.rgb.as_chunks::<3>().0;
+    let after = rgb.as_chunks::<3>().0;
+    let ore = before[at(0)];
+    assert_eq!(after[at(0)], ore);
+    assert_eq!(after[at(10)], [12, 24, 36]);
+    assert_eq!(
+        after[at(3)],
+        [0, 1, 2].map(|i| ((3 * u16::from(ore[i]) + [12, 24, 36][i]) / 4) as u8)
+    );
+    assert_eq!(before[0], after[0]);
+}
+
+#[test]
+fn biome_slug_validation_and_map_biome_provenance() {
+    assert_eq!(BiomeSlug::parse("volcanic").unwrap().as_str(), "volcanic");
+    assert_eq!(
+        BiomeSlug::parse("0_ash-ridge.v2").unwrap().as_str(),
+        "0_ash-ridge.v2"
+    );
+    assert!(BiomeSlug::parse(&"a".repeat(48)).is_ok());
+    for bad in [
+        "",
+        "Volcanic",
+        "-leading",
+        ".dot",
+        "_under",
+        "has space",
+        "bad/slash",
+        &"a".repeat(49),
+    ] {
+        assert!(BiomeSlug::parse(bad).is_err(), "expected invalid: {bad}");
+    }
+
+    let r = recipe();
+    let p = palette(r.theater);
+    let plain = r#"
+        map.require_version(1)
+        map.start(-20, 0)
+        map.start(20, 0)
+    "#;
+    let with_biome = r#"
+        map.require_version(1)
+        map.biome("first-biome")
+        map.start(-20, 0)
+        map.biome("second_biome.2")
+        map.start(20, 0)
+    "#;
+    let base = generate_with_metadata(r, plain, &p, true).unwrap();
+    assert_eq!(base.biome, None);
+
+    // Standalone script: last map.biome call wins and output .map bytes are bit-for-bit identical.
+    let styled = generate_with_metadata(r, with_biome, &p, true).unwrap();
+    assert_eq!(styled.bytes, base.bytes);
+    assert_eq!(
+        styled.biome.as_ref().map(BiomeSlug::as_str),
+        Some("second_biome.2")
+    );
+
+    // Packaged mod generator: map.biome() is rejected with guidance toward generator_bindings.
+    let err = generate_with_metadata(r, with_biome, &p, false).unwrap_err();
+    assert!(err.contains("generator_bindings"), "{err}");
+
+    // Invalid slug and non-string argument fail cleanly.
+    let bad_slug = r#"
+        map.require_version(1)
+        map.biome("Bad Slug!")
+        map.start(-20, 0)
+        map.start(20, 0)
+    "#;
+    assert!(generate_with_metadata(r, bad_slug, &p, true).is_err());
+
+    let bad_arg = r#"
+        map.require_version(1)
+        map.biome(42)
+        map.start(-20, 0)
+        map.start(20, 0)
+    "#;
+    assert!(generate_with_metadata(r, bad_arg, &p, true).is_err());
 }

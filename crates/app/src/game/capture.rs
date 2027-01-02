@@ -341,7 +341,7 @@ pub struct Bundle {
     pub rules_hash: String,
     /// The map's content hash.
     pub map_hash: String,
-    /// The setup's hash (`glasnost_net::start::setup_hash`).
+    /// The setup and mod options hash (`glasnost_net::start::replay_setup_hash`).
     pub setup_hash: String,
     /// Our own rules patch layers the game was played with (M8 step C7):
     /// whether *Pathing and other fixes* was on. They are in `rules_hash`
@@ -530,8 +530,8 @@ impl Ring {
         *self = next;
     }
 
-    /// Refresh the first snapshot when the client finishes choosing the
-    /// local strategy. Keep the session's configured speed and rules layers.
+    /// Refresh the first snapshot once options and scripts are bound.
+    /// Keep the session's configured speed and rules layers.
     pub(crate) fn refresh_start(&mut self, g: &Game) {
         debug_assert_eq!(glasnost_sim::tick::ticks_run(&g.world), 0);
         self.snapshots.clear();
@@ -629,7 +629,7 @@ impl Ring {
             build: build_id(),
             rules_hash: g.world.rules().hash.clone(),
             map_hash: replay.map.clone(),
-            setup_hash: glasnost_net::start::setup_hash(&replay.setup),
+            setup_hash: glasnost_net::start::replay_setup_hash(replay),
             layers: self.layers,
             network,
             snapshot_ticks_run: s.ticks_run,
@@ -655,6 +655,13 @@ pub fn save_report(
 ) -> (String, Option<Bundle>) {
     let Some(save) = save else {
         return ("This client cannot save a pathing report.".into(), None);
+    };
+    // Watching a room recording is offline, but its snapshot still has
+    // the original network setup and must load in that mode.
+    let network = if play.replaying {
+        play.game.replay().setup.skirmish.network
+    } else {
+        network
     };
     let Some(b) = play.capture.bundle(&play.game, network, look) else {
         return ("There is no pathing report to save yet.".into(), None);

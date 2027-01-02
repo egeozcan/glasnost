@@ -9,6 +9,20 @@ A Glasnost mod is one local ZIP. It can change just one thing, such as the compu
 3. Choose **Skirmish**. If the selection includes maps, the first is selected. If it has an opponent, the first computer starts on **Lua**. **Gameplay Lua** runs automatically in regular local matches, including Watch, with any opponent. Choose **Start game** or adjust the setup as usual.
 4. To play the original game again, return to **Mods → Turn all off → Apply**. Your list stays available. **Remove** forgets a ZIP in memory and leaves the file on your device.
 
+## Choose mod options
+
+Look for **Options** in the mod's contents. After **Apply**, open **Skirmish → Mod options**. The button appears only when an enabled mod supplies settings. Scroll through them in load order. Each label shows its mod ID and key so you can tell similar settings apart.
+
+* **Toggle** switches a setting on or off. **Previous** and **Next** cycle through named choices.
+* Use **−** and **+** to move one step within a range. On long ranges the **10x** buttons move ten steps at a time.
+* **Reset** restores that setting's default. Choose **Done** to return to setup. The choices apply to both play and Watch.
+
+Set options **before** generating a map. Changing one clears the local generated layout, even if the design ignores that setting. Preview again and choose **Use map**.
+
+Skirmish and the [host screen](../multiplayer.md#play-with-a-mod) share your local choices. The game remembers up to 32 recently edited packages by mod ID, manifest version and exact ZIP fingerprint. Changing the version or repacking with different bytes starts a separate set of defaults. Restoring an earlier ZIP can bring back its choices. Missing or invalid preferences use the defaults.
+
+When you host a new room with your own ZIPs, the game remembers your edits once the room confirms them. Joining a room, taking over as host, reconnecting or opening a save or replay leaves your preferences alone.
+
 ## Play Comic Boom
 
 The desktop and browser games include **Comic Boom**, switched off by default. Choose **Mods → Comic Boom → Enable → Apply**. When a vehicle you can see is destroyed, a pair of eyes blinks in the **BOOM!** above it. The animation lasts about a second. It leaves combat and sound unchanged.
@@ -19,7 +33,9 @@ The built-in offer uses no space in the list. Enabling it adds one ordinary ZIP.
 
 Try [Frost and Ember](../../site/mods/Frost-and-Ember.zip?raw=1) and the [Second Wind Ability add-on](../../site/mods/Second-Wind-Ability.zip?raw=1) together. Enable both and choose **Apply**. The result plays like standalone Second Wind. To try the same duel without the boost, switch the add-on from **On** to **Off** and apply again. Use either the standalone version or the pair. Enabling both copies of the ability shows a duplicate script notice. Both scripts still run. The manager compares the program source, event subscriptions and settings, so two scripts with the same filename can be different.
 
-The manager reads enabled ZIPs from top to bottom. **Up** loads a mod earlier. **Down** loads it later. **Auto-sort load order** (**Auto-sort** on narrow screens) reorders enabled mods to satisfy declared `requires` and `load_after` relations. The order also applies on desktop when you repeat `--mod` or `--mod-dir`.
+The manager reads enabled ZIPs from top to bottom. **Up** loads a mod earlier. **Down** loads it later. **Auto-sort load order** (**Auto-sort** on narrow screens) reorders enabled mods to satisfy declared `dependencies`, `requires` and `load_after` relations. The order also applies on desktop when you repeat `--mod` or `--mod-dir`.
+
+**Match presentation** loads shared mods first, then your enabled client-only cosmetics. Each group keeps its list order. Gameplay keeps the shared mods’ order. The manager’s override notices and `mod_tool check` use the exact list or argument order. If a cosmetic comes before a shared mod and both set the same display name, the shared mod wins in the checker and the cosmetic wins in the match. Both tools flag this order. Move client-only cosmetics to the end or choose **Auto-sort** to align the two.
 
 ```sh
 cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack \
@@ -29,9 +45,12 @@ cargo run --release -p glasnost-platform-native -- --game --game-dir free-pack \
 | Content | What takes effect |
 | --- | --- |
 | Rules | Apply each ZIP’s files in manifest order. Later patches win on the fields they set. A replacement discards all earlier rule layers. Put a patch after the mod that adds the IDs it uses. |
+| Mod options | All enabled settings appear in declaration order within each ZIP. If two use the same key, disable one of the conflicting mods before applying. |
 | Gameplay Lua | All enabled scripts run in order, each with its own memory. Numbers start at 1 across the list. The manager and the room offer show the numbers for each ZIP. |
 | Lua opponents (`ai` / `ais`) | Legacy `ai` uses the last enabled mod declaring it. `ais` registers up to 16 named Lua opponents across enabled mods, selectable per computer seat (last entry per title, ignoring ASCII case, wins). |
-| Art | Enabled art packs **layer per target** in load order with isolated per-ZIP file namespaces and shared pixel/triangle budgets. Later layers override matching targets while earlier non-overlapping targets stay active. Targets can refer to types from other mods. |
+| Art | Enabled art packs **layer per target** in load order with isolated per-ZIP file namespaces and shared pixel/triangle budgets. Later layers override matching targets while earlier non-overlapping targets stay active. Targets can refer to types from other mods. Animated glTF entries (`animations`) require a client-only cosmetic ZIP. |
+| VFX (`vfx`) | Client-only cosmetic `vfx.json` manifests layer in load order: later entries win per particle/beam/decal/status ID and per `(on, target)` hook; `tag_rules` combine across layers up to 64 rules. |
+| Tilesets (`tilesets`) | Client-only cosmetic `tilesets.json` manifests layer in load order: later biome redefinitions replace earlier ones with the same slug and move to the end of effective load order; `map_bindings` and `generator_bindings` override per normalized key. |
 | Strings | Custom `strings` files layer in load order across `labels`, `units` and `countries`; later entries win per key. |
 | Audio | Custom `audio` manifests layer in load order across `sounds`, `speech` and `music`; later entries win per ID/name. |
 | Effects / vehicle destruction | `effects` (per-target `destroyed` and named `anim` VFX hooks) and legacy `vehicle_destroyed` layer per `(on, target)`. The default `destroyed` slot (no `target`) is shared with `vehicle_destroyed`. |
@@ -54,7 +73,7 @@ Both the browser and desktop games can browse static JSON mod catalogs directly 
 1. Open **Mods → Catalog** (on very short screens, scroll to **Browse catalog** at the bottom of the Installed list).
 2. Type in the search box to filter by mod name, ID, author, summary, or tag (every space-separated word must match). Toggle **All / Compatible** to show only mods compatible with your currently mounted pack.
 3. Use **Switch**, **Add feed**, and **Remove** to manage up to 16 custom catalog feed URLs alongside the built-in curated feed (`site/mods/catalog.json` on the hosted site). Custom feed URLs and your active feed selection persist in settings.
-4. Choose **Download** on a mod card. The game fetches the ZIP over a direct connection, verifies its SHA-256 digest before unpacking or indexing it, and opens a dedicated verification and consent review screen showing the verified `mod.json` metadata, origin URL, `SHA-256: VERIFIED` digest, byte size, pack compatibility, declared capabilities (rules, art, audio, strings, effects, maps, gameplay Lua, Lua AIs, map generators), and dependencies. Nothing is ever auto-enabled: choose **Install and apply**, **Add disabled** (or stage into an open draft when you have unapplied mod changes), or **Decline**.
+4. Choose **Download** on a mod card. The game fetches the ZIP over a direct connection and verifies its SHA-256 digest before unpacking or indexing it. Review the verified `mod.json` metadata, origin URL, digest, byte size, pack compatibility, capabilities and dependencies. The review identifies animated models, VFX and tilesets alongside rules, mod options, art, audio, strings, effects, maps and Lua programs. It marks client-only packages that stay out of room offers and replay requirements. Choose **Install and apply**, **Add disabled** (or stage into an open draft when you have unapplied mod changes), or **Decline**. With a standalone Lua map, only client-only cosmetic packages can be added, even as disabled rows.
 
 ## Share a mod by URL
 
@@ -188,8 +207,11 @@ To use an individual component, keep just its line alongside `schema` and `name`
 | Field | What to include | Where to try it |
 | --- | --- | --- |
 | `id`, `version`, `author`, `description`, `target_game` | Optional metadata and base-game compatibility (`"any"`, `"free"` or `"yr"`). `id` is a lowercase slug (`1–48` chars) used for relations. | Shown in the Mod Manager and `mod_tool check` metadata. |
-| `requires`, `conflicts`, `load_after` | Optional arrays of up to 8 mod `id` slugs each declaring dependencies, incompatibilities or preferred order. | Checked on **Apply**; use **Auto-sort load order** to fix ordering. |
+| `modules`, `exports`, `dependencies`, `imports` | Optional [Lua modules and shared libraries](#lua-modules-and-shared-libraries). | Load providers before consumers. |
+| `client_only` | Optional boolean (default `false`). Marks a purely visual/audio client-only cosmetic package that never enters multiplayer offers, replay dependencies or simulation hashes. Cannot be combined with gameplay fields (`rules`, `ai`, `ais`, `scripts`, `options`, `generators`, `maps`, `modules`, `exports`, `dependencies`, `imports`). | Layers locally over any shared match or standalone `--lua-map` session. Required for animated glTF models in a ZIP. |
+| `requires`, `conflicts`, `load_after` | Optional arrays of up to 8 mod `id` slugs each declaring dependencies, incompatibilities or preferred order. | Checked on **Apply**; use **Auto-sort load order** to fix ordering. Shared gameplay `requires` cannot target a client-only cosmetic mod. |
 | `rules` | One or more [JSONC rules files](rules-files.md) in application order | Skirmish defaults, unit properties and production |
+| `options` | Up to 16 [toggles, stepped integers or named choices](mod-authoring.md#mod-options) per ZIP, 32 across enabled mods | **Mod options** in Skirmish and rooms sharing the ZIPs. Gameplay and generator scripts can read the choices. |
 | `scripts` | Up to four [gameplay Lua programs](../dev/lua-gameplay.md), for example `"scripts":[{"file":"koth.lua","api_version":2,"events":["start","building_captured"],"every":15,"units":true,"buildings":true,"houses":true,"override_victory":true}]` | Shared rooms, local regular skirmishes and Watch. Programs run in list order for all sides. |
 | `ai` | One [Lua opponent](../dev/lua-ai.md), such as `lookout.lua` | Choose **Lua** in Skirmish or **Mod Lua** in a shared room on any computer row. Each seat has private memory. |
 | `ais` | Named [Lua opponents](../dev/lua-ai.md) (`[{"name":"…","file":"…"}]`), up to 16 across enabled mods | Selectable by name per computer seat alongside legacy `ai`. |
@@ -198,6 +220,8 @@ To use an individual component, keep just its line alongside `schema` and `name`
 | `art` | [Art pack](../art-packs.md) with its manifest, models, images and sidecars directly in `glasnost-art/` | Layers per target across enabled mods. For builders alone, keep the first three entries of the example `pack.json` and include `beacon.obj` and `beacon.mtl`. |
 | `strings` | UTF-8 JSON file (`max 256 KiB`) with optional `labels`, `units` (bare or `kind:ID`) and `countries` maps | Presentation-only display names, tooltips and lobby country names, layered in load order. |
 | `audio` | UTF-8 JSON file (`max 128 KiB`) with optional `sounds`, `speech` and `music` entries referencing WAV/AUD files in the ZIP | Custom SFX, unit voices, EVA speech and music tracks, layered in load order. |
+| `vfx` | UTF-8 JSON file (`max 256 KiB`, `schema: 1`) with custom particles, beams, decals, status shaders, tag rules and event hooks. **Client-only cosmetic packages only** (forbids gameplay fields). | Presentation-only combat, trail, ground decal and unit status visuals layered locally. |
+| `tilesets` | UTF-8 JSON file (`max 256 KiB`, `schema: 1`) with custom biomes, terrain layers, props, ambiance and map/generator biome bindings. **Client-only cosmetic packages only** (forbids gameplay fields). | Presentation-only terrain reskins, fog/lighting ambiance and map/generator biome selection layered locally. |
 | `effects` | Array of presentation-only PNG sprite-sheet VFX hooks (`on`: `"destroyed"` or `"anim"`, `target`, `file`, `columns`, `rows`, optional `offset` and `scale`) | Per-target unit/building destruction and named animation VFX hooks, layered per `(on, target)`. |
 | `vehicle_destroyed` | Legacy PNG sprite sheet and its grid, as in [Comic Boom](../../crates/app/examples/comic_boom/content/mod.json) | Shares the default `"destroyed"` slot (no `target`) for any visible vehicle destruction. |
 
@@ -219,9 +243,112 @@ An invalid declaration or missing primary file stops the load. A missing sidecar
 
 **Scripts** compile at selection. They run in the existing integer Lua hosts with instruction and memory limits and no file or network access. A generator runs once per preview and can request 2–8 starts. An invalid recipe leaves the generator open to adjust the inputs or change design. A runtime fault in an opponent disables the affected seat’s program. A gameplay script runs once per matching event batch. Its `events` can include `start`, `entered`, `captured`, `damaged` and `destroyed`. A positive `every` adds a timer. Supply an interval or at least one event. Use `units: true` for a roster. A faulty batch is discarded and that script stops for the match. A fault identifies its global script number. With multiple mods the game also shows its mod name and position inside that manifest. Deathmatch uses its own tactics. Only selected or explicitly accepted ZIPs supply package scripts. Maps, replays and snapshots cannot supply code.
 
-**Multiplayer** checks the ordered rule inputs in the room and the resolved rules, setup and map at game start. A shared room also checks the exact ZIPs in order and any generated map, plus the active Lua programs and settings. Everyone loads the same packaged art. In an unshared room, players provide compatible local rules and installed maps. Local artwork can differ and Lua seats use the bundled strategy. Gameplay scripts stay off in unshared rooms, Deathmatch and the viewer. For saves and replays, keep the exact game, rules, map and Lua sources used for that match.
+**Client-only cosmetic packages (`client_only`, `vfx`, `tilesets`, animated glTF)** enforce a strict gameplay-exclusion rule: declaring `"client_only": true`, `"vfx"`, or `"tilesets"` forbids `rules`, `ai`, `ais`, `scripts`, `options`, `generators`, `maps`, `modules`, `exports`, `dependencies`, and `imports` in the same `mod.json`. A client-only ZIP cannot satisfy a library dependency. Client-only ZIPs **never** enter multiplayer room offers, room transfers, replay dependencies, saved-room requirements, or simulation/layout hashes; they apply locally for presentation only, and adding or removing them leaves shared base ZIP digests bit-for-bit identical. To ship gameplay alongside client-only visuals or animated glTF models from one source directory, put the visuals under `<dir>/visuals/` and use [`mod_tool pack --split-cosmetics`](mod-authoring.md#split-cosmetics-for-multiplayer).
 
-**Desktop startup** requires `--game --game-dir DIR` with one `--mod FILE.zip` per archive or `--mod-dir DIR` per unpacked mod folder (repeatable and mixable in load order). Unpacked folders pack in memory and expose one-click **Reload** in the Mod Manager on desktop. An unreadable, malformed, duplicate or over-budget input stops startup and identifies the argument by its position. If the inputs are valid but the combination cannot be played, the manager opens with the proposed order. Edit it or cancel to use the base game. Pick your map in Skirmish. Combining `--mod`/`--mod-dir` with `--map`, the viewer, benchmarks, `--check-rules`, `--export-rules` or standalone `--rules`, `--lua-ai` or `--lua-map` is unsupported. Start without standalone rules or scripts to use **Mods**. On Linux the chooser uses the desktop file portal.
+**Multiplayer** checks the ordered rule inputs in the room and the resolved rules, setup and map at game start. A shared room also checks the exact shared-eligible ZIPs in order and any generated map, plus the active Lua programs and settings. Client-only cosmetic ZIPs stay local and never appear in the room offer; if all enabled mods are client-only cosmetics and no generated layout is selected, hosting opens an ordinary unshared room with no offer. Everyone loads the same shared packaged art, while each peer can layer their own local client-only cosmetic sidecars on top. In an unshared room, players provide compatible local rules and installed maps. Local artwork can differ and Lua seats use the bundled strategy. Gameplay scripts stay off in unshared rooms, Deathmatch and the viewer. For saves and replays, keep the exact game, rules, map and Lua sources used for that match.
+
+**Desktop startup** requires `--game --game-dir DIR` with one `--mod FILE.zip` per archive or `--mod-dir DIR` per unpacked mod folder (repeatable and mixable in load order). Unpacked folders pack in memory and expose one-click **Reload** in the Mod Manager on desktop. An unreadable, malformed, duplicate or over-budget input stops startup and identifies the argument by its position. If the inputs are valid but the combination cannot be played, the manager opens with the proposed order. Edit it or cancel to use the base game. Pick your map in Skirmish. Combining `--mod`/`--mod-dir` with `--map`, the viewer, benchmarks, `--check-rules`, `--export-rules` or standalone `--rules` or `--lua-ai` is unsupported. Combining `--lua-map` with `--mod`/`--mod-dir` is **allowed only when every loaded package is a client-only cosmetic package** (with no gameplay rules, match options, AI, maps, generators or scripts), which lets local Lua map scripts preview and play directly with custom tilesets and VFX. Start without standalone rules or scripts to use **Mods**. On Linux the chooser uses the desktop file portal.
+
+### Custom VFX (`vfx.json`)
+
+Reference a strict UTF-8 JSON file (`schema: 1`, max 256 KiB, no duplicate keys or unknown fields, at least one non-empty section) via `"vfx": "vfx.json"` in a client-only cosmetic `mod.json`. Image paths accept `.png`, `.webp`, `.jpg` or `.jpeg` up to `2048 × 2048` physical pixels (`4 MiB` at `scale: 1`, `8 MiB` at `scale: 2..=4`). Pre-decode pixel budgets cap VFX images at **4M pixels (16 MiB RGBA) active** across enabled mods and **16M pixels (64 MiB RGBA) in the local library**.
+
+* **`particles`** (map of slug IDs, max 64 per mod and combined): `lifetime_ms` (`[min, max]` in `50..=10000`, required), `count` (`1..=64`, default `8`), `speed` (`[min, max]` in `0.0..=500.0` leptons/s, default `[20.0, 60.0]`), `spread_deg` (`0.0..=360.0`, default `360.0`), `gravity` (`-500.0..=500.0` leptons/s² along −Z, default `0.0`), `drag` (`0.0..=10.0` 1/s, default `0.0`), `z_offset` (`-512..=512` leptons, default `0`), `size` (`1..=6` logical px, default `2`), `color_start` (RGBA, default `[255,255,255,255]`), `color_end` (RGBA, default `[255,255,255,0]`), `blend` (`"alpha"` or `"additive"`, default `"alpha"`), `trail_interval_ms` (`32..=2000`, default `100`), and optional `sprite` (`{ file, columns: 1..=16, rows: 1..=16 (<= 64 cells), scale: 1..=4 (default 1), fps: 1.0..=60.0 (default 15.0), loop_frames: bool (default false), offset: [-512..=512; 2] (default [0,0]) }`; logical cell size `1..=512`).
+* **`beams`** (map of slug IDs, max 32): `duration_ms` (`50..=3000`, required), `color` (RGBA with `alpha > 0`, required), `width` (`1..=5` logical px, default `2`), optional `core_color` (RGBA), `blend` (`"additive"`, `"alpha"` or `"opaque"`, default `"additive"`), `arc_segments` (`1..=16`, default `1`), `arc_jitter` (`0..=24`, default `0`; must be `0` when `arc_segments == 1`), `fade` (default `true` for `"additive"`/`"alpha"`, `false` for `"opaque"`). `"opaque"` beams require `fade: false` and `alpha == 255` on both `color` and `core_color`.
+* **`decals`** (map of slug IDs, max 32): `file`, `columns` (`1..=16`), `rows` (`1..=16`, `columns * rows <= 64`), `lifetime_ms` (`0` or `250..=600000`), `scale` (`1..=4`, default `1`), `offset` (`[-512..=512; 2]`, default `[0,0]`), `frame_select` (`"random"` or `"sequence"`, default `"random"`), `fps` (`1.0..=30.0`, default `10.0`), `end_mode` (`"hold"` or `"loop"`, default `"hold"`), `fade_ms` (`0` when `lifetime_ms == 0`, else `0..=lifetime_ms`, default `0`), `blend` (`"alpha"` or `"additive"`, default `"alpha"`).
+* **`statuses`** (map of slug IDs, max 32): visual unit/building styles requiring at least one of `tint`, `translucency` (`1..=3`), or `overlay` (`{ file, columns: 1..=16, rows: 1..=16 (<= 64 cells), scale: 1..=4, offset: [-512..=512; 2], fps: 1.0..=30.0 (default 10.0) }`), plus optional `priority` (`-1000..=1000`, default `0`). `tint` takes `{ mode: "mix"|"additive"|"multiply"|"desaturate"|"rim"|"scanline", color: [r,g,b], intensity: 0.05..=1.0, pulse_min?: 0.0..=intensity, pulse_hz?: 0.0..=8.0 (default 0.0) }`. When multiple statuses are active, highest `priority` wins (ties break by lexical key). Use `overlay` for a status badge. It appears only on an eligible, drawn unit or building and keeps its colors even where the badge extends into shroud. Use `tint` for effects that follow the body's lighting.
+* **`tag_rules`** (array, max 64): `{ "tag": "<status_slug>", "when": { ... } }` combining all specified conditions by logical AND (at least one required): `unit_types` (`1..=16` unit/building IDs), `state` (built-in sim state: `"mind_controlled"`, `"phased"`, `"being_erased"`, `"deactivated"`, `"being_drained"`, `"smoking"`, `"shielded"`, `"iron_curtain"`, `"force_shield"`, `"cloaked"`, `"slowed"`, `"buffed"`, `"berserk"`, `"veteran"`, `"elite"`, `"damaged"`), `health_below_pct` (`1..=99`), `speed_below_pct` (`1..=199`), `speed_above_pct` (`101..=500`), `firepower_above_pct` (`101..=500`), `armour_above_pct` (`101..=500`).
+* **`hooks`** (array, max 128, unique `(on, target)` per manifest; each hook must specify at least one action):
+
+| `on` | `target` | Allowed actions & fields | Forbidden fields |
+| --- | --- | --- | --- |
+| `destroyed` | Optional unit/building ID (omit = default vehicle; exact > wildcard) | `particles` (`0..=4`), `decals` (`0..=2`) | `beams`, `anchor`, `apply_status`, `health_below_pct`, `delay_ms` |
+| `anim` | Required animation name | `particles` (`0..=4`), `decals` (`0..=2`), `delay_ms` (`0..=10000`, default `0`) | `beams`, `anchor`, `apply_status`, `health_below_pct` |
+| `weapon` | Required weapon ID | `particles` (`0..=4`), `beams` (`0..=2`), `decals` (`0..=2`), `anchor` (`"muzzle"`\|`"target"`, default `"muzzle"`), `apply_status` | `health_below_pct`, `delay_ms` |
+| `warhead` | Required warhead ID | `particles` (`0..=4`), `decals` (`0..=2`), `apply_status` | `beams`, `anchor`, `health_below_pct`, `delay_ms` |
+| `detonation` | **Forbidden** (anonymous detonations) | `particles` (`0..=4`), `decals` (`0..=2`) | `target`, `beams`, `anchor`, `apply_status`, `health_below_pct`, `delay_ms` |
+| `move_trail` | Optional unit ID (exact > wildcard) | `particles` (**1..=4**) | `beams`, `decals`, `anchor`, `apply_status`, `health_below_pct`, `delay_ms` |
+| `damaged_trail` | Optional unit/building ID (exact > wildcard) | `particles` (**1..=4**), `health_below_pct` (`1..=99`, default `50`) | `beams`, `decals`, `anchor`, `apply_status`, `delay_ms` |
+
+Set `lifetime_ms` to `0` to disable decal expiry by age. Losing sight of the anchor or permission to see it permanently removes the decal, even for a fixed ground mark. Ring-buffer eviction and presentation resets also remove decals. Moving the camera away keeps them.
+
+`move_trail` counts time only while a visible unit moves horizontally between consecutive ticks, including hover and jumpjet movement. Stopping, losing sight or moving more than 512 leptons in one tick resets the interval. The first sighting after a gap establishes a new starting position. `damaged_trail` can emit even while stationary.
+
+`apply_status` takes `{ "tag": "<status_slug>", "target": "victim" | "attacker" | "self", "duration_ms": 100..=60000 }` and applies only to living units the viewer is authorized to see. Each unit can have up to eight timed tags at once.
+
+- On a `weapon` hook, `victim` selects the targeted unit. A shot at a cell has no victim. Both `self` and `attacker` select the firer, even for a shot at a cell.
+- On a `warhead` hook, `self` and `victim` select the unit hit. Use `attacker` to tag the source of the hit when known. A killed unit cannot receive a tag.
+
+**`VfxQuality` runtime budgets** (`vfx_quality=high|medium|low` in settings; default `high` on desktop, `medium` on wasm32):
+
+| Tier | Particles | Beams | Decals | Spawns/tick | Spot budget (acc / test) | Sprite draws | Sampled / screen px | Delayed | Trails | Tags | Count scale |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `high` | 1,024 | 128 | 256 | 128 | 8,192 / 16,384 | 128 | 2M / 4M | 256 | 512 | 512 | 1.0 |
+| `medium` | 512 | 64 | 128 | 64 | 4,096 / 8,192 | 64 | 1M / 2M | 128 | 256 | 384 | 0.75 |
+| `low` | 128 | 24 | 48 | 24 | 1,536 / 3,072 | 24 | 384K / 1M | 64 | 128 | 256 | 0.5 |
+
+### Custom terrain tilesets & biomes (`tilesets.json`)
+
+Reference a strict UTF-8 JSON file (`schema: 1`, max 256 KiB, no duplicate keys or unknown fields) via `"tilesets": "tilesets.json"` in a client-only cosmetic `mod.json`. Image paths accept `.png`, `.webp`, `.jpg` or `.jpeg` up to `2048 × 2048` physical pixels (`4 MiB` at `scale: 1`, `8 MiB` at `scale: 2..=4`). Pre-decode pixel budgets cap tileset textures at **8M pixels (32 MiB RGBA) active** across enabled mods and **32M pixels (128 MiB RGBA) in the local library**.
+
+* **`biomes`** (array of `1..=16` biomes, unique slug IDs):
+  * `id` (lowercase slug, 1–48 chars) and `name` (display label, 1–24 chars).
+  * Optional `base_theater` and `auto_apply_theaters` (theater IDs: `temperate`, `snow`, `urban`, `desert`, `newurban`, `lunar`).
+  * Optional `terrain` map keyed by role: `clear`, `rough`, `sand`, `green`, `road`, `water`, `shore`, `cliff`, `ramp`, `bridge`. Each layer specifies `file`, `mode` (`"seamless"` with `tile_cells: 1..=4`, default `1`, forbidding `columns`/`rows`; or `"sheet"` with required `columns`/`rows: 1..=16`, `columns * rows <= 64`, forbidding `tile_cells`), optional `scale` (`1..=4`, default `1`), `emissive` (`0.0..=1.0`, default `0.0`), `shore_blend` (`0.0..=1.0`, default `0.5`), and `face_shade` (`0.2..=1.0`, default `0.7`).
+  * Optional `props` object with `default_tree`, `default_prop`, and `by_id` (up to 64 terrain-object type IDs). Each prop spec takes `{ file, scale: 1..=4 (default 1), columns: 1..=16 (default 1), rows: 1..=16 (default 1, <= 64 cells), offset: [-512..=512; 2] (default [0,0]), shadow: bool (default true) }`, with cell size `<= 512 × 512` physical / `<= 256 × 256` logical pixels.
+  * Optional `ambiance` object: `ambient_tint` (`[f32; 3]` in `0.2..=2.0`, default `[1,1,1]`), `ambient_level` (`0.2..=2.0`, default `1.0`), `ground_tint` (`[f32; 3]` in `0.2..=2.0`, default `[1,1,1]`), `fog_color` (`[u8; 3]`, default `[0,0,0]`), `fog_strength` (`0.0..=0.8`, default `0.0`), `palette_saturation` (`0.0..=2.0`, default `1.0`), and `minimap_colors` (map of terrain role to `[r,g,b]`).
+* **`map_bindings`** (optional map, max 128 entries): case-insensitive `map_label` or `map_id` (`map-<16 hex>`) mapped to a biome `id` declared in the same manifest.
+* **`generator_bindings`** (optional map, max 64 entries): case-insensitive generator design name (matches `<name>` and `Mod <name>`) mapped to a biome `id` declared in the same manifest.
+
+**Deterministic 5-step biome precedence** (zero effect on `.map` bytes, `map_id`, or simulation hashes):
+1. Explicit `selected_biome` (generator UI manual selection > standalone Lua `map.biome(slug)` > `tilesets.json` `generator_bindings[design_name]`). If no active tileset provides the slug, the match uses the stock theater and names the missing biome at startup. If the game font is unavailable, the warning appears when you return to the menu.
+2. `map_bindings` exact match on normalized `map_label` (skipped for fingerprint-only replays or ambiguous installed/packaged label collisions).
+3. `map_bindings` exact match on `map_id` content hash (skipped on ambiguous installed/packaged label collisions).
+4. `auto_apply_theaters` scanning deduplicated biome load order (last matching active biome wins).
+5. Stock theater.
+
+## Lua modules and shared libraries
+
+To split a script inside one ZIP, add `"modules":[{"name":"math.step","file":"lib/step.lua"}]` to its manifest. Put `return function(n) return n + 1 end` in `lib/step.lua`. Any packaged AI, gameplay script, generator or module in that ZIP can now call `local step = require("math.step")` and use `step(4)`. The name is a declaration, so the game never searches folders or guesses filenames.
+
+To share that helper between ZIPs, package a library first. This example also offers a rules patch and a two-frame PNG sheet. Supply your own evenly divisible horizontal sheet in `flash.png` and a normal [rules file](rules-files.md) in `start.jsonc`. Omit the corresponding entries in both manifests if you only need Lua.
+
+```json
+{
+  "schema": 1, "id": "steps", "name": "Steps", "version": "1.0",
+  "modules": [{"name": "math.step", "file": "lib/step.lua"}],
+  "exports": {
+    "modules": ["math.step"],
+    "rules": [{"name": "start", "file": "start.jsonc"}],
+    "assets": [{"name": "fx.flash", "file": "flash.png", "columns": 2, "rows": 1}]
+  }
+}
+```
+
+A second ZIP can use those exports. Put `local step = require("shared.step")` and `memory.count = step(memory.count or 0)` on separate lines in `round.lua`.
+
+```json
+{
+  "schema": 1, "name": "Rounds",
+  "dependencies": [{"id": "steps", "version": "1.0"}],
+  "imports": {
+    "modules": [{"from": "steps", "name": "math.step", "as": "shared.step"}],
+    "rules": [{"from": "steps", "name": "start"}],
+    "assets": [{"from": "steps", "name": "fx.flash", "on": "destroyed"}]
+  },
+  "scripts": [{"file": "round.lua", "every": 30}]
+}
+```
+
+Enable **Steps** before **Rounds**. Each library needs an explicit `id`. Each direct dependency pins its exact manifest `version`, its entire ZIP's `sha256` (64 lowercase hex digits), or both. Both must match when present. Repacking can change the digest. A dependency can have dependencies of its own. Enable every provider in order and choose a compatible base game. **Auto-sort** fixes order. It cannot supply missing ZIPs, resolve cycles or choose a replacement. Catalog installs never fetch dependencies automatically. A shared room includes all enabled shared ZIPs in order and binds their exact bytes to the match, including libraries with no Lua entry points.
+
+* Use at most 8 direct dependencies. Keep each `modules`, `rules` or `assets` list in the library declarations to 32 entries. Give each logical name or alias 1–64 lowercase ASCII letters, digits, underscores and separating dots. Start each segment with a letter or underscore. Omit the `.lua` suffix. Use a separate declared file for each role.
+* Modules are private by default. Import public names from direct dependencies only. Each alias must be unique and separate from local names. A library helper retains access to its own private helpers and imports. Neither `requires` nor `load_after` grants access to exports. Use `dependencies` alone for a required library.
+* Exports alone have no effect. Imported templates apply in list order immediately before the consumer's own rules. Imported PNG grids use the normal effect limits and `on` and `target` fields at the consumer's position. Bind each trigger once per consumer, including local effects. Later mods can override it. In matches, local cosmetics can override a shared binding if they fit within the remaining effect budget. Each binding uses a slot even when several triggers share one sheet.
+* Declaring local or imported Lua modules reserves `require` in all Lua files in that package. Use only a direct call with one plain single- or double-quoted name in parentheses. Dynamic names, escapes in names, shadowing, private cross-package access and cycles fail validation, even in unused code. Avoid identifiers beginning with `__glasnost_` in linked code. Standalone Lua files have no loader.
+* The first call runs the module in the entry's VM and caches its first return value, including `false` or `nil`. Aliases of the same module share the same object. Each AI decision, gameplay batch or generator run starts fresh. Store persistent script state in permitted `memory` values. Modules share the caller's capabilities, fuel, heap and request limits.
+* Each UTF-8 source can use 64 KiB and up to 1,024 import sites. An entry including its reachable code can use 32 distinct modules, 256 KiB of authored source and 320 KiB after linking. The whole linked program, including generated helpers, gets 16,384 instructions, 128 functions and a conservative limit of 2,048 identifier and quoted-string occurrences to bound constants. Authored nesting stays at 32 levels.
+* Module sources, including unused ones, can total 512 KiB per ZIP, 2 MiB enabled and 8 MiB installed. Linked compiler input counts repeated code once **per entry**, including overridden entries. The limit is 4 MiB per ZIP and per enabled set, with up to 16 MiB of locally linked input across installed ZIPs. Exported templates and sheets count against rules and image budgets even when unused. Each application also counts against the relevant rules or effect limits.
 
 ## Package limits
 
@@ -232,6 +359,8 @@ An invalid declaration or missing primary file stops the load. A missing sidecar
 * Each ZIP can declare one legacy `.lua` `ai` and/or named `ais`. Enabled mods together allow up to **16 named `ais`**, **4 `.lua` gameplay scripts**, **16 `.lua` generators** and **16 `.map` layouts** (count even maps, designs and AIs replaced by later entries). Each script is UTF-8 and at most 64 KiB. Up to **32 combined `effects`** (including legacy `vehicle_destroyed`) are allowed across enabled mods.
 * `strings`: max 256 KiB UTF-8 JSON per mod, 2,048 entries per mod / 4,096 combined (keys 1–96 ASCII bytes, values 1–256 UTF-8 bytes).
 * `audio`: max 128 KiB UTF-8 JSON per mod, 8 MiB per WAV/AUD file, 16 MiB decoded 16-bit PCM per clip, 128 `sounds` / 256 combined (1–8 files each), 64 `speech` / 128 combined, 16 `music` / 32 combined.
+* `vfx`: max 256 KiB UTF-8 JSON per mod, 64 particles, 32 beams, 32 decals, 32 statuses, 64 `tag_rules`, 128 `hooks` (per mod and combined); pre-decode pixel cap of **4M pixels (16 MiB RGBA) active** / **16M pixels (64 MiB RGBA) local library**.
+* `tilesets`: max 256 KiB UTF-8 JSON per mod, 16 biomes (per mod and combined), 64 `props.by_id` per biome, 128 `map_bindings`, 64 `generator_bindings`; pre-decode pixel cap of **8M pixels (32 MiB RGBA) active** / **32M pixels (128 MiB RGBA) local library**.
 * The [rules limits](rules-files.md) and [art limits](../art-packs.md) still apply. Each art manifest allows 1–256 entries and 128 KiB. Recognized art files count toward the 32 MiB input budget with a maximum of 8 MiB each.
 
 ### Extra skirmish maps

@@ -15,9 +15,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::load::{self, LoadError};
+use crate::mod_options::ModOptions;
 use crate::orders::{self, Order};
 use crate::rules::{Kind, SimRules};
 use crate::world::{GameSetup, House, HouseId, World};
+
+mod replay_codec;
+pub use replay_codec::accepted_replay_version;
 
 /// Format version of saves and replays.
 // nocite: version number of our own save format
@@ -368,11 +372,11 @@ fn holds_together(w: &World, rules: &SimRules) -> Result<(), String> {
 
 /// A replay: the rules hash, the game setup and every order with the tick
 /// in which it was issued. The map is named, not stored.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Replay {
-    /// Format version.
+    /// Format version, without binary extension flags.
     pub version: u32,
-    /// `sim_rules_hash` of the rules.
+    /// `sim_rules_hash`, extended by the Game driver for Lua and mod inputs.
     pub rules_hash: String,
     /// The map's name, for the reader.
     pub map: String,
@@ -383,6 +387,8 @@ pub struct Replay {
     pub orders: Vec<(i32, HouseId, Order)>,
     /// Number of ticks the replay runs.
     pub ticks: i32,
+    /// Canonical mod values fixed at match start, including declared defaults.
+    pub mod_options: ModOptions,
 }
 
 // spec: S-0213 claim 16c. A route can queue a point after the order
@@ -404,6 +410,7 @@ impl Replay {
             setup,
             orders: Vec::new(),
             ticks: 0,
+            mod_options: ModOptions::default(),
         }
     }
 
@@ -414,9 +421,10 @@ impl Replay {
 
     /// Reads a replay.
     pub fn from_bytes(b: &[u8]) -> Result<Self, SaveError> {
-        let r: Replay = postcard::from_bytes(b).map_err(|e| SaveError::Format(e.to_string()))?;
-        if r.version != FORMAT_VERSION {
-            return Err(SaveError::Format(format!("format version {}", r.version)));
+        let (r, tail) =
+            postcard::take_from_bytes(b).map_err(|e| SaveError::Format(e.to_string()))?;
+        if !tail.is_empty() {
+            return Err(SaveError::Format("unexpected data after replay".into()));
         }
         Ok(r)
     }
@@ -467,8 +475,9 @@ impl Replay {
         }
     }
 
-    /// Runs the replay from a new game, calling `each` with the world after
-    /// every tick.
+    /// Runs a simulation-only replay, calling `each` after every tick.
+    /// Replays with mod options require the Game driver to verify their
+    /// identity and supply their values to any gameplay programs.
     pub fn run(
         &self,
         rules: Arc<SimRules>,
@@ -476,6 +485,11 @@ impl Replay {
         catalogue: Arc<TileCatalogue>,
         each: impl FnMut(&World),
     ) -> Result<World, SaveError> {
+        if !self.mod_options.is_empty() {
+            return Err(SaveError::Format(
+                "replay with mod options requires the Game driver".into(),
+            ));
+        }
         if self.rules_hash != rules.hash {
             return Err(SaveError::RulesMismatch {
                 saved: self.rules_hash.clone(),

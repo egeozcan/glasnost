@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use base64::{Engine, engine::general_purpose::STANDARD_PAD_INDIFFERENT};
-use glam::Vec4;
+use glam::{Mat4, Vec3, Vec4};
 use image::{ImageFormat, RgbaImage};
 use serde::Deserialize;
 
@@ -70,6 +70,7 @@ pub(super) struct View {
     byte_offset: usize,
     byte_length: usize,
     byte_stride: Option<usize>,
+    pub target: Option<u32>,
     extensions: Option<serde::de::IgnoredAny>,
 }
 
@@ -145,6 +146,12 @@ pub(super) enum Usage {
     Colour,
     Uv,
     Indices,
+    Joints,
+    Weights,
+    ScalarFloat,
+    Vec3Float,
+    Vec4Float,
+    Mat4Float,
 }
 
 impl Arrays<'_> {
@@ -206,19 +213,40 @@ impl Arrays<'_> {
             return Err("sparse, empty or oversized accessor");
         }
         let (v, bytes) = self.view(a.buffer_view)?;
+        let non_vertex_buffer = matches!(
+            usage,
+            Usage::ScalarFloat | Usage::Vec3Float | Usage::Vec4Float | Usage::Mat4Float
+        );
+        if non_vertex_buffer && v.target.is_some() {
+            return Err("unexpected bufferView target");
+        }
         let components = match (a.shape.as_str(), &usage) {
-            ("VEC3", Usage::Colour | Usage::Position) => 3,
-            ("VEC4", Usage::Colour) => 4,
+            ("VEC3", Usage::Colour | Usage::Position | Usage::Vec3Float) => 3,
+            ("VEC4", Usage::Colour | Usage::Joints | Usage::Weights | Usage::Vec4Float) => 4,
             ("VEC2", Usage::Uv) => 2,
-            ("SCALAR", Usage::Indices) => 1,
+            ("SCALAR", Usage::Indices | Usage::ScalarFloat) => 1,
+            ("MAT4", Usage::Mat4Float) => 16,
             _ => return Err("invalid accessor shape"),
         };
         // glTF componentType enumerants, section 3.6.2.
         let width = match (a.component_type, a.normalized, &usage) {
-            (5121, false, Usage::Indices) | (5121, true, Usage::Colour | Usage::Uv) => 1,
-            (5123, false, Usage::Indices) | (5123, true, Usage::Colour | Usage::Uv) => 2,
+            (5121, false, Usage::Indices | Usage::Joints)
+            | (5121, true, Usage::Colour | Usage::Uv | Usage::Weights) => 1,
+            (5123, false, Usage::Indices | Usage::Joints)
+            | (5123, true, Usage::Colour | Usage::Uv | Usage::Weights) => 2,
             (5125, false, Usage::Indices)
-            | (5126, false, Usage::Position | Usage::Colour | Usage::Uv) => 4,
+            | (
+                5126,
+                false,
+                Usage::Position
+                | Usage::Colour
+                | Usage::Uv
+                | Usage::Weights
+                | Usage::ScalarFloat
+                | Usage::Vec3Float
+                | Usage::Vec4Float
+                | Usage::Mat4Float,
+            ) => 4,
             _ => return Err("unsupported accessor component type"),
         };
         let row = width * components;
@@ -228,7 +256,9 @@ impl Arrays<'_> {
             || stride < row
             || stride > 252
             || v.byte_stride.is_some()
-                && (!stride.is_multiple_of(4) || matches!(usage, Usage::Indices))
+                && (!stride.is_multiple_of(4)
+                    || matches!(usage, Usage::Indices)
+                    || non_vertex_buffer)
         {
             return Err("invalid accessor stride or alignment");
         }
@@ -277,5 +307,55 @@ impl Rows<'_> {
             };
         }
         v
+    }
+
+    pub(super) fn joints(&self, row: usize) -> [u16; 4] {
+        let b = &self.bytes[row * self.stride..];
+        let mut out = [0u16; 4];
+        for (i, dst) in out.iter_mut().enumerate() {
+            *dst = match self.width {
+                1 => u16::from(b[i]),
+                _ => u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]),
+            };
+        }
+        out
+    }
+
+    pub(super) fn weights(&self, row: usize) -> [f32; 4] {
+        self.vector(row).to_array()
+    }
+
+    pub(super) fn scalar(&self, row: usize) -> f32 {
+        let b = &self.bytes[row * self.stride..];
+        f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    }
+
+    pub(super) fn vec3(&self, row: usize) -> Vec3 {
+        let b = &self.bytes[row * self.stride..];
+        Vec3::new(
+            f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            f32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+        )
+    }
+
+    pub(super) fn vec4(&self, row: usize) -> Vec4 {
+        let b = &self.bytes[row * self.stride..];
+        Vec4::new(
+            f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            f32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+            f32::from_le_bytes([b[12], b[13], b[14], b[15]]),
+        )
+    }
+
+    pub(super) fn mat4(&self, row: usize) -> Mat4 {
+        let b = &self.bytes[row * self.stride..];
+        let mut cols = [0.0f32; 16];
+        for (i, dst) in cols.iter_mut().enumerate() {
+            let off = i * 4;
+            *dst = f32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
+        }
+        Mat4::from_cols_array(&cols)
     }
 }

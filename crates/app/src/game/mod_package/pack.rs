@@ -2,9 +2,11 @@
 //! The caller supplies the source folder. The manifest never supplies an
 //! operating-system path, and the output is opened only after validation.
 
-mod source;
+pub(super) mod source;
 #[cfg(test)]
 mod tests;
+
+pub use super::pack_split::pack_split_cosmetics;
 
 use std::fs::File;
 use std::io::{Cursor, Write};
@@ -27,6 +29,31 @@ struct Builder {
 }
 
 impl Builder {
+    fn add_synthetic(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        archive::key(name)?;
+        if self.names.len() == archive::MAX_ENTRIES {
+            return Err(format!("Use at most {} ZIP entries", archive::MAX_ENTRIES));
+        }
+        if self.names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            return Err(format!("Already declared: {name}"));
+        }
+        if bytes.len() as u64 > archive::MAX_MANIFEST.min(self.remaining) {
+            return Err(format!("{name}: exceeds manifest limit"));
+        }
+        self.remaining -= bytes.len() as u64;
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .last_modified_time(DateTime::default());
+        self.zip
+            .start_file(name, options)
+            .map_err(|_| format!("Cannot add ZIP entry: {name}"))?;
+        self.zip
+            .write_all(bytes)
+            .map_err(|_| format!("Cannot compress ZIP entry: {name}"))?;
+        self.names.push(name.to_owned());
+        Ok(())
+    }
+
     fn add(&mut self, name: &str, limit: u64) -> Result<Vec<u8>, String> {
         archive::key(name)?;
         if self.names.len() == archive::MAX_ENTRIES {
@@ -78,17 +105,23 @@ impl Builder {
         result.map_err(|why| failure.unwrap_or(why))
     }
 
-    fn collect(&mut self) -> Result<(), String> {
-        let bytes = self.add("mod.json", archive::MAX_MANIFEST)?;
-        let m = Manifest::parse(&bytes, None)?;
-        if m.rules.len() > user_rules::MAX_FILES {
-            return Err(format!("Use at most {} rules files", user_rules::MAX_FILES));
-        }
+    fn collect(&mut self, synthetic_manifest: Option<&[u8]>) -> Result<(), String> {
+        let bytes = if let Some(raw) = synthetic_manifest {
+            self.add_synthetic("mod.json", raw)?;
+            raw.to_vec()
+        } else {
+            self.add("mod.json", archive::MAX_MANIFEST)?
+        };
+        let (m, declarations) = Manifest::parse(&bytes, None)?;
         // Match the demo writers' category order. Never use directory order
         // or host timestamps, so rebuilding from the same files is stable.
         let mut rules = user_rules::MAX_BYTES;
-        for path in m.rules {
-            rules -= self.input(&path, ".jsonc", rules)?;
+        for path in m
+            .rules
+            .iter()
+            .chain(declarations.export_rules.iter().map(|rule| &rule.file))
+        {
+            rules -= self.input(path, ".jsonc", rules)?;
         }
         let lua = glasnost_ai::lua::SOURCE_LIMIT;
         if let Some(path) = m.ai {
@@ -108,6 +141,12 @@ impl Builder {
             let script: Script = object(value.get().as_bytes())
                 .map_err(|why| format!("mod.json script {}: {why}", i + 1))?;
             self.input(&script.file, ".lua", lua)?;
+        }
+        // Only local modules name files. Imports are resolved from the
+        // selected provider ZIPs, never from this directory (design #636).
+        let mut module_bytes = 512 * 1024;
+        for module in declarations.modules {
+            module_bytes -= self.input(&module.file, ".lua", lua.min(module_bytes))?;
         }
         let mut packed_effects: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
@@ -142,6 +181,14 @@ impl Builder {
                 packed_effects.insert(key, len);
             }
         }
+        // Exported sheets are separate archive inputs. Only active effect
+        // hooks may share a local PNG, as in the archive loader.
+        for (name, grid) in declarations.export_assets {
+            let limit = grid
+                .max_bytes()
+                .map_err(|why| format!("exports.assets {name}: {why}"))?;
+            self.input(&grid.file, ".png", limit)?;
+        }
         if let Some(path) = m.art {
             self.art(&path)?;
         }
@@ -170,6 +217,28 @@ impl Builder {
                 audio_budget -= data.len();
             }
         }
+        if let Some(path) = m.vfx {
+            if !path.to_ascii_lowercase().ends_with(".json") {
+                return Err("Expected a .json file".into());
+            }
+            let manifest_bytes = self.add(&path, super::mod_vfx::MAX_MANIFEST_BYTES as u64)?;
+            let refs = super::mod_vfx::referenced_files_with_limits(&manifest_bytes)
+                .map_err(|why| format!("VFX: {why}"))?;
+            for (file_path, max_bytes) in refs {
+                self.add(&file_path, max_bytes as u64)?;
+            }
+        }
+        if let Some(path) = m.tilesets {
+            if !path.to_ascii_lowercase().ends_with(".json") {
+                return Err("Expected a .json file".into());
+            }
+            let manifest_bytes = self.add(&path, super::mod_tileset::MAX_MANIFEST_BYTES as u64)?;
+            let refs = super::mod_tileset::referenced_files_with_limits(&manifest_bytes)
+                .map_err(|why| format!("Tilesets: {why}"))?;
+            for (file_path, max_bytes) in refs {
+                self.add(&file_path, max_bytes as u64)?;
+            }
+        }
         Ok(())
     }
 }
@@ -180,13 +249,39 @@ impl Builder {
 /// Reuses the same symlink, traversal, extension, and size budget checks as
 /// [`pack`] without touching temporary files on disk.
 pub fn pack_bytes(dir: &Path) -> Result<(Bytes, Vec<String>), String> {
+    pack_bytes_with_reserved(dir, None)
+}
+
+pub(super) fn pack_bytes_with_reserved(
+    dir: &Path,
+    reserved_top_dir: Option<&'static str>,
+) -> Result<(Bytes, Vec<String>), String> {
+    let mut builder = Builder {
+        source: Source::with_reserved_top_dir(dir, reserved_top_dir)?,
+        zip: ZipWriter::new(Cursor::new(Vec::new())),
+        names: Vec::new(),
+        remaining: archive::MAX_BYTES as u64,
+    };
+    builder.collect(None)?;
+    let bytes = builder
+        .zip
+        .finish()
+        .map_err(|_| "Cannot finish ZIP")?
+        .into_inner();
+    Ok((Bytes::from(bytes), builder.names))
+}
+
+pub(super) fn pack_bytes_with_manifest(
+    dir: &Path,
+    manifest_bytes: &[u8],
+) -> Result<(Bytes, Vec<String>), String> {
     let mut builder = Builder {
         source: Source::new(dir)?,
         zip: ZipWriter::new(Cursor::new(Vec::new())),
         names: Vec::new(),
         remaining: archive::MAX_BYTES as u64,
     };
-    builder.collect()?;
+    builder.collect(Some(manifest_bytes))?;
     let bytes = builder
         .zip
         .finish()
@@ -221,7 +316,7 @@ pub fn pack(dir: &Path, output: &Path) -> Result<Value, String> {
 
 // A full disk or interrupted write must not leave a partial ZIP under the
 // requested name. Persist without replacing any file created in the meantime.
-fn publish_new(
+pub(super) fn publish_new(
     output: &Path,
     write: impl FnOnce(&mut File) -> std::io::Result<()>,
 ) -> Result<(), String> {

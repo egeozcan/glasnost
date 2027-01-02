@@ -207,6 +207,9 @@ pub(super) struct LocalMap {
     pub(super) bytes: Vec<u8>,
     pub(super) info: MapInfo,
     pub(super) entry: MapEntry,
+    /// Optional presentation-only biome selection (generator UI / standalone Lua).
+    /// Never written to `.map` bytes or content hashes.
+    pub(super) biome: Option<glasnost_mapgen::BiomeSlug>,
 }
 
 /// The theater's name as the map picker shows it.
