@@ -67,6 +67,41 @@ fn two_maps() -> Client {
 }
 
 #[test]
+fn host_dialog_keeps_the_focused_options_button_visible_before_a_second_key() {
+    on_stack(|| {
+        let mut c = mounted_guest();
+        let mut library = ModLibrary::default();
+        for i in 0..6 {
+            let manifest = serde_json::json!({
+                "schema":1, "name":format!("Tide {i}"),
+                "options":[{"type":"bool","key":format!("waves{i}"),"label":"Waves","default":true}]
+            });
+            let bytes = zip(&[("mod.json", manifest.to_string().as_bytes())]);
+            library
+                .add(Arc::new(ModPackage::parse(&bytes).unwrap()))
+                .unwrap();
+        }
+        c.package = library.resolve().unwrap();
+        c.resize((320, 190));
+        c.net_menu(NetHit::Host);
+        let _ = c.frame();
+        assert!(c.net_targets.rect_of(&NetHit::ModOptions).is_none());
+        c.key(Key::Tab, true);
+        c.key(Key::Tab, false);
+        let scroll = c.screen_scroll;
+        c.key(Key::Enter, true);
+        c.key(Key::Enter, false);
+        assert!(!c.options_open && c.net.is_none());
+        assert_eq!(c.screen_scroll, scroll);
+        let _ = c.frame();
+        let button = c.net_targets.rect_of(&NetHit::ModOptions).unwrap();
+        assert_eq!(c.net_focus.rect(&c.net_targets), Some(button));
+        c.key(Key::Enter, true);
+        assert!(c.options_open && c.net.is_none());
+    });
+}
+
+#[test]
 fn room_reveals_the_map_after_options_before_sending_an_edit() {
     on_stack(|| {
         let mut host = two_maps();

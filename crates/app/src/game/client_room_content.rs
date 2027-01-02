@@ -434,7 +434,10 @@ impl Sharing {
         label: &str,
     ) -> bool {
         let canon = crate::game::recording::map_label(label.to_owned());
-        let has_extra = self.extras().iter().any(|m| {
+        // The generated layout is a separate choice, never a packaged map.
+        // An unselected copy is also absent when reopening the recording.
+        let packaged = self.package().map_or(0, |p| p.maps.len());
+        let has_extra = self.extras().iter().take(packaged).any(|m| {
             m.hash == hash
                 && crate::game::recording::map_label(m.label.clone()).eq_ignore_ascii_case(&canon)
         });

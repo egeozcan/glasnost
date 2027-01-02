@@ -1476,8 +1476,8 @@ impl Client {
             return fail(self, "The room gave this client no human slot.".into());
         };
         let rule_files = self.match_rules();
-        let decline_ambiguous_biome =
-            sharing.has_installed_and_packaged_collision(install, &b.map.hash, &b.map.label);
+        let decline_ambiguous_biome = !b.setup.option_layout_selected
+            && sharing.has_installed_and_packaged_collision(install, &b.map.hash, &b.map.label);
         let selected_label = crate::game::recording::map_label(b.map.label.clone());
         let selected_origin = sharing.map_origin(install, index);
         let selected_biome = sharing.generated_biome(install, index);

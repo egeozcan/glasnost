@@ -878,27 +878,53 @@ fn check_layout_recording(with_options: bool) {
             ("copy.map", &layout.bytes),
         ]);
         let biomes = map_biomes();
-        let with_copy = || player_with_alias(&relay, "Bea", &biomes, &layout.bytes, "Mod Copy");
-        for (origin, label) in [
-            (MapOrigin::Generated, "Generated map"),
-            (MapOrigin::Packaged { index: 0 }, "Mod Copy"),
-        ] {
-            let generated = origin == MapOrigin::Generated;
-            let mut a = player(&relay, "Ann", Some(&copy));
+        let mut cases = vec![(true, "Generated map"), (false, "Mod Copy")];
+        if with_options {
+            // Same label and bytes as the offered layout, but selected
+            // independently from the installed list.
+            cases.push((false, "Generated map"));
+        }
+        for (generated, label) in cases {
+            let installed = !generated && label == "Generated map";
+            let alias = if with_options { label } else { "Mod Copy" };
+            let with_copy = || player_with_alias(&relay, "Bea", &biomes, &layout.bytes, alias);
+            let mut a = if installed {
+                player_with_alias(&relay, "Ann", &copy, &layout.bytes, alias)
+            } else {
+                player(&relay, "Ann", Some(&copy))
+            };
             let mut b = with_copy();
             assert_eq!(generate(&mut a), hash);
             host(&mut a, &clock, true);
             if !generated {
+                cycle_map(&mut a, &clock, -1, "Mod Copy");
+            }
+            if installed {
+                let i = a.install.as_ref().unwrap();
+                let row = i.map_hashes.iter().position(|h| h == &hash).unwrap();
+                if row == 0 {
+                    cycle_map(&mut a, &clock, -1, "North");
+                }
                 cycle_map(&mut a, &clock, -1, label);
             }
             ask(&mut a, &mut b, &clock);
             accept(&mut a, &mut b, &clock);
             begin(&mut a, &mut b, &clock);
             let s = b.session.as_ref().unwrap();
+            let origin = if installed {
+                let i = b.install.as_ref().unwrap();
+                let row = i.map_hashes.iter().position(|h| h == &hash).unwrap();
+                MapOrigin::Installed { row }
+            } else if generated {
+                MapOrigin::Generated
+            } else {
+                MapOrigin::Packaged { index: 0 }
+            };
             assert_eq!(s.selected_map_origin, Some(origin));
             // Mod Copy would bind ash, but the installed row and ZIP both
-            // match its canonical pair. Generated map has a unique binding.
-            let expected_biome = generated.then_some("frost");
+            // match its canonical pair. The generated layout and its installed
+            // alias are unambiguous because the setup distinguishes them.
+            let expected_biome = (generated || installed).then_some("frost");
             assert_eq!(
                 s.resolved_biome_trace().map(|t| t.biome_id.as_str()),
                 expected_biome

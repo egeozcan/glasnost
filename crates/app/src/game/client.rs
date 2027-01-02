@@ -2417,6 +2417,10 @@ impl Client {
                     );
                 } else if self.sharing_dialog_open() {
                     self.net_targets.list.clear();
+                    // This dialog scrolls as a unit, including its actions.
+                    for stop in &mut self.net_targets.stops {
+                        stop.rect.y += before - self.screen_scroll;
+                    }
                 } else if self.shell.screen == Screen::Multiplayer {
                     self.net_targets
                         .list
