@@ -217,6 +217,47 @@ pub struct Objective {
     pub status: ObjectiveStatus,
 }
 
+/// Timed public campaign transmission banner stored under `"mission_comms"` (`#631`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Transmission {
+    /// Declared transmission definition ID (`valid_key`).
+    #[serde(deserialize_with = "codec::bounded_key")]
+    pub id: String,
+    /// Completed tick when posted (`0` when posted in `start`, else `ticks_run >= 1`).
+    pub posted_tick: i32,
+    /// Remaining ticks before expiry (`1..=MAX_TICKS` while live).
+    pub remaining: u32,
+}
+
+/// Mission-specific HUD constraints enforced on publisher 0 (`#631`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissionHudRules {
+    /// Zero-based publisher index of the mission controller (`0`).
+    pub publisher: u8,
+    /// Declared public objective IDs (`1..=8`, none equal to `"mission_comms"`).
+    pub objective_ids: BTreeSet<String>,
+    /// Declared transmission definition IDs (`0..=16`).
+    pub transmission_ids: BTreeSet<String>,
+}
+
+impl MissionHudRules {
+    /// Screen row slots permanently reserved for mission objectives plus the
+    /// single `"mission_comms"` transmission banner (`objectives.len() + 1`).
+    pub fn reserved_rows(&self) -> usize {
+        self.objective_ids.len().saturating_add(1)
+    }
+
+    /// Remaining generic `ScreenRow` capacity available to `game.hud.set`.
+    pub fn generic_screen_row_limit(&self) -> usize {
+        MAX_SCREEN_ROWS.saturating_sub(self.reserved_rows())
+    }
+
+    /// Whether `id` is reserved for mission objectives or `"mission_comms"`.
+    pub fn is_reserved_key(&self, id: &str) -> bool {
+        id == crate::mission::COMMS_KEY || self.objective_ids.contains(id)
+    }
+}
+
 /// A live modal choice offer wired back to `Order::ModAction` with `ModTarget::Choice`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChoiceOffer {
@@ -366,6 +407,8 @@ pub enum RecordKind {
         /// Semantic color token.
         color: ColorToken,
     },
+    /// Timed public campaign transmission banner (`#631`, variant 10 preserving `0..=9`).
+    Transmission(Transmission),
 }
 
 impl RecordKind {
@@ -375,7 +418,8 @@ impl RecordKind {
             Self::Objective(_)
             | Self::Score { .. }
             | Self::Resource { .. }
-            | Self::Timer { .. } => Category::ScreenRow,
+            | Self::Timer { .. }
+            | Self::Transmission(_) => Category::ScreenRow,
             Self::Choice(_) => Category::Choice,
             Self::Ring { .. } => Category::Ring,
             Self::Badge { .. } | Self::Bar { .. } => Category::UnitAttachment,
@@ -528,6 +572,13 @@ pub enum RecordKindInput {
         /// Semantic color token.
         color: ColorToken,
     },
+    /// Mission-only transmission payload (`#631`; only valid via [`HudOp::MissionTransmit`]).
+    Transmission {
+        /// Declared transmission definition ID.
+        id: String,
+        /// Initial remaining ticks (`1..=MAX_TICKS`).
+        remaining: u32,
+    },
 }
 
 /// One staged record input passed to [`HudOp::Set`].
@@ -551,8 +602,22 @@ pub enum HudOp {
     },
     /// Remove the record at `id` (idempotent if missing).
     Remove(String),
-    /// Clear all records owned by this publisher.
+    /// Clear all non-reserved records owned by this publisher.
     Clear,
+    /// Mission-only: update a declared public objective on publisher 0 (`#631`).
+    MissionObjective {
+        /// Declared objective ID (also stored as invariant label).
+        id: String,
+        /// New completion state.
+        status: ObjectiveStatus,
+    },
+    /// Mission-only: post or replace the single public transmission slot (`#631`).
+    MissionTransmit {
+        /// Declared transmission definition ID.
+        id: String,
+        /// Display duration in ticks (`1..=MAX_TICKS`).
+        ticks: u32,
+    },
 }
 
 /// Why [`stage_batch`] rejected a publisher's HUD command batch.
@@ -586,6 +651,14 @@ pub enum HudBatchError {
     CategoryLimitExceeded(Category),
     /// `last_offer_id` reached `u64::MAX` and cannot allocate another offer ID.
     OfferIdOverflow,
+    /// Generic `Set`/`Remove` targeted a mission-reserved objective or `mission_comms` key.
+    ReservedKey,
+    /// Mission-only HUD operation used outside a mission controller batch.
+    MissionOnly,
+    /// Mission objective or transmission ID is not declared for this mission.
+    UnknownMissionId,
+    /// More than one `MissionTransmit` was queued in a single batch.
+    DuplicateTransmission,
 }
 
 impl fmt::Display for HudBatchError {
@@ -607,6 +680,14 @@ impl fmt::Display for HudBatchError {
             Self::InvalidChoiceOption => write!(f, "invalid choice card option list"),
             Self::CategoryLimitExceeded(_) => write!(f, "HUD category record limit exceeded"),
             Self::OfferIdOverflow => write!(f, "HUD choice offer ID counter exhausted"),
+            Self::ReservedKey => {
+                write!(f, "cannot mutate mission-reserved HUD key via generic HUD")
+            }
+            Self::MissionOnly => write!(f, "operation is restricted to a mission controller"),
+            Self::UnknownMissionId => write!(f, "undeclared mission objective or transmission ID"),
+            Self::DuplicateTransmission => {
+                write!(f, "at most one mission transmission may be sent per batch")
+            }
         }
     }
 }
@@ -714,6 +795,19 @@ pub fn choice_eligible(w: &World, scope: Scope) -> bool {
 /// removed and nothing is published without faulting or allocating an offer ID.
 // nocite: design: #634 atomic batch staging without World clone
 pub fn stage_batch(w: &World, publisher: u8, ops: &[HudOp]) -> Result<StagedBatch, HudBatchError> {
+    stage_batch_with_mission(w, publisher, ops, None)
+}
+
+/// Validate and stage a batch of HUD operations for `publisher` without
+/// mutating [`World`], enforcing optional mission reserved keys and
+/// screen-row capacity (`#631`).
+// nocite: design #631 mission-aware atomic HUD batch staging
+pub fn stage_batch_with_mission(
+    w: &World,
+    publisher: u8,
+    ops: &[HudOp],
+    mission: Option<&MissionHudRules>,
+) -> Result<StagedBatch, HudBatchError> {
     let Some(bit) = publisher_bit(publisher) else {
         return Err(HudBatchError::InactivePublisher);
     };
@@ -727,34 +821,132 @@ pub fn stage_batch(w: &World, publisher: u8, ops: &[HudOp]) -> Result<StagedBatc
         return Err(HudBatchError::BatchLimitExceeded);
     }
 
+    let mission_rules = mission.filter(|m| m.publisher == publisher);
+    let generic_screen_row_limit =
+        mission_rules.map_or(MAX_SCREEN_ROWS, MissionHudRules::generic_screen_row_limit);
+
     let mut mine = BTreeMap::new();
     let mut counts = CategoryCounts::default();
+    let mut generic_screen_rows: usize = 0;
     for (key, record) in &hud.records {
         if key.publisher == publisher {
-            counts.inc(record.kind.category());
+            let cat = record.kind.category();
+            counts.inc(cat);
+            if cat == Category::ScreenRow
+                && !mission_rules.is_some_and(|m| m.is_reserved_key(&key.id))
+            {
+                generic_screen_rows += 1;
+            }
             mine.insert(key.id.clone(), record.clone());
         }
     }
     let mut last_offer_id = hud.last_offer_id;
     let is_subscriber = hud.subscriber_mask & bit != 0;
+    let mut sent_transmission = false;
 
     for op in ops {
         match op {
             HudOp::Clear => {
-                mine.clear();
-                counts = CategoryCounts::default();
+                if let Some(rules) = mission_rules {
+                    mine.retain(|id, _| rules.is_reserved_key(id));
+                    counts = CategoryCounts::default();
+                    for record in mine.values() {
+                        counts.inc(record.kind.category());
+                    }
+                    generic_screen_rows = 0;
+                } else {
+                    mine.clear();
+                    counts = CategoryCounts::default();
+                    generic_screen_rows = 0;
+                }
             }
             HudOp::Remove(id) => {
                 if !valid_key(id) {
                     return Err(HudBatchError::InvalidKey);
                 }
+                if mission_rules.is_some_and(|r| r.is_reserved_key(id)) {
+                    return Err(HudBatchError::ReservedKey);
+                }
                 if let Some(prev) = mine.remove(id) {
+                    let prev_cat = prev.kind.category();
+                    counts.dec(prev_cat);
+                    if prev_cat == Category::ScreenRow {
+                        generic_screen_rows = generic_screen_rows.saturating_sub(1);
+                    }
+                }
+            }
+            HudOp::MissionObjective { id, status } => {
+                let Some(rules) = mission_rules else {
+                    return Err(HudBatchError::MissionOnly);
+                };
+                if !valid_key(id) {
+                    return Err(HudBatchError::InvalidKey);
+                }
+                if !rules.objective_ids.contains(id) {
+                    return Err(HudBatchError::UnknownMissionId);
+                }
+                let rec = Record {
+                    scope: Scope::Public,
+                    kind: RecordKind::Objective(Objective {
+                        label: id.clone(),
+                        status: *status,
+                    }),
+                };
+                let replacing_same = mine
+                    .get(id)
+                    .is_some_and(|prev| prev.kind.category() == Category::ScreenRow);
+                if !replacing_same && !counts.can_add(Category::ScreenRow) {
+                    return Err(HudBatchError::CategoryLimitExceeded(Category::ScreenRow));
+                }
+                if let Some(prev) = mine.insert(id.clone(), rec) {
                     counts.dec(prev.kind.category());
                 }
+                counts.inc(Category::ScreenRow);
+            }
+            HudOp::MissionTransmit { id, ticks } => {
+                let Some(rules) = mission_rules else {
+                    return Err(HudBatchError::MissionOnly);
+                };
+                if sent_transmission {
+                    return Err(HudBatchError::DuplicateTransmission);
+                }
+                if !valid_key(id) {
+                    return Err(HudBatchError::InvalidKey);
+                }
+                if !rules.transmission_ids.contains(id) {
+                    return Err(HudBatchError::UnknownMissionId);
+                }
+                if !(1..=MAX_TICKS).contains(ticks) {
+                    return Err(HudBatchError::InvalidRange);
+                }
+                sent_transmission = true;
+                let posted_tick = crate::tick::ticks_run(w);
+                let slot_key = crate::mission::COMMS_KEY.to_owned();
+                let rec = Record {
+                    scope: Scope::Public,
+                    kind: RecordKind::Transmission(Transmission {
+                        id: id.clone(),
+                        posted_tick,
+                        remaining: *ticks,
+                    }),
+                };
+                let replacing_same = mine
+                    .get(&slot_key)
+                    .is_some_and(|prev| prev.kind.category() == Category::ScreenRow);
+                if !replacing_same && !counts.can_add(Category::ScreenRow) {
+                    return Err(HudBatchError::CategoryLimitExceeded(Category::ScreenRow));
+                }
+                if let Some(prev) = mine.insert(slot_key, rec) {
+                    counts.dec(prev.kind.category());
+                }
+                counts.inc(Category::ScreenRow);
             }
             HudOp::Set { id, record } => {
                 if !valid_key(id) {
                     return Err(HudBatchError::InvalidKey);
+                }
+                if mission_rules.is_some_and(|r| r.is_reserved_key(id)) {
+                    return Err(HudBatchError::ReservedKey);
                 }
                 if let Scope::House(h) = record.scope
                     && !gameplay::valid_player_house(w, h)
@@ -955,12 +1147,19 @@ pub fn stage_batch(w: &World, publisher: u8, ops: &[HudOp]) -> Result<StagedBatc
                             color: *color,
                         })
                     }
+                    RecordKindInput::Transmission { .. } => {
+                        return Err(HudBatchError::MissionOnly);
+                    }
                 };
 
                 match built {
                     None => {
                         if let Some(prev) = mine.remove(id) {
-                            counts.dec(prev.kind.category());
+                            let prev_cat = prev.kind.category();
+                            counts.dec(prev_cat);
+                            if prev_cat == Category::ScreenRow {
+                                generic_screen_rows = generic_screen_rows.saturating_sub(1);
+                            }
                         }
                     }
                     Some(kind) => {
@@ -968,7 +1167,16 @@ pub fn stage_batch(w: &World, publisher: u8, ops: &[HudOp]) -> Result<StagedBatc
                         let replacing_same = mine
                             .get(id)
                             .is_some_and(|prev| prev.kind.category() == new_cat);
-                        if !replacing_same && !counts.can_add(new_cat) {
+                        if new_cat == Category::ScreenRow {
+                            if !replacing_same
+                                && (generic_screen_rows >= generic_screen_row_limit
+                                    || !counts.can_add(Category::ScreenRow))
+                            {
+                                return Err(HudBatchError::CategoryLimitExceeded(
+                                    Category::ScreenRow,
+                                ));
+                            }
+                        } else if !replacing_same && !counts.can_add(new_cat) {
                             return Err(HudBatchError::CategoryLimitExceeded(new_cat));
                         }
                         if let Some(prev) = mine.insert(
@@ -978,9 +1186,16 @@ pub fn stage_batch(w: &World, publisher: u8, ops: &[HudOp]) -> Result<StagedBatc
                                 kind,
                             },
                         ) {
-                            counts.dec(prev.kind.category());
+                            let prev_cat = prev.kind.category();
+                            counts.dec(prev_cat);
+                            if prev_cat == Category::ScreenRow {
+                                generic_screen_rows = generic_screen_rows.saturating_sub(1);
+                            }
                         }
                         counts.inc(new_cat);
+                        if new_cat == Category::ScreenRow {
+                            generic_screen_rows += 1;
+                        }
                     }
                 }
             }
@@ -1046,6 +1261,10 @@ pub fn end_tick(w: &mut World, opening: bool) {
                 offer.remaining = offer.remaining.saturating_sub(1);
                 offer.remaining > 0
             }
+            RecordKind::Transmission(tx) => {
+                tx.remaining = tx.remaining.saturating_sub(1);
+                tx.remaining > 0
+            }
             _ => true,
         });
     }
@@ -1090,6 +1309,7 @@ pub fn prune(w: &mut World) {
             | RecordKind::Score { .. }
             | RecordKind::Resource { .. }
             | RecordKind::Timer { .. } => true,
+            RecordKind::Transmission(tx) => tx.remaining > 0,
         };
         if !keep {
             drop_keys.push(key.clone());
@@ -1148,6 +1368,24 @@ pub fn objectives(w: &World) -> impl Iterator<Item = (&Key, Scope, &Objective)> 
         RecordKind::Objective(obj) => Some((key, record.scope, obj)),
         _ => None,
     })
+}
+
+/// Active public campaign transmission on `publisher`, if any (`#631`).
+pub fn transmission(w: &World, publisher: u8) -> Option<&Transmission> {
+    let hud = w.mod_hud.as_deref()?;
+    let key = Key {
+        publisher,
+        id: crate::mission::COMMS_KEY.to_owned(),
+    };
+    match &hud.records.get(&key)?.kind {
+        RecordKind::Transmission(tx) => Some(tx),
+        _ => None,
+    }
+}
+
+/// Whether `World::mod_hud` currently contains any [`RecordKind::Transmission`] record.
+pub fn has_transmission(w: &World) -> bool {
+    records(w).any(|(_, r)| matches!(r.kind, RecordKind::Transmission(_)))
 }
 
 /// Validate `World::mod_hud` invariants on save/snapshot load or direct inspection.
@@ -1319,6 +1557,89 @@ pub fn validate(w: &World) -> Result<(), String> {
             } => {
                 if !w.cells.usable(*cell) || !(1..=MAX_TICKS).contains(remaining) {
                     return Err("mod HUD ping has unusable cell or invalid ticks".into());
+                }
+            }
+            RecordKind::Transmission(tx) => {
+                let ticks_run = crate::tick::ticks_run(w);
+                if key.id != crate::mission::COMMS_KEY {
+                    return Err("mod HUD transmission must use the mission_comms key".into());
+                }
+                if record.scope != Scope::Public {
+                    return Err("mod HUD transmission must have public scope".into());
+                }
+                if !valid_key(&tx.id) || !(1..=MAX_TICKS).contains(&tx.remaining) {
+                    return Err("mod HUD transmission has invalid ID or remaining ticks".into());
+                }
+                if ticks_run < 1 || tx.posted_tick < 0 || tx.posted_tick > ticks_run {
+                    return Err("mod HUD transmission has invalid posted tick".into());
+                }
+                let elapsed = if tx.posted_tick == 0 {
+                    ticks_run - 1
+                } else {
+                    ticks_run - tx.posted_tick
+                };
+                if u64::from(tx.remaining) + u64::from(elapsed as u32) > u64::from(MAX_TICKS) {
+                    return Err("mod HUD transmission lifetime exceeds maximum duration".into());
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Validate mission-specific HUD constraints against `rules` on save/snapshot
+/// load (`#631` R6 P2.3): publisher 0 ownership, declared transmission and
+/// objective IDs, invariant public objective labels/scopes, and reserved
+/// `ScreenRow` capacity.
+// nocite: design #631 mission HUD save/restore validation
+pub fn validate_mission_rules(w: &World, rules: &MissionHudRules) -> Result<(), String> {
+    let Some(hud) = w.mod_hud.as_deref() else {
+        return Ok(());
+    };
+    let mut generic_screen_rows: usize = 0;
+    let generic_limit = rules.generic_screen_row_limit();
+
+    for (key, record) in &hud.records {
+        match &record.kind {
+            RecordKind::Transmission(tx) => {
+                if key.publisher != rules.publisher {
+                    return Err("mod HUD transmission belongs to non-mission publisher".into());
+                }
+                if key.id != crate::mission::COMMS_KEY {
+                    return Err("mod HUD transmission must use mission_comms key".into());
+                }
+                if record.scope != Scope::Public {
+                    return Err("mod HUD transmission must be public".into());
+                }
+                if !rules.transmission_ids.contains(&tx.id) {
+                    return Err("mod HUD transmission references undeclared mission ID".into());
+                }
+            }
+            _ => {
+                if key.publisher == rules.publisher {
+                    if key.id == crate::mission::COMMS_KEY {
+                        return Err("mission_comms slot must hold a transmission record".into());
+                    }
+                    if rules.objective_ids.contains(&key.id) {
+                        if record.scope != Scope::Public {
+                            return Err("mission objective must have public scope".into());
+                        }
+                        if !matches!(&record.kind, RecordKind::Objective(obj) if obj.label == key.id)
+                        {
+                            return Err(
+                                "mission objective record must match its declared ID label".into(),
+                            );
+                        }
+                    } else if record.kind.category() == Category::ScreenRow {
+                        generic_screen_rows += 1;
+                        if generic_screen_rows > generic_limit {
+                            return Err(
+                                "generic mod HUD screen rows exceed mission-reserved capacity"
+                                    .into(),
+                            );
+                        }
+                    }
                 }
             }
         }

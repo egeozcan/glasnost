@@ -2252,7 +2252,21 @@ fn trigger_weapon_inner(
     );
 }
 
-fn spawn_unit_in_world(
+/// Set a house's credits to an exact validated amount in `0..=MAX_CREDITS`
+/// during deterministic mission opening (`#631`).
+// nocite: design #631 exact per-player mission opening credits
+pub(crate) fn set_house_credits(w: &mut World, h: HouseId, credits: i32) -> Result<(), String> {
+    if !(0..=MAX_CREDITS).contains(&credits) {
+        return Err(format!("credits {credits} out of range 0..={MAX_CREDITS}"));
+    }
+    let Some(house) = w.houses.get_mut(usize::from(h.0)) else {
+        return Err(format!("house {} does not exist", h.0));
+    };
+    house.credits = credits;
+    Ok(())
+}
+
+pub(crate) fn spawn_unit_in_world(
     w: &mut World,
     kind: Kind,
     type_index: u32,
@@ -2304,7 +2318,7 @@ fn create_reserved_unit(
     }
 }
 
-fn spawn_building_in_world(
+pub(crate) fn spawn_building_in_world(
     w: &mut World,
     type_index: u32,
     owner: HouseId,

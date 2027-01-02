@@ -39,6 +39,8 @@ pub enum LoadError {
     TooManyHouses(usize),
     /// Action rules are invalid or the opening world exceeds their limits.
     ModActions(String),
+    /// A deterministic campaign mission opening failed validation or placement (`#631`).
+    Mission(String),
 }
 
 /// The most houses a game can have: a house id is one byte.
@@ -49,6 +51,7 @@ impl std::fmt::Display for LoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ModActions(message) => f.write_str(message),
+            Self::Mission(message) => f.write_str(message),
             Self::UnknownCountry(c) => write!(f, "unknown country {c:?}"),
             Self::Setup(e) => write!(f, "{e}"),
             Self::TooManyHouses(n) => {
@@ -1065,3 +1068,681 @@ pub const NEUTRAL: &str = "Neutral"; // spec: S-0009 Import mapping (house names
 
 /// The special house's name, which is its country's (S-0009 Import mapping).
 pub const SPECIAL: &str = "Special"; // spec: S-0009 Import mapping (house names matched by pre-placed objects: Special)
+
+/// Sets up a deterministic campaign mission world (`#631`).
+///
+/// Validates fixed campaign setup constraints (`bases == false`, `unit_count == 0`,
+/// standard non-sandbox/non-dummy skirmish, exact human/AI house roster and teams,
+/// passive auxiliary houses), runs [`new_game`] without skirmish starters, activates
+/// v2 object/secondary safeguards, sets exact per-player credits, places every
+/// authored force in order without overlap or displacement, and verifies final
+/// contender/victory postconditions.
+// nocite: design #631 deterministic mission opening loader
+pub fn new_mission_game(
+    rules: Arc<SimRules>,
+    map: &Map,
+    catalogue: Arc<TileCatalogue>,
+    setup: &GameSetup,
+    opening: &crate::mission::MissionOpening,
+    override_victory: bool,
+) -> Result<World, LoadError> {
+    use crate::mission::{MissionForceKind, MissionForceOwner, MissionHouseRole};
+    use std::collections::BTreeSet;
+
+    opening.validate().map_err(LoadError::Mission)?;
+
+    if setup.sandbox {
+        return Err(LoadError::Mission(
+            "mission game cannot use sandbox mode".into(),
+        ));
+    }
+    if setup.dummy {
+        return Err(LoadError::Mission(
+            "mission game cannot use dummy mode".into(),
+        ));
+    }
+    if setup.bases {
+        return Err(LoadError::Mission(
+            "mission game requires setup.bases == false".into(),
+        ));
+    }
+    if setup.unit_count != 0 {
+        return Err(LoadError::Mission(
+            "mission game requires setup.unit_count == 0".into(),
+        ));
+    }
+    if setup.skirmish.mode != crate::deathmatch::Mode::Standard {
+        return Err(LoadError::Mission(
+            "mission game requires standard skirmish mode".into(),
+        ));
+    }
+    if setup
+        .skirmish
+        .short_game
+        .unwrap_or(rules.econ.setup.short_game)
+    {
+        return Err(LoadError::Mission(
+            "mission game requires short_game == false".into(),
+        ));
+    }
+    if setup.skirmish.crates.unwrap_or(rules.econ.setup.crates) {
+        return Err(LoadError::Mission(
+            "mission game requires crates == false".into(),
+        ));
+    }
+    if !map.objects.structures.is_empty()
+        || !map.objects.units.is_empty()
+        || !map.objects.infantry.is_empty()
+        || !map.objects.aircraft.is_empty()
+    {
+        return Err(LoadError::Mission(
+            "mission map must not contain pre-placed structures, units, infantry, or aircraft"
+                .into(),
+        ));
+    }
+
+    // spec: S-0009 claim 17 (consecutive start waypoint markers 0..K)
+    let mut map_starts: usize = 0;
+    while map_starts < crate::mission::MAX_SLOTS && map.waypoints.contains_key(&(map_starts as u16))
+    {
+        map_starts += 1;
+    }
+    if opening.houses.len() > map_starts {
+        return Err(LoadError::Mission(format!(
+            "mission declares {} houses but map only defines {map_starts} start waypoints",
+            opening.houses.len()
+        )));
+    }
+    for mh in &opening.houses {
+        if mh.start as usize >= map_starts {
+            return Err(LoadError::Mission(format!(
+                "mission house {:?} start {} exceeds map start count {map_starts}",
+                mh.id, mh.start
+            )));
+        }
+    }
+
+    let declared = opening.houses.len();
+    if setup.houses.len() < declared {
+        return Err(LoadError::Mission(format!(
+            "setup has {} houses, fewer than declared mission houses ({declared})",
+            setup.houses.len()
+        )));
+    }
+    for (i, (sh, mh)) in setup.houses[..declared]
+        .iter()
+        .zip(&opening.houses)
+        .enumerate()
+    {
+        if sh.role != HouseRole::Player {
+            return Err(LoadError::Mission(format!(
+                "mission player house #{i} ({:?}) must have HouseRole::Player",
+                mh.id
+            )));
+        }
+        let want_ai = mh.role == MissionHouseRole::Ai;
+        if !sh.human || sh.ai != want_ai {
+            return Err(LoadError::Mission(format!(
+                "mission house #{i} ({:?}) role disagrees with setup",
+                mh.id
+            )));
+        }
+        if sh.country != mh.country {
+            return Err(LoadError::Mission(format!(
+                "mission house #{i} ({:?}) country {:?} disagrees with setup {:?}",
+                mh.id, mh.country, sh.country
+            )));
+        }
+        if sh.start != Some(mh.start) {
+            return Err(LoadError::Mission(format!(
+                "mission house #{i} ({:?}) start {:?} disagrees with setup {:?}",
+                mh.id,
+                Some(mh.start),
+                sh.start
+            )));
+        }
+        let hv = setup.skirmish.houses.get(i).ok_or_else(|| {
+            LoadError::Mission(format!(
+                "missing skirmish house values for mission house #{i}"
+            ))
+        })?;
+        if hv.team != Some(mh.team) {
+            return Err(LoadError::Mission(format!(
+                "mission house #{i} ({:?}) team {:?} disagrees with setup {:?}",
+                mh.id,
+                Some(mh.team),
+                hv.team
+            )));
+        }
+        if hv.observer {
+            return Err(LoadError::Mission(format!(
+                "mission house #{i} ({:?}) cannot be an observer",
+                mh.id
+            )));
+        }
+    }
+    for (i, sh) in setup.houses.iter().enumerate().skip(declared) {
+        if sh.role == HouseRole::Player {
+            return Err(LoadError::Mission(format!(
+                "unexpected extra player house at index {i} in mission setup"
+            )));
+        }
+    }
+
+    let mut w = new_game(rules, map, catalogue, setup)?;
+
+    // Assert no skirmish starter units/buildings were spawned for any player house.
+    if w.objects.values().any(|o| {
+        o.owner.is_some_and(|h| {
+            w.houses
+                .get(usize::from(h.0))
+                .is_some_and(|house| house.role == HouseRole::Player)
+        }) && matches!(
+            o.kind,
+            Kind::Infantry | Kind::Vehicle | Kind::Aircraft | Kind::Building
+        )
+    }) {
+        return Err(LoadError::Mission(
+            "unexpected starter units or buildings present before mission placement".into(),
+        ));
+    }
+
+    // Verify player houses, actual starts, non-passivity, and bidirectional team alliances.
+    for (i, mh) in opening.houses.iter().enumerate() {
+        let h = HouseId(i as u8);
+        let house = &w.houses[i];
+        if house.removed {
+            return Err(LoadError::Mission(format!(
+                "mission house {:?} was removed during loading",
+                mh.id
+            )));
+        }
+        if house.start != Some(mh.start) {
+            return Err(LoadError::Mission(format!(
+                "mission house {:?} resolved to start {:?}, expected {}",
+                mh.id, house.start, mh.start
+            )));
+        }
+        if crate::econ::setup::passive(&w, h) {
+            return Err(LoadError::Mission(format!(
+                "mission house {:?} country {:?} cannot be passive",
+                mh.id, mh.country
+            )));
+        }
+    }
+    for i in 0..declared {
+        for j in 0..declared {
+            let hi = HouseId(i as u8);
+            let hj = HouseId(j as u8);
+            let same_team = opening.houses[i].team == opening.houses[j].team;
+            if w.allied(Some(hi), Some(hj)) != same_team {
+                return Err(LoadError::Mission(format!(
+                    "mission alliance mismatch between {:?} and {:?}",
+                    opening.houses[i].id, opening.houses[j].id
+                )));
+            }
+        }
+    }
+
+    // Every auxiliary house (Neutral, Special) added by skirmish setup MUST be passive.
+    let mut neutral_house: Option<HouseId> = None;
+    for i in declared..w.houses.len() {
+        let h = HouseId(i as u8);
+        match w.houses[i].role {
+            HouseRole::Neutral => {
+                if !crate::econ::setup::passive(&w, h) {
+                    return Err(LoadError::Mission(
+                        "auxiliary Neutral house must be passive under resolved rules".into(),
+                    ));
+                }
+                neutral_house = Some(h);
+            }
+            HouseRole::Special => {
+                if !crate::econ::setup::passive(&w, h) {
+                    return Err(LoadError::Mission(
+                        "auxiliary Special house must be passive under resolved rules".into(),
+                    ));
+                }
+            }
+            HouseRole::Player => {
+                return Err(LoadError::Mission(format!(
+                    "unexpected auxiliary player house at index {i}"
+                )));
+            }
+        }
+    }
+
+    // Verify all declared waypoints and zones lie entirely inside usable map cells.
+    for wp in &opening.waypoints {
+        if !w.cells.usable(wp.cell) {
+            return Err(LoadError::Mission(format!(
+                "mission waypoint {:?} cell ({}, {}) is not usable",
+                wp.id, wp.cell.x, wp.cell.y
+            )));
+        }
+    }
+    for zone in &opening.zones {
+        for y in zone.y1..=zone.y2 {
+            for x in zone.x1..=zone.x2 {
+                if !w.cells.usable(CellXY::new(x, y)) {
+                    return Err(LoadError::Mission(format!(
+                        "mission zone {:?} contains unusable cell ({x}, {y})",
+                        zone.id
+                    )));
+                }
+            }
+        }
+    }
+
+    // Activate v2 object/secondary/ID safeguards once for scenario placement.
+    w.activate_object_cap();
+    w.reset_scripted_secondary();
+
+    // Set exact per-player opening credits after standard setup adjustments.
+    for (i, mh) in opening.houses.iter().enumerate() {
+        crate::gameplay::set_house_credits(&mut w, HouseId(i as u8), mh.credits)
+            .map_err(LoadError::Mission)?;
+    }
+
+    // Place every declared force in author order, rejecting overlaps, invalid
+    // types, blocked cells, or displaced placements.
+    let mut claimed_cells: BTreeSet<CellXY> = BTreeSet::new();
+    for (idx, force) in opening.forces.iter().enumerate() {
+        let owner = match force.owner {
+            MissionForceOwner::House(h) => HouseId(h),
+            MissionForceOwner::Neutral => neutral_house.ok_or_else(|| {
+                LoadError::Mission(format!(
+                    "mission force #{idx} targets neutral owner, but resolved rules define no Neutral house"
+                ))
+            })?,
+        };
+        match force.kind {
+            MissionForceKind::Unit => {
+                let (kind, type_index) = crate::gameplay::resolve_mobile_type(&w, &force.rule_id)
+                    .ok_or_else(|| {
+                    LoadError::Mission(format!(
+                        "mission force #{idx} has unknown or unspawnable unit type {:?}",
+                        force.rule_id
+                    ))
+                })?;
+                if !w.cells.usable(force.cell) {
+                    return Err(LoadError::Mission(format!(
+                        "mission force #{idx} unit cell ({}, {}) is not usable",
+                        force.cell.x, force.cell.y
+                    )));
+                }
+                if claimed_cells.contains(&force.cell) {
+                    return Err(LoadError::Mission(format!(
+                        "mission force #{idx} overlaps an earlier force at ({}, {})",
+                        force.cell.x, force.cell.y
+                    )));
+                }
+                let id = crate::gameplay::spawn_unit_in_world(
+                    &mut w,
+                    kind,
+                    type_index,
+                    owner,
+                    force.cell,
+                    force.facing,
+                )
+                .ok_or_else(|| {
+                    LoadError::Mission(format!(
+                        "mission force #{idx} unit {:?} could not be placed at ({}, {})",
+                        force.rule_id, force.cell.x, force.cell.y
+                    ))
+                })?;
+                let placed = crate::gameplay::live_unit(&w, id).ok_or_else(|| {
+                    LoadError::Mission(format!(
+                        "mission force #{idx} unit {:?} was not live after placement",
+                        force.rule_id
+                    ))
+                })?;
+                if placed.kind != kind
+                    || placed.type_index != type_index
+                    || placed.owner != Some(owner)
+                    || placed.pos.cell() != force.cell
+                {
+                    return Err(LoadError::Mission(format!(
+                        "mission force #{idx} unit {:?} was displaced or altered during placement",
+                        force.rule_id
+                    )));
+                }
+                claimed_cells.insert(force.cell);
+            }
+            MissionForceKind::Building => {
+                let type_index = crate::gameplay::resolve_building_type(&w, &force.rule_id)
+                    .ok_or_else(|| {
+                        LoadError::Mission(format!(
+                            "mission force #{idx} has unknown or unspawnable building type {:?}",
+                            force.rule_id
+                        ))
+                    })?;
+                if !crate::econ::placement::foundation_fits_usable(&w, type_index, force.cell) {
+                    return Err(LoadError::Mission(format!(
+                        "mission force #{idx} building {:?} foundation at ({}, {}) does not fit usable area",
+                        force.rule_id, force.cell.x, force.cell.y
+                    )));
+                }
+                let cells = crate::econ::placement::foundation_cells(&w, type_index, force.cell);
+                for &c in &cells {
+                    if claimed_cells.contains(&c) {
+                        return Err(LoadError::Mission(format!(
+                            "mission force #{idx} building {:?} overlaps an earlier force at ({}, {})",
+                            force.rule_id, c.x, c.y
+                        )));
+                    }
+                }
+                let id = crate::gameplay::spawn_building_in_world(
+                    &mut w, type_index, owner, force.cell, true,
+                )
+                .ok_or_else(|| {
+                    LoadError::Mission(format!(
+                        "mission force #{idx} building {:?} could not be placed at ({}, {})",
+                        force.rule_id, force.cell.x, force.cell.y
+                    ))
+                })?;
+                let placed = crate::gameplay::live_building(&w, id).ok_or_else(|| {
+                    LoadError::Mission(format!(
+                        "mission force #{idx} building {:?} was not live after placement",
+                        force.rule_id
+                    ))
+                })?;
+                if placed.kind != Kind::Building
+                    || placed.type_index != type_index
+                    || placed.owner != Some(owner)
+                    || placed.pos.cell() != force.cell
+                {
+                    return Err(LoadError::Mission(format!(
+                        "mission force #{idx} building {:?} was displaced or altered during placement",
+                        force.rule_id
+                    )));
+                }
+                for c in cells {
+                    claimed_cells.insert(c);
+                }
+            }
+        }
+    }
+
+    // Refresh derived power, threat, and region tables after all placements.
+    for i in 0..w.houses.len() {
+        let h = HouseId(i as u8);
+        crate::econ::power::recalc(&mut w, h);
+        crate::threat::rebuild(&mut w, h);
+    }
+    crate::regions::ensure(&mut w);
+
+    // Verify victory::contender holds iff h is a declared human/AI player house.
+    for i in 0..w.houses.len() {
+        let h = HouseId(i as u8);
+        let expected = i < declared;
+        if crate::econ::victory::contender(&w, h) != expected {
+            return Err(LoadError::Mission(format!(
+                "house #{i} ({:?}) contender state disagrees with mission roster",
+                w.houses[i].role
+            )));
+        }
+    }
+    if !override_victory {
+        for (i, mh) in opening.houses.iter().enumerate() {
+            if !crate::econ::victory::passes(&w, HouseId(i as u8)) {
+                return Err(LoadError::Mission(format!(
+                    "mission house {:?} fails automatic elimination check after opening placement",
+                    mh.id
+                )));
+            }
+        }
+    }
+
+    w.reset_scripted_secondary();
+    if w.mod_actions.is_some() {
+        crate::mod_actions::budgets::validate(&w).map_err(LoadError::ModActions)?;
+    }
+    if w.objects.len() > crate::gameplay::MAX_WORLD_OBJECTS || w.next_id == u32::MAX {
+        return Err(LoadError::Mission(
+            "mission opening exceeds world object or ID limits".into(),
+        ));
+    }
+
+    Ok(w)
+}
+
+#[cfg(test)]
+mod mission_tests {
+    use super::*;
+    use crate::econ::setup::{HouseValues, Player, Settings, skirmish};
+    use crate::mission::{
+        MissionForce, MissionForceKind, MissionForceOwner, MissionHouse, MissionHouseRole,
+        MissionOpening, MissionWaypoint, MissionZone,
+    };
+    use crate::testkit;
+
+    fn mission_map() -> Map {
+        let mut m = testkit::empty_map(32);
+        let s0 = testkit::mid(32, -4, 0);
+        let s1 = testkit::mid(32, 4, 0);
+        m.waypoints.insert(0, (s0.x as i16, s0.y as i16));
+        m.waypoints.insert(1, (s1.x as i16, s1.y as i16));
+        m
+    }
+
+    fn mission_rules(
+        neutral_passive: Option<bool>,
+        special_passive: Option<bool>,
+    ) -> Arc<SimRules> {
+        let mut r = testkit::ruleset();
+        let countries = r.registries.get_mut("countries").unwrap();
+        if let Some(p) = neutral_passive {
+            countries.push(NEUTRAL.into());
+            let c = glasnost_rules::sim::Country {
+                multiplay_passive: Some(p),
+                ..Default::default()
+            };
+            r.sim.countries.insert(NEUTRAL.into(), c);
+        }
+        if let Some(p) = special_passive {
+            countries.push(SPECIAL.into());
+            let c = glasnost_rules::sim::Country {
+                multiplay_passive: Some(p),
+                ..Default::default()
+            };
+            r.sim.countries.insert(SPECIAL.into(), c);
+        }
+        Arc::new(SimRules::new(&r, "synthetic-mission"))
+    }
+
+    fn mission_setup(rules: &SimRules) -> GameSetup {
+        let players = [
+            Player {
+                name: "crew".into(),
+                country: "Alphaland".into(),
+                start: Some(0),
+                ai: false,
+                values: HouseValues {
+                    team: Some(1),
+                    colour: Some(0),
+                    ..Default::default()
+                },
+            },
+            Player {
+                name: "guard".into(),
+                country: "Betaland".into(),
+                start: Some(1),
+                ai: true,
+                values: HouseValues {
+                    team: Some(2),
+                    colour: Some(1),
+                    ..Default::default()
+                },
+            },
+        ];
+        let mut s = skirmish(
+            rules,
+            &players,
+            Settings {
+                credits: Some(0),
+                short_game: Some(false),
+                crates: Some(false),
+                ..Default::default()
+            },
+            0,
+            42,
+        );
+        s.bases = false;
+        s
+    }
+
+    fn sample_opening() -> MissionOpening {
+        MissionOpening {
+            houses: vec![
+                MissionHouse {
+                    id: "crew".into(),
+                    role: MissionHouseRole::Human,
+                    country: "Alphaland".into(),
+                    team: 1,
+                    start: 0,
+                    credits: 750,
+                },
+                MissionHouse {
+                    id: "guard".into(),
+                    role: MissionHouseRole::Ai,
+                    country: "Betaland".into(),
+                    team: 2,
+                    start: 1,
+                    credits: 350,
+                },
+            ],
+            forces: vec![
+                MissionForce {
+                    kind: MissionForceKind::Unit,
+                    rule_id: "WALKER".into(),
+                    owner: MissionForceOwner::House(0),
+                    cell: testkit::mid(32, -4, 0),
+                    facing: 64,
+                },
+                MissionForce {
+                    kind: MissionForceKind::Unit,
+                    rule_id: "WALKER".into(),
+                    owner: MissionForceOwner::House(1),
+                    cell: testkit::mid(32, 4, 0),
+                    facing: 128,
+                },
+            ],
+            waypoints: vec![MissionWaypoint {
+                id: "rally".into(),
+                cell: testkit::mid(32, 0, 0),
+            }],
+            zones: vec![MissionZone {
+                id: "center".into(),
+                x1: testkit::mid(32, -1, -1).x,
+                y1: testkit::mid(32, -1, -1).y,
+                x2: testkit::mid(32, 1, 1).x,
+                y2: testkit::mid(32, 1, 1).y,
+            }],
+        }
+    }
+
+    #[test]
+    fn new_mission_game_places_forces_sets_credits_and_validates_auxiliaries() {
+        let map = mission_map();
+        let rules = mission_rules(Some(true), Some(true));
+        let setup = mission_setup(&rules);
+        let mut opening = sample_opening();
+        opening.forces.push(MissionForce {
+            kind: MissionForceKind::Unit,
+            rule_id: "WALKER".into(),
+            owner: MissionForceOwner::Neutral,
+            cell: testkit::mid(32, 0, 2),
+            facing: 0,
+        });
+
+        let w = new_mission_game(
+            Arc::clone(&rules),
+            &map,
+            testkit::catalogue(),
+            &setup,
+            &opening,
+            false,
+        )
+        .unwrap();
+        assert!(w.object_cap_active());
+        assert_eq!(w.houses[0].credits, 750);
+        assert_eq!(w.houses[1].credits, 350);
+        assert!(crate::econ::victory::contender(&w, HouseId(0)));
+        assert!(crate::econ::victory::contender(&w, HouseId(1)));
+        assert!(!crate::econ::victory::contender(&w, HouseId(2)));
+        assert!(!crate::econ::victory::contender(&w, HouseId(3)));
+        assert!(crate::econ::victory::passes(&w, HouseId(0)));
+        assert!(crate::econ::victory::passes(&w, HouseId(1)));
+
+        // Non-passive Neutral house rejected with role-specific diagnostic.
+        let bad_neutral = mission_rules(Some(false), Some(true));
+        let err = new_mission_game(
+            Arc::clone(&bad_neutral),
+            &map,
+            testkit::catalogue(),
+            &mission_setup(&bad_neutral),
+            &sample_opening(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Neutral"), "{err}");
+
+        // Non-passive Special house rejected with role-specific diagnostic.
+        let bad_special = mission_rules(Some(true), Some(false));
+        let err = new_mission_game(
+            Arc::clone(&bad_special),
+            &map,
+            testkit::catalogue(),
+            &mission_setup(&bad_special),
+            &sample_opening(),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Special"), "{err}");
+
+        // Missing Neutral house rejects Neutral force owner.
+        let no_neutral = mission_rules(None, None);
+        assert!(
+            new_mission_game(
+                Arc::clone(&no_neutral),
+                &map,
+                testkit::catalogue(),
+                &mission_setup(&no_neutral),
+                &opening,
+                false,
+            )
+            .is_err()
+        );
+
+        // Overlapping force cells are rejected.
+        let mut overlap = sample_opening();
+        overlap.forces[1].cell = overlap.forces[0].cell;
+        assert!(
+            new_mission_game(
+                Arc::clone(&rules),
+                &map,
+                testkit::catalogue(),
+                &setup,
+                &overlap,
+                false,
+            )
+            .is_err()
+        );
+
+        // setup.bases == true is rejected.
+        let mut bad_bases = setup.clone();
+        bad_bases.bases = true;
+        assert!(
+            new_mission_game(
+                Arc::clone(&rules),
+                &map,
+                testkit::catalogue(),
+                &bad_bases,
+                &sample_opening(),
+                false,
+            )
+            .is_err()
+        );
+    }
+}

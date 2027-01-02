@@ -414,6 +414,8 @@ pub struct Replay {
     pub ticks: i32,
     /// Canonical mod values fixed at match start, including declared defaults.
     pub mod_options: ModOptions,
+    /// Authoritative mission identity when this replay belongs to a campaign mission (`#631`).
+    pub mission: Option<crate::mission::MissionKey>,
 }
 
 // spec: S-0213 claim 16c. A route can queue a point after the order
@@ -436,6 +438,7 @@ impl Replay {
             orders: Vec::new(),
             ticks: 0,
             mod_options: ModOptions::default(),
+            mission: None,
         }
     }
 
@@ -472,13 +475,22 @@ impl Replay {
     /// commands whose relative position may change the result of an ability.
     pub fn pending_matches(&self, w: &World) -> bool {
         // spec: S-0213 claims 1–3. Orders are pending until the next step.
-        if self.orders.last().is_some_and(|o| o.0 > self.ticks)
+        if self.orders.first().is_some_and(|o| o.0 < 0)
+            || self.orders.last().is_some_and(|o| o.0 > self.ticks)
             || !self.orders.is_sorted_by_key(|o| o.0)
             || self.orders.iter().any(|o| matches!(o.2, Order::Routed(_)))
         {
             return false;
         }
         let mut queues: Vec<_> = w.houses.iter().map(pending_inputs).collect();
+        if w.econ.end.finished {
+            // nocite: design #631 R6 P2.1: finished saves carry no pending inputs
+            // and no orders at or beyond the completed tick count.
+            if self.orders.last().is_some_and(|o| o.0 >= self.ticks) {
+                return false;
+            }
+            return queues.iter_mut().all(|q| q.next().is_none());
+        }
         for (_, h, order) in self.due(self.ticks) {
             let i = usize::from(orders::pending_house(w, *h, order).0);
             if queues.get_mut(i).and_then(Iterator::next) != Some(order) {
@@ -513,6 +525,11 @@ impl Replay {
         if !self.mod_options.is_empty() {
             return Err(SaveError::Format(
                 "replay with mod options requires the Game driver".into(),
+            ));
+        }
+        if self.mission.is_some() {
+            return Err(SaveError::Format(
+                "mission replay requires the Game driver".into(),
             ));
         }
         if self.rules_hash != rules.hash {

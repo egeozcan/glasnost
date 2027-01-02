@@ -35,7 +35,9 @@ use moonseed::{
 use serde::{Deserialize, Serialize};
 
 use super::memory::{GameplayMemory, install_memory, read_memory};
-use super::{API_VERSION, EXT_PRELUDE, HUD_PRELUDE, PRELUDE, Program, VERSION, VmFault};
+use super::{
+    API_VERSION, EXT_PRELUDE, HUD_PRELUDE, MISSION_PRELUDE, PRELUDE, Program, VERSION, VmFault,
+};
 use crate::lua_host::{FUEL, LOG_PRELUDE, read_logs};
 
 const ROSTER_LIMIT: usize = 256; // nocite: design: gameplay observation budget
@@ -160,7 +162,9 @@ struct PendingToken {
 struct Handles {
     v2: bool,
     hud: bool,
+    mission: bool,
     options: Option<Table>,
+    mission_forbidden: Vec<moonseed::ObjectId>,
     unit_tables: BTreeMap<ObjectId, Table>,
     unit_ids: BTreeMap<moonseed::ObjectId, ObjectId>,
     building_tables: BTreeMap<ObjectId, Table>,
@@ -171,10 +175,11 @@ struct Handles {
 }
 
 impl Handles {
-    fn new(v2: bool, hud: bool) -> Self {
+    fn new(v2: bool, hud: bool, mission: bool) -> Self {
         Self {
             v2,
             hud,
+            mission,
             ..Self::default()
         }
     }
@@ -742,6 +747,7 @@ fn install(
     w: &World,
     p: &Program,
     batch: Batch<'_>,
+    mission_fns: Option<Table>,
 ) -> moonseed::Result<Handles> {
     let game: Table = rt.globals().raw_get(rt, "game")?;
     game.raw_set(rt, "version", VERSION)?;
@@ -762,7 +768,7 @@ fn install(
         game.raw_set(rt, "map", map_tbl)?;
     }
 
-    let mut handles = Handles::new(p.v2, p.hud);
+    let mut handles = Handles::new(p.v2, p.hud, p.mission.is_some());
     let entries = batch.options.as_slice().iter().map(|entry| {
         let value = match &entry.value {
             OptionValue::Bool(b) => Scalar::Bool(*b),
@@ -771,7 +777,61 @@ fn install(
         };
         (entry.key.as_str(), value)
     });
-    handles.options = options::install(rt, &game, entries)?;
+    if let (Some(meta), Some(fns)) = (p.mission_meta(), mission_fns) {
+        handles.mission_forbidden.push(fns.id());
+        let mission_backing = rt.create_table()?;
+        mission_backing.raw_set(rt, "id", meta.key.mission_id.as_str())?;
+
+        let houses_backing = rt.create_table()?;
+        for (hid, &idx) in &meta.houses {
+            houses_backing.raw_set(rt, hid.as_str(), i32::from(idx))?;
+        }
+        let houses_proxy = options::protect_mission_table(rt, houses_backing)?;
+        handles.mission_forbidden.push(houses_proxy.id());
+        mission_backing.raw_set(rt, "houses", houses_proxy)?;
+
+        let waypoints_backing = rt.create_table()?;
+        for (wid, cell) in &meta.waypoints {
+            let wp_backing = rt.create_table()?;
+            wp_backing.raw_set(rt, "x", cell.x)?;
+            wp_backing.raw_set(rt, "y", cell.y)?;
+            let wp_proxy = options::protect_mission_table(rt, wp_backing)?;
+            handles.mission_forbidden.push(wp_proxy.id());
+            waypoints_backing.raw_set(rt, wid.as_str(), wp_proxy)?;
+        }
+        let waypoints_proxy = options::protect_mission_table(rt, waypoints_backing)?;
+        handles.mission_forbidden.push(waypoints_proxy.id());
+        mission_backing.raw_set(rt, "waypoints", waypoints_proxy)?;
+
+        let zones_backing = rt.create_table()?;
+        for (zid, &(x1, y1, x2, y2)) in &meta.zones {
+            let z_backing = rt.create_table()?;
+            z_backing.raw_set(rt, "x1", x1)?;
+            z_backing.raw_set(rt, "y1", y1)?;
+            z_backing.raw_set(rt, "x2", x2)?;
+            z_backing.raw_set(rt, "y2", y2)?;
+            let z_proxy = options::protect_mission_table(rt, z_backing)?;
+            handles.mission_forbidden.push(z_proxy.id());
+            zones_backing.raw_set(rt, zid.as_str(), z_proxy)?;
+        }
+        let zones_proxy = options::protect_mission_table(rt, zones_backing)?;
+        handles.mission_forbidden.push(zones_proxy.id());
+        mission_backing.raw_set(rt, "zones", zones_proxy)?;
+
+        let objective_fn: Value = fns.raw_get(rt, "objective")?;
+        let transmit_fn: Value = fns.raw_get(rt, "transmit")?;
+        mission_backing.raw_set(rt, "objective", objective_fn)?;
+        mission_backing.raw_set(rt, "transmit", transmit_fn)?;
+
+        let (opt_proxy, mission_proxy) =
+            options::install_with_mission(rt, &game, entries, Some(mission_backing))?;
+        handles.options = opt_proxy;
+        if let Some(mp) = mission_proxy {
+            handles.mission_forbidden.push(mp.id());
+        }
+    } else {
+        handles.options = options::install(rt, &game, entries)?;
+    }
     let events = rt.create_table()?;
     let mut count: usize = 0;
     if let Some(facts) = batch.facts {
@@ -910,7 +970,7 @@ fn run_inner(
     detail: &mut Option<String>,
 ) -> Result<Output, Fault> {
     let mut registry = HostRegistry::new();
-    if !batch.options.is_empty() {
+    if !batch.options.is_empty() || program.mission.is_some() {
         options::register(&mut registry);
     }
     registry.function(QUERY_SYMBOL, NativePolicy::VmLocal, |cx| {
@@ -948,6 +1008,7 @@ fn run_inner(
 
     // Only install `EXT_PRELUDE` (PRNG, queries, v2 commands) for v2 programs
     // so legacy v1 programs run in a strictly v1-compatible environment.
+    let mut mission_fns: Option<Table> = None;
     let prng_tbl = if program.v2 {
         let init_prng = prior_prng.unwrap_or(prng_seed);
         let prng_tbl = rt.create_table()?;
@@ -965,6 +1026,13 @@ fn run_inner(
             globals.raw_set(&mut rt, "_changes", queue.clone())?;
             run_prelude(&mut rt, &HUD_PRELUDE, "api_hud:")?;
         }
+        if program.mission.is_some() {
+            let fns = rt.create_table()?;
+            globals.raw_set(&mut rt, "_changes", queue.clone())?;
+            globals.raw_set(&mut rt, "_mission_fns", fns.clone())?;
+            run_prelude(&mut rt, &MISSION_PRELUDE, "api_mission:")?;
+            mission_fns = Some(fns);
+        }
         Some(prng_tbl)
     } else {
         None
@@ -978,7 +1046,7 @@ fn run_inner(
     globals.raw_set(&mut rt, "memory", state_tbl.clone())?;
 
     let publisher_index = batch.publisher_index;
-    let mut handles = install(&mut rt, w, program, batch)?;
+    let mut handles = install(&mut rt, w, program, batch, mission_fns)?;
 
     // Execute user script with full `FUEL` budget and Wait API query handling.
     rt.load_main(&program.chunk)?;
@@ -1089,6 +1157,9 @@ fn run_inner(
             if let Some(options) = &handles.options {
                 forbidden.insert(options.id());
             }
+            for &id in &handles.mission_forbidden {
+                forbidden.insert(id);
+            }
             if let Some(ref prng_tbl) = prng_tbl {
                 forbidden.insert(prng_tbl.id());
             }
@@ -1131,7 +1202,10 @@ fn run_inner(
 
     if !hud_ops.is_empty() {
         let publisher = u8::try_from(publisher_index).map_err(|_| Fault::Value)?;
-        match mod_hud::stage_batch(w, publisher, &hud_ops) {
+        let mission_rules = program
+            .mission_meta()
+            .map(glasnost_sim::mission::MissionRuntimeMeta::hud_rules);
+        match mod_hud::stage_batch_with_mission(w, publisher, &hud_ops, mission_rules.as_ref()) {
             Ok(staged) => out.hud = Some(staged),
             Err(err) => {
                 *detail = Some(err.to_string());
@@ -1944,7 +2018,8 @@ fn map_hud_error(err: HudBatchError) -> Fault {
     match err {
         HudBatchError::BatchLimitExceeded
         | HudBatchError::CategoryLimitExceeded(_)
-        | HudBatchError::OfferIdOverflow => Fault::Budget,
+        | HudBatchError::OfferIdOverflow
+        | HudBatchError::DuplicateTransmission => Fault::Budget,
         HudBatchError::InvalidUnit => Fault::Target,
         HudBatchError::Disabled
         | HudBatchError::InactivePublisher
@@ -1955,7 +2030,10 @@ fn map_hud_error(err: HudBatchError) -> Fault {
         | HudBatchError::InvalidCell
         | HudBatchError::UnsubscribedChoice
         | HudBatchError::ModActionsUnavailable
-        | HudBatchError::InvalidChoiceOption => Fault::Value,
+        | HudBatchError::InvalidChoiceOption
+        | HudBatchError::ReservedKey
+        | HudBatchError::MissionOnly
+        | HudBatchError::UnknownMissionId => Fault::Value,
     }
 }
 
@@ -3098,6 +3176,36 @@ fn decode(
                 _ => unreachable!(),
             };
             hud_ops.push(op);
+        }
+        "mission_objective" => {
+            if !handles.mission || !handles.hud {
+                return Err(Fault::Value);
+            }
+            if hud_ops.len() >= mod_hud::MAX_BATCH_OPS {
+                *detail = Some(format!(
+                    "HUD commands exceeded limit of {} per batch",
+                    mod_hud::MAX_BATCH_OPS
+                ));
+                return Err(Fault::Budget);
+            }
+            let id = parse_hud_key(rt, &a2)?;
+            let status = parse_hud_status(rt, &a3)?;
+            hud_ops.push(HudOp::MissionObjective { id, status });
+        }
+        "mission_transmit" => {
+            if !handles.mission || !handles.hud {
+                return Err(Fault::Value);
+            }
+            if hud_ops.len() >= mod_hud::MAX_BATCH_OPS {
+                *detail = Some(format!(
+                    "HUD commands exceeded limit of {} per batch",
+                    mod_hud::MAX_BATCH_OPS
+                ));
+                return Err(Fault::Budget);
+            }
+            let id = parse_hud_key(rt, &a2)?;
+            let ticks = parse_hud_u32(&a3, 1, mod_hud::MAX_TICKS)?;
+            hud_ops.push(HudOp::MissionTransmit { id, ticks });
         }
         _ => return Err(Fault::Value),
     }
