@@ -201,7 +201,7 @@ impl LinkPlan {
             blocks: blocks.into(),
             generated_len: 0,
         };
-        let mut size = Some(0usize);
+        let mut size: Option<usize> = Some(0);
         plan.fragments(|part| size = size.and_then(|n| n.checked_add(part.len())));
         plan.generated_len = size
             .filter(|&n| n <= GENERATED_LIMIT)
