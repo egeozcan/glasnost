@@ -13,6 +13,7 @@ mod vm;
 use std::sync::{Arc, LazyLock};
 
 use glasnost_sim::gameplay::{ApplyCtx, EventKind, Events, Interests};
+use glasnost_sim::mission::MissionRuntimeMeta;
 use glasnost_sim::mod_options::ModOptions;
 use glasnost_sim::save::{Replay, SaveError};
 use glasnost_sim::tick::ticks_run;
@@ -49,6 +50,8 @@ const API: &str = include_str!("api.lua"); // nocite: design: gameplay v1 helper
 const EXT_API: &str = include_str!("api_ext.lua"); // nocite: design: gameplay v2 helpers
 // nocite: design: #634 gameplay HUD helpers
 const HUD_API: &str = include_str!("api_hud.lua");
+// nocite: design #631 gameplay mission helpers
+const MISSION_API: &str = include_str!("api_mission.lua");
 // nocite: design: immutable helper bytecode
 static PRELUDE: LazyLock<CompiledChunk> =
     LazyLock::new(|| glasnost_lua::compile(API, b"=api").expect("checked gameplay API"));
@@ -58,6 +61,10 @@ static EXT_PRELUDE: LazyLock<CompiledChunk> =
 // nocite: design: #634 immutable HUD helper bytecode
 static HUD_PRELUDE: LazyLock<CompiledChunk> = LazyLock::new(|| {
     glasnost_lua::compile(HUD_API, b"=api_hud").expect("checked gameplay HUD API")
+});
+// nocite: design #631 immutable mission helper bytecode
+static MISSION_PRELUDE: LazyLock<CompiledChunk> = LazyLock::new(|| {
+    glasnost_lua::compile(MISSION_API, b"=api_mission").expect("checked gameplay mission API")
 });
 
 /// Optional v2 manifest options for a gameplay script.
@@ -105,6 +112,7 @@ pub struct Program {
     override_victory: bool,
     hud: bool,
     v2: bool,
+    mission: Option<Arc<MissionRuntimeMeta>>,
     digest: [u8; 32], // nocite: SHA-256
 }
 
@@ -235,7 +243,38 @@ impl Program {
             override_victory: options.override_victory,
             hud: options.hud,
             v2,
+            mission: None,
             digest: hash.finalize().into(),
+        })
+    }
+
+    /// Return an immutable clone bound once to a validated campaign mission
+    /// (`#631`). Requires `api_version == 2`, `hud == true`, and the `start`
+    /// event. Legacy non-mission program digests remain completely unchanged.
+    // nocite: design #631 domain-separated mission controller identity
+    pub fn bind_mission(&self, meta: &MissionRuntimeMeta) -> Result<Self, String> {
+        if self.mission.is_some() {
+            return Err("gameplay program is already bound to a mission".into());
+        }
+        if !self.v2 || !self.hud || !self.start {
+            return Err(
+                "mission controller must declare api_version 2, hud = true, and the start event"
+                    .into(),
+            );
+        }
+        meta.validate()?;
+        let mut hash = Sha256::new();
+        hash.update(b"glasnost-mission-program-v1\0");
+        hash.update(self.digest);
+        hash.update((MISSION_API.len() as u32).to_le_bytes());
+        hash.update(MISSION_API);
+        let meta_bytes = meta.canonical_bytes();
+        hash.update((meta_bytes.len() as u32).to_le_bytes());
+        hash.update(&meta_bytes);
+        Ok(Self {
+            mission: Some(Arc::new(meta.clone())),
+            digest: hash.finalize().into(),
+            ..self.clone()
         })
     }
 
@@ -243,6 +282,16 @@ impl Program {
     // nocite: SHA-256
     pub fn digest(&self) -> &[u8; 32] {
         &self.digest
+    }
+
+    /// Whether this program subscribes to the opening `start` event.
+    pub fn has_start_event(&self) -> bool {
+        self.start
+    }
+
+    /// Bound campaign mission runtime metadata, if this is a mission controller.
+    pub fn mission_meta(&self) -> Option<&MissionRuntimeMeta> {
+        self.mission.as_deref()
     }
 
     /// The gameplay API version active for this program (`1` or `2`).
@@ -377,6 +426,12 @@ impl Scripts {
                 "expected 1 to {MAX_SCRIPTS} gameplay scripts"
             )));
         }
+        let mission_count = programs.iter().filter(|p| p.mission.is_some()).count();
+        if mission_count > 0 && programs.len() != 1 {
+            return Err(SaveError::Format(
+                "mission controller must be the sole gameplay script".into(),
+            ));
+        }
         Ok(Self {
             programs: programs.to_vec(),
             states: programs
@@ -399,6 +454,21 @@ impl Scripts {
     /// The locally approved programs, never read from a save.
     pub(crate) fn programs(&self) -> &[Program] {
         &self.programs
+    }
+
+    /// Bound campaign mission runtime metadata when this script set is a
+    /// single mission controller (`#631`).
+    pub fn mission_meta(&self) -> Option<&MissionRuntimeMeta> {
+        if self.programs.len() == 1 {
+            self.programs[0].mission_meta()
+        } else {
+            None
+        }
+    }
+
+    /// Whether the sole mission controller has recorded a fault (`#631`).
+    pub fn controller_faulted(&self) -> bool {
+        self.mission_meta().is_some() && self.states.first().is_some_and(|s| s.fault.is_some())
     }
 
     /// Whether any installed program overrides default victory/elimination checks.

@@ -8,10 +8,11 @@ use crate::game::mod_package::Work;
 use bytes::Bytes;
 use glasnost_net::lobby::{
     MapChoice,
-    content::{FileInfo, MAX_LAYOUT, Offer},
+    content::{FileInfo, MAX_LAYOUT, MissionOffer, Offer},
 };
 use glasnost_sim::{
     deathmatch::Mode,
+    mission::shared_inputs_digest,
     orders::{self, Order},
     save::{FORMAT_VERSION, Replay, accepted_replay_version},
     world::HouseRole,
@@ -33,6 +34,8 @@ const MAX_ORDERS: usize = 250_000;
 const HEADER: usize = 8 + 4 + 32;
 const MAX_PARTS: usize = Index::COUNT + 32;
 const OPTIONS_FEATURE: &str = "mod-options-v1";
+/// Required GLASMCH feature marking a scripted campaign mission recording (`#631`).
+pub(super) const CAMPAIGN_FEATURE: &str = "campaign-v1";
 
 #[derive(Deserialize, Serialize)]
 struct Manifest<C> {
@@ -70,6 +73,11 @@ fn text(s: &str, max: usize) -> bool {
 
 fn check(core: &Core) -> Result<(), String> {
     core.check_roster_options()?;
+    if core.origin.is_disputed() && (core.kind == Kind::Save || !core.requires_campaign()) {
+        return Err(
+            "Disputed provenance is only allowed on read-only campaign mission replays.".into(),
+        );
+    }
     let r = &core.journal;
     let s = &r.setup;
     let houses = s.houses.len();
@@ -145,6 +153,106 @@ fn check(core: &Core) -> Result<(), String> {
     if !core.mods.is_empty() && Offer::new(core.mods.clone(), None).is_none() {
         return Err("The mod list is invalid or too large. Check the original ZIPs.".into());
     }
+    if let Some(mission) = &r.mission {
+        mission
+            .validate()
+            .map_err(|why| format!("The campaign mission identity is invalid: {why}"))?;
+        if core.loose_rules || core.loose_ai {
+            return Err("Campaign mission recordings cannot use loose --rules or --lua-ai.".into());
+        }
+        if s.bases
+            || s.unit_count != 0
+            || s.dummy
+            || s.skirmish.mode != Mode::Standard
+            || players < 2
+            || !r.rules_hash.contains(glasnost_ai::game::MISSION_TAG)
+            || !glasnost_ai::gameplay::required_by(r)
+        {
+            return Err(
+                "This campaign mission recording has an invalid mission setup or controller tag."
+                    .into(),
+            );
+        }
+        let mut seen_ai = false;
+        let mut human_count = 0usize;
+        let mut ai_count = 0usize;
+        for h in &s.houses[..players] {
+            if !h.human {
+                return Err(
+                    "Campaign mission player houses must have human participation enabled.".into(),
+                );
+            }
+            if h.ai {
+                seen_ai = true;
+                ai_count += 1;
+            } else {
+                if seen_ai {
+                    return Err(
+                        "Campaign mission human houses must precede AI houses in authored order."
+                            .into(),
+                    );
+                }
+                human_count += 1;
+            }
+        }
+        if human_count == 0 || ai_count == 0 || (s.skirmish.network && human_count < 2) {
+            return Err("Campaign mission player counts disagree with mission mode.".into());
+        }
+        if core.raw_source {
+            if core.kind != Kind::Replay
+                || core.origin != Origin::Unverified
+                || !core.mods.is_empty()
+                || core.roster.is_some()
+            {
+                return Err("Raw campaign replay metadata is inconsistent.".into());
+            }
+        } else {
+            if core.mods.is_empty() {
+                return Err(
+                    "Framed campaign mission recordings must list their shared mod ZIPs.".into(),
+                );
+            }
+            let digests: Vec<[u8; 32]> = core.mods.iter().map(|m| m.zip.digest).collect();
+            if shared_inputs_digest(&digests) != mission.shared_inputs_digest {
+                return Err(
+                    "The recorded mod list disagrees with the campaign mission's shared input digest."
+                        .into(),
+                );
+            }
+            if !core
+                .mods
+                .iter()
+                .any(|m| m.zip.digest == mission.owner_zip_sha256 && m.scripts.gameplay > 0)
+            {
+                return Err(
+                    "The campaign mission's owner mod ZIP is missing from the recording.".into(),
+                );
+            }
+            if s.skirmish.network {
+                let Some(roster) = &core.roster else {
+                    return Err(
+                        "Framed co-op campaign recordings must include their player roster.".into(),
+                    );
+                };
+                if !roster.shared_scripts
+                    || roster.setup.option_layout_selected
+                    || Offer::with_mission(
+                        core.mods.clone(),
+                        MissionOffer {
+                            key: mission.clone(),
+                            map: core.map.clone(),
+                            setup: roster.setup.clone(),
+                        },
+                    )
+                    .is_none()
+                {
+                    return Err(
+                        "The saved co-op campaign seats or mission setup are invalid.".into(),
+                    );
+                }
+            }
+        }
+    }
     let mut previous = 0;
     for (tick, house, order) in &r.orders {
         if !(previous..=r.ticks).contains(tick)
@@ -174,6 +282,14 @@ impl MatchFile {
         limit: usize,
     ) -> Result<Vec<u8>, String> {
         check(&self.core)?;
+        if self.core.raw_source && self.core.requires_campaign() {
+            return Err(
+                "Raw campaign mission replays cannot be re-exported as framed match files.".into(),
+            );
+        }
+        if self.core.requires_campaign() && self.layout.is_some() {
+            return Err("Campaign mission recordings cannot attach a generated map layout.".into());
+        }
         self.core.check_layout(self.layout.is_some())?;
         let mut sections = Vec::new();
         let packed;
@@ -238,6 +354,10 @@ impl MatchFile {
         if self.core.requires_options() {
             // Earlier readers reject any feature beyond journal-v1.
             manifest.required.push(OPTIONS_FEATURE.into());
+        }
+        if self.core.requires_campaign() {
+            // Earlier readers reject campaign-v1.
+            manifest.required.push(CAMPAIGN_FEATURE.into());
         }
         let room_core;
         if room {
@@ -416,13 +536,16 @@ impl MatchFile {
             return Err("The match has unexpected data past its end.".into());
         }
         core.check_layout(external_layout || layout.is_some())?;
+        if core.requires_campaign() && (external_layout || layout.is_some()) {
+            return Err("Campaign mission recordings cannot use a generated map layout.".into());
+        }
         if !core.current_layout() {
             warnings.push("Older state layout. Using the order history.".into());
         } else if core.kind == Kind::Save && snapshot.is_none() {
             warnings.push("Snapshot unavailable. Rebuild from orders.".into());
         }
         if core.hash.is_empty() && core.receipt_v1.is_none() {
-            core.origin = Origin::Unverified;
+            core.origin = core.origin.max(Origin::Unverified);
         }
         let original_count = core.bookmarks.len();
         core.bookmarks
@@ -478,7 +601,11 @@ impl MatchFile {
                 label: journal.map.clone(),
                 starts: 0,
             },
-            layers: Default::default(),
+            layers: if journal.mission.is_some() {
+                super::Layers::PLAY_FIXES
+            } else {
+                Default::default()
+            },
             mods: vec![],
             loose_ai: false,
             loose_rules: false,
@@ -490,6 +617,7 @@ impl MatchFile {
             receipt_v1: None,
             journal,
             skipped_metadata: false,
+            raw_source: true,
         };
         check(&core)?;
         Ok(Self {
@@ -543,11 +671,12 @@ fn read_manifest(header: &[u8], warnings: &mut Vec<String>) -> Result<ParsedMani
             m.min_reader
         ));
     }
-    if let Some(feature) = m
-        .required
-        .iter()
-        .find(|f| !matches!(f.as_str(), "journal-v1" | OPTIONS_FEATURE))
-    {
+    if let Some(feature) = m.required.iter().find(|f| {
+        !matches!(
+            f.as_str(),
+            "journal-v1" | OPTIONS_FEATURE | CAMPAIGN_FEATURE
+        )
+    }) {
         return Err(format!(
             "Update Glasnost for required feature {}.",
             feature.chars().take(40).collect::<String>()
@@ -624,6 +753,19 @@ fn read_manifest(header: &[u8], warnings: &mut Vec<String>) -> Result<ParsedMani
         .count();
     if marked != usize::from(core.requires_options()) {
         return Err("The required mod-options-v1 feature and recorded inputs disagree.".into());
+    }
+    let campaign_marked = m
+        .required
+        .iter()
+        .filter(|f| f.as_str() == CAMPAIGN_FEATURE)
+        .count();
+    if campaign_marked != usize::from(core.requires_campaign()) {
+        return Err("The required campaign-v1 feature and recorded inputs disagree.".into());
+    }
+    if core.origin.is_disputed() && (core.kind == Kind::Save || !core.requires_campaign()) {
+        return Err(
+            "Disputed provenance is only allowed on read-only campaign mission replays.".into(),
+        );
     }
     if m.skipped_metadata || core.skipped_metadata || core.view.skipped_metadata {
         warnings.push("Unknown optional metadata skipped. New copies leave it out.".into());

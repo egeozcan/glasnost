@@ -430,6 +430,32 @@ struct Speech {
     voice: Voice,
 }
 
+/// Which volume bus and hold rule a replaceable campaign cue follows.
+// nocite: design #631
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CueBus {
+    /// Scaled by the voice volume option and held with sound playback
+    /// (`sounds_held`); mixes alongside announcements and background music.
+    Voice,
+    /// Scaled by the music volume option and held with music playback
+    /// (`music_held`); silences and holds the underlying music playlist until
+    /// it finishes or is stopped.
+    Music,
+}
+
+/// A replaceable campaign audio cue streaming raw WAVE bytes.
+// nocite: design #631
+#[derive(Clone, Debug)]
+struct CueVoice {
+    bus: CueBus,
+    voice: MusicVoice,
+}
+
+/// The player's voice volume option, 0 … 16384, as a 16.16 gain.
+fn voice_gain(option: i32) -> i64 {
+    (1i64 << 16) * i64::from(option.clamp(0, FULL)) / i64::from(FULL)
+}
+
 /// The mixer.
 #[derive(Clone, Debug)]
 pub struct Mixer {
@@ -454,6 +480,8 @@ pub struct Mixer {
     /// The player's voice volume option, 0 … 16384 (announcements).
     voice_option: i32,
     speech: Option<Speech>,
+    /// Dedicated replaceable campaign audio cue slot (nocite: design #631).
+    cue: Option<CueVoice>,
     /// The music track playing (S-0703), and our own music volume,
     /// 0 … 16384.
     music: Option<MusicVoice>,
@@ -498,6 +526,7 @@ impl Mixer {
             // spec: S-0701 claim 35 (the voice option is at full unless the player sets it)
             voice_option: FULL,
             speech: None,
+            cue: None,
             music: None,
             music_interrupted: false,
             music_held: false,
@@ -572,6 +601,41 @@ impl Mixer {
         self.music_interrupted = false;
     }
 
+    /// Starts a streaming campaign audio cue from shared raw WAVE bytes on
+    /// `bus`, validating decoded size (≤ 16 MiB) and duration (≤ 120 s) and
+    /// replacing any previous cue immediately.
+    // nocite: design #631
+    pub fn play_cue(&mut self, bytes: Arc<Vec<u8>>, bus: CueBus) -> Result<(), String> {
+        let info = crate::bank::validate_wav_within_duration(
+            &bytes,
+            crate::bank::MAX_CUE_DECODED_BYTES,
+            crate::bank::MAX_CUE_SECONDS,
+        )?;
+        let voice = MusicVoice::new(info, bytes, self.rate);
+        self.cue = Some(CueVoice { bus, voice });
+        Ok(())
+    }
+
+    /// Stops any active campaign audio cue immediately.
+    // nocite: design #631
+    pub fn stop_cue(&mut self) {
+        self.cue = None;
+    }
+
+    /// Whether a campaign audio cue is loaded and unfinished.
+    // nocite: design #631
+    pub fn has_cue(&self) -> bool {
+        self.cue.as_ref().is_some_and(|c| !c.voice.finished())
+    }
+
+    /// Whether a [`CueBus::Music`] campaign audio cue is loaded and unfinished.
+    // nocite: design #631
+    pub fn has_music_cue(&self) -> bool {
+        self.cue
+            .as_ref()
+            .is_some_and(|c| c.bus == CueBus::Music && !c.voice.finished())
+    }
+
     /// Whether a screen voice ended early since the last update.
     pub(crate) fn take_music_interruption(&mut self) -> bool {
         std::mem::take(&mut self.music_interrupted)
@@ -607,18 +671,29 @@ impl Mixer {
     }
 
     /// Whether [`Self::render`] would output pure silence with no voice
-    /// advancing (no playing channel, no announcement, and no unheld music).
+    /// advancing (no playing channel, no announcement, no unheld campaign cue,
+    /// and no unheld music).
     ///
-    /// An active unheld music voice is never considered idle even when the
-    /// music volume is 0, so rendering still advances it (S-0703 claim 3).
+    /// An active unheld music voice or campaign cue is never considered idle
+    /// even when its volume is 0, so rendering still advances it (S-0703
+    /// claim 3; nocite: design #631).
     pub fn is_idle(&self) -> bool {
+        let voice_cue_active = self
+            .cue
+            .as_ref()
+            .is_some_and(|c| c.bus == CueBus::Voice && !c.voice.finished());
+        let music_cue_active = self
+            .cue
+            .as_ref()
+            .is_some_and(|c| c.bus == CueBus::Music && !c.voice.finished());
         let sounds_idle = self.sounds_held
             || (self.speech.is_none()
+                && !voice_cue_active
                 && !self
                     .channels
                     .iter()
                     .any(|c| c.is_some_and(|i| self.instances[i].phase == Phase::Playing)));
-        let music_idle = self.music.is_none() || self.music_held;
+        let music_idle = self.music_held || (self.music.is_none() && !music_cue_active);
         sounds_idle && music_idle
     }
 
@@ -846,8 +921,9 @@ impl Mixer {
         }
     }
 
-    /// Stops every instance and the announcement, leaving the music voice in
-    /// place (used while a suspended browser output waits for a user gesture).
+    /// Stops every instance and the announcement, leaving the music voice and
+    /// any campaign cue in place (used while a suspended browser output waits
+    /// for a user gesture).
     pub fn clear_sounds(&mut self) {
         self.instances.clear();
         self.anchors.clear();
@@ -855,9 +931,10 @@ impl Mixer {
         self.speech = None;
     }
 
-    /// Stops every instance, the announcement and the music.
+    /// Stops every instance, the announcement, the campaign cue and the music.
     pub fn clear(&mut self) {
         self.clear_sounds();
+        self.stop_cue();
         self.set_music(None);
     }
 
@@ -1344,18 +1421,50 @@ impl Mixer {
         }
         if let Some(s) = self.speech.as_mut().filter(|_| !self.sounds_held) {
             // spec: S-0701 claim 35 (announcements skip the master level and the sound volume option; the voice option is at full, centred)
-            let unity = 1i64 << 16;
             // The player's voice option scales the announcement (a client setting; at full it is unity).
-            let g = unity * i64::from(self.voice_option) / i64::from(FULL);
+            let g = voice_gain(self.voice_option);
             mix(&mut s.voice, &mut self.acc, 0, frames, g, g);
             if (s.voice.pos >> 32) as usize >= s.voice.clip.frames() {
                 self.speech = None;
             }
         }
-        if let Some(m) = self.music.as_mut().filter(|_| !self.music_held) {
+        let mut music_from = 0usize;
+        let mut music_blocked = false;
+        if let Some(cue) = self.cue.as_mut() {
+            match cue.bus {
+                CueBus::Voice if !self.sounds_held => {
+                    let g = voice_gain(self.voice_option);
+                    cue.voice.mix(&mut self.acc, g);
+                    if cue.voice.finished() {
+                        self.cue = None;
+                    }
+                }
+                CueBus::Music if !self.music_held => {
+                    let g = crate::music::music_gain(self.music_option);
+                    let mixed = cue.voice.mix_frames(&mut self.acc, g);
+                    if cue.voice.finished() {
+                        self.cue = None;
+                        music_from = mixed;
+                    } else {
+                        music_blocked = true;
+                    }
+                }
+                CueBus::Music => {
+                    music_blocked = true;
+                }
+                CueBus::Voice => {}
+            }
+        }
+        if !music_blocked
+            && music_from < frames
+            && let Some(m) = self.music.as_mut().filter(|_| !self.music_held)
+        {
             // spec: S-0701 claim 30 (lost focus: the held track is silent and resumes from the point it had reached)
             // nocite: our own UI (music skips the master level and the sound option; only our music volume scales it, Q-1700 question 5 open)
-            m.mix(&mut self.acc, crate::music::music_gain(self.music_option));
+            m.mix(
+                &mut self.acc[music_from * 2..],
+                crate::music::music_gain(self.music_option),
+            );
             if m.finished() {
                 self.music_interrupted = !m.played_out();
                 self.music = None;

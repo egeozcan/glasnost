@@ -455,7 +455,7 @@ impl Bot {
                 self.outcome(c);
                 self.finish(now, None);
             }
-            Screen::Setup | Screen::Settings => {
+            Screen::Setup | Screen::Settings | Screen::Campaigns => {
                 self.finish(now, Some("the client left the network screens".into()));
             }
         }

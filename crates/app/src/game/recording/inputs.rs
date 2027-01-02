@@ -9,6 +9,7 @@ use glasnost_net::lobby::{
     MapChoice,
     content::{MAX_MODS, ModInfo},
 };
+use glasnost_sim::mission::{MissionKey, shared_inputs_digest};
 
 use super::{MatchFile, Origin, Roster};
 use crate::game::{
@@ -140,14 +141,179 @@ impl From<String> for InputError {
 
 /// One row for each original archive, in file order. Extra maps or loose
 /// inputs may also be supplied by an explicitly chosen additional mod.
+///
+/// For raw campaign mission replays (`raw_source && requires_campaign()`),
+/// `raw_candidates` holds the staged ordered list of local shared-eligible ZIPs
+/// verified against `raw_mission`'s exact `shared_inputs_digest` and owner ZIP.
 #[derive(Clone)]
 pub(in crate::game) struct Dependencies {
     pub rows: Vec<Source>,
     pub extra: Vec<Added>,
+    pub raw_candidates: Vec<Arc<ModPackage>>,
+    raw_mission: Option<MissionKey>,
 }
 
 impl Dependencies {
+    fn check_raw_candidates(
+        candidates: &[Arc<ModPackage>],
+        key: &MissionKey,
+    ) -> Result<(), String> {
+        if candidates.is_empty() {
+            return Err(format!(
+                "Add the exact shared mod ZIPs (in order) for campaign '{}' mission '{}'.",
+                key.owner_id, key.mission_id
+            ));
+        }
+        if candidates.len() > MAX_MODS {
+            return Err(format!("Choose at most {MAX_MODS} mods for this match."));
+        }
+        let mut library = ModLibrary::default();
+        let mut digests = Vec::with_capacity(candidates.len());
+        let mut found_owner = false;
+        for pkg in candidates {
+            if !pkg.is_shared_eligible() {
+                return Err(COSMETIC_ONLY_REJECT.into());
+            }
+            library.add(pkg.clone())?;
+            digests.push(pkg.zip_sha256());
+            if pkg.zip_sha256() == key.owner_zip_sha256 {
+                if pkg.id() != Some(key.owner_id.as_str())
+                    || pkg.version() != Some(key.owner_version.as_str())
+                {
+                    return Err(format!(
+                        "Owner ZIP metadata disagrees with campaign '{}' version '{}'.",
+                        key.owner_id, key.owner_version
+                    ));
+                }
+                let Some(campaign) = pkg.campaign() else {
+                    return Err(format!(
+                        "Owner ZIP '{}' does not declare a campaign.",
+                        pkg.name()
+                    ));
+                };
+                if campaign.mission(&key.mission_id).is_none() {
+                    return Err(format!(
+                        "Campaign '{}' does not declare mission '{}'.",
+                        key.owner_id, key.mission_id
+                    ));
+                }
+                let Some((_, _, map_meta)) = pkg.find_mission_map(&key.map_name) else {
+                    return Err(format!(
+                        "Campaign '{}' does not contain mission map '{}'.",
+                        key.owner_id, key.map_name
+                    ));
+                };
+                if map_meta.sha256() != key.map_sha256 {
+                    return Err(format!(
+                        "Mission map '{}' digest disagrees with the recording.",
+                        key.map_name
+                    ));
+                }
+                found_owner = true;
+            }
+        }
+        library.check_active_budget()?;
+        if !found_owner {
+            return Err(format!(
+                "Missing campaign owner ZIP '{}' ({}) for mission '{}'.",
+                key.owner_id, key.owner_version, key.mission_id
+            ));
+        }
+        if shared_inputs_digest(&digests) != key.shared_inputs_digest {
+            return Err(
+                "The staged mod ZIPs or their order do not match the mission's recorded shared inputs."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn verify_resolved_mission_set(
+        set: &ModSet,
+        key: &MissionKey,
+        expected_map_hash: &str,
+        options: &glasnost_sim::mod_options::ModOptions,
+    ) -> Result<MapChoice, String> {
+        if set.shared_inputs_digest() != key.shared_inputs_digest {
+            return Err(
+                "Resolved shared mod ZIPs disagree with the campaign mission's recorded input digest."
+                    .into(),
+            );
+        }
+        let Some(active) = set.campaign_by_owner(&key.owner_id) else {
+            return Err(format!(
+                "Campaign owner '{}' is missing from the resolved mod set.",
+                key.owner_id
+            ));
+        };
+        if active.campaign.owner_version() != key.owner_version
+            || active.package.zip_sha256() != key.owner_zip_sha256
+        {
+            return Err(format!(
+                "Campaign owner '{}' version or ZIP digest differs from the recording.",
+                key.owner_id
+            ));
+        }
+        if active.campaign.mission(&key.mission_id).is_none() {
+            return Err(format!(
+                "Campaign '{}' does not contain mission '{}'.",
+                key.owner_id, key.mission_id
+            ));
+        }
+        let Some((_, map, map_meta)) = set.mission_map_with_meta(&key.owner_id, &key.map_name)
+        else {
+            return Err(format!(
+                "Campaign '{}' is missing mission map '{}'.",
+                key.owner_id, key.map_name
+            ));
+        };
+        if map_meta.sha256() != key.map_sha256 || map.hash != expected_map_hash {
+            return Err(format!(
+                "Mission map '{}' differs from the recorded mission map.",
+                key.map_name
+            ));
+        }
+        set.option_constraints().validate(options).map_err(|why| {
+            format!("The recorded mission mod options do not match these ZIPs. {why}")
+        })?;
+        Ok(MapChoice {
+            hash: map.hash.clone(),
+            label: super::map_label(map.entry.label.clone()),
+            starts: map.entry.starts,
+        })
+    }
+
     pub fn new(file: &MatchFile, library: &ModLibrary, active: Option<&ModSet>) -> Self {
+        if file.core.raw_source && file.core.requires_campaign() {
+            let suggested: Vec<Arc<ModPackage>> = if let Some(set) = active {
+                set.packages
+                    .iter()
+                    .filter(|p| p.is_shared_eligible())
+                    .cloned()
+                    .collect()
+            } else {
+                library
+                    .active()
+                    .filter(|p| p.is_shared_eligible())
+                    .cloned()
+                    .collect()
+            };
+            let raw_candidates = if !suggested.is_empty() && suggested.len() <= MAX_MODS {
+                let mut check_lib = ModLibrary::default();
+                let fits = suggested.iter().all(|p| check_lib.add(p.clone()).is_ok())
+                    && check_lib.check_active_budget().is_ok();
+                if fits { suggested } else { Vec::new() }
+            } else {
+                Vec::new()
+            };
+            return Self {
+                rows: Vec::new(),
+                extra: Vec::new(),
+                raw_candidates,
+                raw_mission: file.core.journal.mission.clone(),
+            };
+        }
+        let campaign = file.core.requires_campaign();
         let local = |name: &str| {
             library
                 .entries
@@ -177,7 +343,7 @@ impl Dependencies {
                     Source::InUse(p.clone())
                 } else if file.zips[i].is_some() {
                     Source::Included
-                } else if let Some(p) = found {
+                } else if !campaign && let Some(p) = found {
                     Source::Changed {
                         package: p,
                         selected: true,
@@ -191,11 +357,88 @@ impl Dependencies {
         Self {
             rows,
             extra: Vec::new(),
+            raw_candidates: Vec::new(),
+            raw_mission: None,
         }
     }
 
     pub fn exact(&self) -> bool {
-        self.rows.iter().all(Source::exact) && self.extra.is_empty()
+        if let Some(key) = &self.raw_mission {
+            self.rows.is_empty()
+                && self.extra.is_empty()
+                && Self::check_raw_candidates(&self.raw_candidates, key).is_ok()
+        } else {
+            self.rows.iter().all(Source::exact) && self.extra.is_empty()
+        }
+    }
+
+    /// Status of staged local ZIP candidates for a raw campaign mission replay
+    /// (`None` for framed or non-mission recordings).
+    pub fn raw_mission_status(&self) -> Option<Result<(), String>> {
+        self.raw_mission
+            .as_ref()
+            .map(|key| Self::check_raw_candidates(&self.raw_candidates, key))
+    }
+
+    /// Append one shared-eligible ZIP to the ordered candidate list for a raw
+    /// campaign mission replay (`#631` R2).
+    pub fn add_raw_candidate(
+        &mut self,
+        file: &MatchFile,
+        package: Arc<ModPackage>,
+    ) -> Result<(), String> {
+        if !(file.core.raw_source && file.core.requires_campaign()) {
+            return Err(
+                "Raw mission candidates apply only to raw campaign mission replays.".into(),
+            );
+        }
+        if !package.is_shared_eligible() {
+            return Err(COSMETIC_ONLY_REJECT.into());
+        }
+        if self.raw_candidates.len() >= MAX_MODS {
+            return Err(format!("Choose at most {MAX_MODS} mods for this match."));
+        }
+        let mut next = self.raw_candidates.clone();
+        next.push(package);
+        let mut check_lib = ModLibrary::default();
+        for p in &next {
+            check_lib.add(p.clone())?;
+        }
+        check_lib.check_active_budget()?;
+        self.raw_candidates = next;
+        Ok(())
+    }
+
+    /// Remove the last staged candidate from a raw campaign mission replay.
+    pub fn remove_last_raw_candidate(&mut self) -> bool {
+        self.raw_candidates.pop().is_some()
+    }
+
+    /// Replace the staged candidate list for a raw campaign mission replay with
+    /// an explicit ordered list (e.g. empty reset or active shared projection).
+    pub fn reset_raw_candidates(
+        &mut self,
+        file: &MatchFile,
+        candidates: Vec<Arc<ModPackage>>,
+    ) -> Result<(), String> {
+        if !(file.core.raw_source && file.core.requires_campaign()) {
+            return Err(
+                "Raw mission candidates apply only to raw campaign mission replays.".into(),
+            );
+        }
+        if candidates.len() > MAX_MODS {
+            return Err(format!("Choose at most {MAX_MODS} mods for this match."));
+        }
+        let mut check_lib = ModLibrary::default();
+        for p in &candidates {
+            if !p.is_shared_eligible() {
+                return Err(COSMETIC_ONLY_REJECT.into());
+            }
+            check_lib.add(p.clone())?;
+        }
+        check_lib.check_active_budget()?;
+        self.raw_candidates = candidates;
+        Ok(())
     }
 
     pub fn at(&self, slot: usize) -> Option<&Arc<ModPackage>> {
@@ -225,7 +468,11 @@ impl Dependencies {
     /// Offer a local alternative without silently opting into its scripts.
     pub fn skip_included(&mut self, file: &MatchFile, library: &ModLibrary, i: usize) {
         if let Some(row @ Source::Included) = self.rows.get_mut(i) {
-            *row = Source::skipped(library, &file.core.mods[i].name);
+            *row = if file.core.requires_campaign() {
+                Source::Missing
+            } else {
+                Source::skipped(library, &file.core.mods[i].name)
+            };
         }
     }
 
@@ -257,6 +504,9 @@ impl Dependencies {
     }
 
     pub fn can_place(&self, slot: usize) -> bool {
+        if self.raw_mission.is_some() {
+            return false;
+        }
         matches!(
             self.rows.get(slot),
             Some(
@@ -303,6 +553,9 @@ impl Dependencies {
         if !package.is_shared_eligible() {
             return Err(COSMETIC_ONLY_REJECT.into());
         }
+        if file.core.raw_source && file.core.requires_campaign() {
+            return self.add_raw_candidate(file, package);
+        }
         // A single repair may fit on its own but exceed the joint ZIP
         // or rule budget. Keep the prior selection intact in that case.
         let mut next = self.clone();
@@ -320,6 +573,9 @@ impl Dependencies {
     }
 
     pub fn toggle(&mut self, file: &MatchFile, i: usize) -> Result<(), String> {
+        if file.core.requires_campaign() {
+            return Err("Campaign mission recordings require the exact original mod ZIPs.".into());
+        }
         let mut next = self.clone();
         let Some(Source::Changed { selected, .. }) = next.rows.get_mut(i) else {
             return Ok(());
@@ -393,10 +649,15 @@ impl Dependencies {
         if !package.is_shared_eligible() {
             return Err(COSMETIC_ONLY_REJECT.into());
         }
+        let campaign = file.core.requires_campaign();
         let same = |name: &str| name.eq_ignore_ascii_case(package.name());
         if let Some(i) = file.core.mods.iter().position(|m| same(&m.name)) {
             if file.core.mods[i] == package.info() {
                 self.rows[i] = Source::Located(package);
+            } else if campaign {
+                return Err(
+                    "Campaign mission recordings require the exact original mod ZIP.".into(),
+                );
             } else if !self.rows[i].exact() {
                 self.rows[i] = Source::Changed {
                     package,
@@ -408,6 +669,11 @@ impl Dependencies {
             }
             // Finding the original supersedes its provisional replacement.
             self.extra.retain(|p| p.slot != Some(i));
+        } else if campaign {
+            return Err(format!(
+                "{} is not one of the recorded campaign mods. Choose the exact original ZIPs.",
+                package.name()
+            ));
         } else if !extra {
             return Err(format!(
                 "{} is not one of the requested mods. Choose its original ZIP.",
@@ -430,6 +696,76 @@ impl Dependencies {
         pack: Option<glasnost_mapgen::Pack>,
         work: &mut Work,
     ) -> Result<Inputs, InputError> {
+        if let Some(mission) = &file.core.journal.mission {
+            if try_available {
+                return Err(InputError::Other(
+                    "Campaign mission recordings require the exact original mod ZIPs.".into(),
+                ));
+            }
+            if file.core.loose_rules || file.core.loose_ai {
+                return Err(InputError::Other(
+                    "Campaign mission recordings cannot use loose --rules or --lua-ai.".into(),
+                ));
+            }
+            if file.layout.is_some() {
+                return Err(InputError::Other(
+                    "Campaign mission recordings cannot use a generated map layout.".into(),
+                ));
+            }
+            if file.core.raw_source {
+                if !self.rows.is_empty() || !self.extra.is_empty() {
+                    return Err(InputError::Other(
+                        "Raw campaign mission replays accept only an exact ordered ZIP list."
+                            .into(),
+                    ));
+                }
+                Self::check_raw_candidates(&self.raw_candidates, mission)?;
+                let mut library = ModLibrary::default();
+                for p in &self.raw_candidates {
+                    work.check()?;
+                    if !p.is_shared_eligible() {
+                        return Err(InputError::Other(COSMETIC_ONLY_REJECT.into()));
+                    }
+                    library.add(p.clone())?;
+                }
+                let package = library
+                    .resolve_for(pack)?
+                    .map(|set| set.compose_shared())
+                    .transpose()?
+                    .flatten()
+                    .ok_or_else(|| {
+                        InputError::Other("Missing campaign mission mod ZIPs.".into())
+                    })?;
+                let map = Self::verify_resolved_mission_set(
+                    &package,
+                    mission,
+                    &file.core.journal.map,
+                    &file.core.journal.mod_options,
+                )?;
+                return Ok(Inputs {
+                    map,
+                    package: Some(package),
+                    layout: None,
+                    roster: None,
+                    loose_rules: false,
+                    loose_ai: false,
+                    origin: Origin::Unverified,
+                });
+            }
+            if !self.exact()
+                || !self.extra.is_empty()
+                || !self.raw_candidates.is_empty()
+                || self
+                    .rows
+                    .iter()
+                    .any(|r| matches!(r, Source::Changed { .. } | Source::Missing))
+            {
+                return Err(InputError::Other(
+                    "Locate the exact original campaign mod ZIPs before opening this mission."
+                        .into(),
+                ));
+            }
+        }
         if !self.exact() && !try_available {
             return Err(InputError::Other(
                 "Locate the listed ZIPs or try the available mods.".into(),
@@ -508,6 +844,17 @@ impl Dependencies {
             .map(|set| set.compose_shared())
             .transpose()?
             .flatten();
+        if let Some(mission) = &file.core.journal.mission {
+            let set = package
+                .as_ref()
+                .ok_or_else(|| InputError::Other("Missing campaign mission mod ZIPs.".into()))?;
+            Self::verify_resolved_mission_set(
+                set,
+                mission,
+                &file.core.map.hash,
+                &file.core.journal.mod_options,
+            )?;
+        }
         Ok(Inputs {
             map: file.core.map.clone(),
             package,

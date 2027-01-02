@@ -49,6 +49,13 @@ impl Net {
             .sharing
             .active
             .as_ref()
+            .is_some_and(|s| s.offer.mission.is_some())
+        {
+            Some("Campaign options are fixed when the room is created.")
+        } else if self
+            .sharing
+            .active
+            .as_ref()
             .is_some_and(|s| s.saved.is_some())
         {
             Some("These options belong to the saved game.")
@@ -119,7 +126,26 @@ impl Client {
                 self.shell.setup.as_ref()?.mod_options.clone(),
                 None,
             ),
-            Screen::Multiplayer if self.share_host.is_some() && self.files.host.is_none() => {
+            Screen::Campaigns if !self.campaign.guest_briefing => {
+                let p = self
+                    .campaign
+                    .retry_override
+                    .as_ref()
+                    .map(|ov| ov.package.as_ref())
+                    .or_else(|| self.active_mod())?;
+                let vals = self
+                    .campaign
+                    .retry_override
+                    .as_ref()
+                    .map(|ov| ov.mod_options.clone())
+                    .unwrap_or_else(|| self.settings.mod_options.resolve(p));
+                (p, vals, None)
+            }
+            Screen::Multiplayer
+                if self.share_host.is_some()
+                    && self.files.host.is_none()
+                    && self.campaign.pending_coop_host.is_none() =>
+            {
                 let p = self.active_mod()?;
                 (p, self.settings.mod_options.resolve(p), None)
             }
@@ -260,6 +286,13 @@ impl Client {
                 key: entry.key,
                 value: entry.value,
             }));
+        } else if self.shell.screen == Screen::Campaigns
+            && let Some(ov) = self.campaign.retry_override.as_mut()
+        {
+            let _ = ov
+                .mod_options
+                .set(&entry.mod_id, &entry.key, entry.value)
+                .and_then(|()| ov.package.option_constraints().validate(&ov.mod_options));
         } else {
             self.remember_options(entry);
         }

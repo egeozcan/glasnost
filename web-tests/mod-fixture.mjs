@@ -224,6 +224,245 @@ function pngChunk(type, data) {
   return Buffer.concat([len, tag, data, crc]);
 }
 
+// Non-musical 16-bit mono PCM WAV test signal (8 kHz, short constant-step pulse).
+function syntheticWav(sampleRate = 8000, frames = 400) {
+  const dataBytes = frames * 2;
+  const buf = Buffer.alloc(44 + dataBytes);
+  buf.write("RIFF", 0, "ascii");
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write("WAVEfmt ", 8, "ascii");
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(1, 22); // mono
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(sampleRate * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36, "ascii");
+  buf.writeUInt32LE(dataBytes, 40);
+  for (let i = 0; i < frames; i++) {
+    buf.writeInt16LE((i & 4) ? 1200 : -1200, 44 + i * 2);
+  }
+  return buf;
+}
+
+// Literal-only LZO1X block encoding matching crates/fmt/src/{lzo,mappack}.rs.
+function lzoPackSection(name, raw) {
+  const chunks = [];
+  const blockSize = 0x2000;
+  for (let off = 0; off < raw.length; off += blockSize) {
+    const slice = raw.subarray(off, Math.min(off + blockSize, raw.length));
+    const n = slice.length;
+    const prefix = [];
+    if (n <= 18) {
+      prefix.push(n - 3);
+    } else {
+      prefix.push(0);
+      let extra = n - 18;
+      while (extra > 255) {
+        prefix.push(0);
+        extra -= 255;
+      }
+      prefix.push(extra);
+    }
+    const stream = Buffer.concat([Buffer.from(prefix), slice, Buffer.from([0x11, 0x00, 0x00])]);
+    const hdr = Buffer.alloc(4);
+    hdr.writeUInt16LE(stream.length, 0);
+    hdr.writeUInt16LE(n, 2);
+    chunks.push(hdr, stream);
+  }
+  const b64 = Buffer.concat(chunks).toString("base64");
+  const lines = [`[${name}]`];
+  for (let i = 0, n = 1; i < b64.length; i += 70, n++) {
+    lines.push(`${n}=${b64.slice(i, i + 70)}`);
+  }
+  return lines.join("\n") + "\n";
+}
+
+// Original synthetic 12x12 three-start packaged .map with complete IsoMapPack5
+// records and no [Structures]/[Units]/[Infantry] sections.
+function syntheticCampaignMap() {
+  const w = 12, h = 12;
+  const records = [];
+  for (let s = w + 1; s <= w + 2 * h; s++) {
+    for (let x = 0; x <= s; x++) {
+      const y = s - x;
+      const d = x - y;
+      if (w < s && s <= w + 2 * h && -w < d && d < w) {
+        const rec = Buffer.alloc(11);
+        rec.writeUInt16LE(x, 0);
+        rec.writeUInt16LE(y, 2);
+        records.push(rec);
+      }
+    }
+  }
+  const ini = `[Basic]
+NewINIFormat=4
+[Map]
+Size=0,0,12,12
+LocalSize=0,0,12,12
+Theater=TEMPERATE
+[Waypoints]
+0=9010
+1=12012
+2=14015
+[Header]
+NumberStartingPoints=3
+StartX=0
+StartY=0
+Width=24
+Height=24
+Waypoint1=13,7
+Waypoint2=13,12
+Waypoint3=13,17
+`;
+  return ini + lzoPackSection("IsoMapPack5", Buffer.concat(records));
+}
+
+// Original synthetic 2-mission solo + co-op campaign ZIP for browser smoke tests (#631).
+// Uses plain color PNG art, a short synthetic PCM WAV cue, and zero stock data.
+export function syntheticCampaign({
+  countries = ["East", "West"],
+  unitType = "SCOUT",
+  soloWinTicks = 5,
+  coopWinTicks = 70,
+} = {}) {
+  const [countryA, countryB] = countries;
+  const manifest = {
+    schema: 1,
+    id: "harbor-smoke",
+    version: "1.0.0",
+    name: "Harbor Smoke Campaign",
+    maps: [{ name: "Harbor", file: "maps/harbor.map" }],
+    scripts: [{
+      file: "scripts/mission.lua",
+      api_version: 2,
+      hud: true,
+      events: ["start"],
+      every: 1,
+      override_victory: true,
+      mission: true,
+    }],
+    campaign: {
+      title: "story",
+      default_locale: "en",
+      locales: [
+        { id: "en", file: "loc/en.json" },
+        { id: "es", file: "loc/es.json" },
+      ],
+      art: [{ id: "landing", file: "art/landing.png" }],
+      cues: [{ id: "radio", file: "audio/radio.wav", bus: "voice" }],
+      missions: [
+        {
+          id: "bay",
+          mode: "solo",
+          map: "Harbor",
+          scenario: "scenarios/bay.json",
+          title: "m1_title",
+          intel: "m1_intel",
+          art: "landing",
+          cue: "radio",
+          objectives: [{ id: "hold", text: "obj_hold" }],
+          transmissions: [{ id: "found", text: "tx_found", cue: "radio" }],
+          win_text: "m1_win",
+          loss_text: "m1_loss",
+        },
+        {
+          id: "crossing",
+          mode: "coop",
+          map: "Harbor",
+          scenario: "scenarios/crossing.json",
+          title: "m2_title",
+          intel: "m2_intel",
+          art: "landing",
+          requires: ["bay"],
+          objectives: [{ id: "clear", text: "obj_clear" }],
+          win_text: "m2_win",
+          loss_text: "m2_loss",
+        },
+      ],
+    },
+  };
+  const en = {
+    story: "Harbor Smoke",
+    m1_title: "Harbor Dawn",
+    m1_intel: "Hold the landing zone until the signal clears.",
+    m1_win: "Harbor landing secured.",
+    m1_loss: "Landing zone lost.",
+    obj_hold: "Hold the harbor",
+    tx_found: "Signal locked at the pier.",
+    m2_title: "Twin Crossing",
+    m2_intel: "Advance together to secure the crossing.",
+    m2_win: "Crossing secured together.",
+    m2_loss: "Crossing assault failed.",
+    obj_clear: "Clear the crossing",
+  };
+  const es = {
+    story: "Humo del Puerto",
+    m1_title: "Alba del Puerto",
+  };
+  const soloScenario = {
+    houses: [
+      { id: "crew", role: "human", country: countryA, team: 1, start: 0, credits: 500 },
+      { id: "guard", role: "ai", country: countryB, team: 2, start: 1, credits: 300 },
+    ],
+    forces: [
+      { kind: "unit", type: unitType, owner: "crew", x: 10, y: 9, facing: 64 },
+      { kind: "unit", type: unitType, owner: "guard", x: 15, y: 14, facing: 192 },
+    ],
+    waypoints: [{ id: "rally", x: 11, y: 10 }],
+    zones: [{ id: "dock", x1: 10, y1: 10, x2: 11, y2: 11 }],
+  };
+  const coopScenario = {
+    houses: [
+      { id: "alpha", role: "human", country: countryA, team: 1, start: 0, credits: 750 },
+      { id: "bravo", role: "human", country: countryB, team: 1, start: 1, credits: 750 },
+      { id: "fort", role: "ai", country: countryB, team: 2, start: 2, credits: 1000 },
+    ],
+    forces: [
+      { kind: "unit", type: unitType, owner: "alpha", x: 10, y: 9, facing: 64 },
+      { kind: "unit", type: unitType, owner: "bravo", x: 12, y: 12, facing: 64 },
+      { kind: "unit", type: unitType, owner: "fort", x: 15, y: 14, facing: 192 },
+    ],
+    waypoints: [{ id: "drop", x: 11, y: 11 }],
+    zones: [{ id: "gate", x1: 10, y1: 10, x2: 11, y2: 11 }],
+  };
+  const script = `
+local m = game.mission
+if game.tick == 0 then
+  if m.id == "bay" then
+    m.objective("hold", "active")
+    m.transmit("found", 60)
+  else
+    m.objective("clear", "active")
+  end
+  return
+end
+if m.id == "bay" and game.tick >= ${soloWinTicks} then
+  m.objective("hold", "complete")
+  game.declare_winner(m.houses.crew)
+elseif m.id == "crossing" and game.tick >= ${coopWinTicks} then
+  m.objective("clear", "complete")
+  game.declare_winner({ m.houses.alpha, m.houses.bravo })
+end
+`;
+  return {
+    name: "harbor-smoke.zip",
+    mimeType: "application/zip",
+    buffer: zip([
+      ["mod.json", JSON.stringify(manifest)],
+      ["maps/harbor.map", syntheticCampaignMap()],
+      ["scripts/mission.lua", script],
+      ["loc/en.json", JSON.stringify(en)],
+      ["loc/es.json", JSON.stringify(es)],
+      ["art/landing.png", solidPng(16, 12, () => [48, 84, 132, 255])],
+      ["audio/radio.wav", syntheticWav(8000, 400)],
+      ["scenarios/bay.json", JSON.stringify(soloScenario)],
+      ["scenarios/crossing.json", JSON.stringify(coopScenario)],
+    ]),
+  };
+}
+
 function zip(members) {
   const short = (n) => { const b = Buffer.alloc(2); b.writeUInt16LE(n); return b; };
   const long = (n) => { const b = Buffer.alloc(4); b.writeUInt32LE(n); return b; };

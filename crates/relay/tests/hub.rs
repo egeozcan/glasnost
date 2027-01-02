@@ -536,6 +536,7 @@ fn a_lone_person_s_frames_count_past_a_gap() {
             ticket: tickets[1],
             build: "build-1".into(),
             rules_hash: "rules-1".into(),
+            mission: None,
         }),
     );
     assert_eq!(h.rejoining(&code), Some(1));
@@ -1147,6 +1148,7 @@ fn a_drop_of_a_slot_with_direct_links_waits_for_its_peers_frames() {
             ticket: tickets[2],
             build: "build-1".into(),
             rules_hash: "rules-1".into(),
+            mission: None,
         }),
     );
     assert_eq!(
@@ -1208,6 +1210,7 @@ fn rejoin(code: &str, slot: u8, ticket: [u8; 16]) -> Vec<u8> {
         ticket,
         build: "build-1".into(),
         rules_hash: "rules-1".into(),
+        mission: None,
     })
 }
 

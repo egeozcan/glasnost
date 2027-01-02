@@ -17,6 +17,7 @@ Start with a working ZIP, change one thing, then play it. You can make a new arm
 | Make a small mod from scratch | [Opening Funds](#two-files-from-scratch) |
 | Write only one component | [Six independent recipes](#six-independent-recipes) |
 | Let players choose settings before a match | [Mod options](#mod-options) |
+| Build a solo or co-op scripted campaign with briefings, objectives and triggers | [Scripted campaigns](#scripted-campaigns) |
 | Automate a build | [Run the checker](#run-the-checker) · [Agent workflow](mods-for-agents.md) |
 
 On GitHub, if clicking a ZIP shows a file page, choose **Download raw file**. The downloads run on the [Free Pack](../free-pack.md). Keep a clean copy of each original ZIP.
@@ -364,6 +365,190 @@ Give players a choice without shipping several ZIPs. **Lake Guard** combines a s
 
 The loader rejects missing, repeated, unknown or misplaced fields, explicit `null`, wrong types and out-of-range defaults. For example, `155` misses the armour step, `150.0` and `15e1` fail integer parsing, and `"Deep lake"` is a label. Run `mod_tool check` with the full load order to catch conflicts. With a game folder it exercises generators and matches using manifest defaults, independent of [local choices](mod-packages.md#choose-mod-options).
 
+## Scripted campaigns
+
+Build a standalone mission or a multi-stage solo and co-op campaign in one shared mod ZIP. Campaigns use deterministic scenario openings, localized briefings, optional PNG art and WAV cues, and a single isolated `mission: true` Gameplay Lua v2 controller. All limits and schema details live in [the package reference](mod-packages.md#scripted-campaigns-campaign) and [the gameplay API](../dev/lua-gameplay.md#campaign-mission-controllers-mission-true).
+
+### Walkthrough: original two-mission solo + co-op campaign
+
+Create a fresh folder `northern-front/` with this layout:
+
+```text
+northern-front/
+├── mod.json
+├── maps/
+│   ├── harbor.map          # 2+ starts, no [Structures]/[Units]/[Infantry]
+│   └── bridges.map         # 3+ starts, no [Structures]/[Units]/[Infantry]
+├── ai/
+│   └── sentinel.lua        # named AI opponent
+├── scripts/
+│   └── campaign.lua        # sole mission: true controller (api_version 2, hud: true)
+├── loc/
+│   ├── en.json             # default locale (printable ASCII)
+│   └── es.json             # optional translation (falls back to en)
+├── art/
+│   └── landing.png         # <= 1024x768 single-frame PNG, <= 2 MiB
+├── audio/
+│   └── radio.wav           # playable PCM WAV, <= 120s, <= 8 MiB raw
+└── scenarios/
+    ├── bay.json            # solo mission (1 human vs 1 AI)
+    └── bridges.json        # co-op mission (2 humans vs 1 AI)
+```
+
+Write `mod.json` with an explicit `id` and `version`, your packaged `maps`, an optional named opponent under `ais`, exactly one `"mission": true` controller in `scripts`, and the `campaign` block:
+
+```json
+{
+  "schema": 1,
+  "id": "northern-front",
+  "version": "1.0.0",
+  "name": "Northern Front",
+  "maps": [
+    { "name": "Harbor", "file": "maps/harbor.map" },
+    { "name": "Bridges", "file": "maps/bridges.map" }
+  ],
+  "ais": [{ "name": "Sentinel", "file": "ai/sentinel.lua" }],
+  "scripts": [
+    {
+      "file": "scripts/campaign.lua",
+      "api_version": 2,
+      "hud": true,
+      "units": true,
+      "events": ["start", "destroyed", "building_destroyed"],
+      "every": 15,
+      "override_victory": true,
+      "mission": true
+    }
+  ],
+  "campaign": {
+    "title": "story",
+    "default_locale": "en",
+    "locales": [
+      { "id": "en", "file": "loc/en.json" },
+      { "id": "es", "file": "loc/es.json" }
+    ],
+    "art": [{ "id": "landing", "file": "art/landing.png" }],
+    "cues": [{ "id": "radio", "file": "audio/radio.wav", "bus": "voice" }],
+    "missions": [
+      {
+        "id": "bay",
+        "mode": "solo",
+        "map": "Harbor",
+        "scenario": "scenarios/bay.json",
+        "title": "m1_title",
+        "intel": "m1_intel",
+        "art": "landing",
+        "cue": "radio",
+        "objectives": [
+          { "id": "reach_dock", "text": "obj_dock" },
+          { "id": "clear_guard", "text": "obj_guard" }
+        ],
+        "transmissions": [
+          { "id": "ambush", "text": "tx_ambush", "cue": "radio" }
+        ],
+        "win_text": "m1_win",
+        "loss_text": "m1_loss"
+      },
+      {
+        "id": "bridges",
+        "mode": "coop",
+        "map": "Bridges",
+        "scenario": "scenarios/bridges.json",
+        "title": "m2_title",
+        "intel": "m2_intel",
+        "requires": ["bay"],
+        "objectives": [{ "id": "hold_crossing", "text": "obj_crossing" }]
+      }
+    ]
+  }
+}
+```
+
+Define the solo scenario in `scenarios/bay.json` with preplaced forces, a named AI opponent, a waypoint and a zone (use exact country and unit/building IDs from your target base, such as Free Pack `Averne`/`MERV` or your own rules):
+
+```json
+{
+  "houses": [
+    { "id": "crew", "role": "human", "country": "Averne", "team": 1, "start": 0, "credits": 1500 },
+    { "id": "guard", "role": "ai", "country": "Kirov", "team": 2, "start": 1, "credits": 1000, "ai": "Sentinel" }
+  ],
+  "forces": [
+    { "kind": "unit", "type": "MESKIFF", "owner": "crew", "x": 36, "y": 36, "facing": 64 },
+    { "kind": "unit", "type": "MESKIFF", "owner": "crew", "x": 37, "y": 36, "facing": 64 },
+    { "kind": "unit", "type": "KIANVIL", "owner": "guard", "x": 46, "y": 44, "facing": 192 }
+  ],
+  "waypoints": [{ "id": "wave_spawn", "x": 48, "y": 44 }],
+  "zones": [{ "id": "dock", "x1": 40, "y1": 38, "x2": 43, "y2": 41 }]
+}
+```
+
+For the co-op mission in `scenarios/bridges.json`, place **two or more** `"role": "human"` houses first on the same team (`"team": 1`), followed by one or more `"role": "ai"` opponents on a different team (`"team": 2`), each with a unique `start` index and at least one opening force.
+
+Write the shared mission controller in `scripts/campaign.lua`. Read immutable scenario coordinates and house indices from `game.mission`, update public objectives via `game.mission.objective(id, status)`, post localized radio banners via `game.mission.transmit(id, ticks)`, and implement triggers (timer, zone entry, destruction, timeout and win/loss) using normal Gameplay Lua v2 queries and commands:
+
+```lua
+local m = game.mission
+local crew = m.houses.crew
+local guard = m.houses.guard
+
+if game.tick == 0 then
+    memory.ambush = false
+    if m.id == "bay" then
+        game.mission.objective("reach_dock", "active")
+        game.mission.objective("clear_guard", "active")
+    else
+        game.mission.objective("hold_crossing", "active")
+    end
+    return
+end
+
+if m.id == "bay" then
+    -- Zone entry trigger: send an enemy counterattack wave once when a human enters "dock".
+    if not memory.ambush then
+        local z = m.zones.dock
+        local entered = game.units_in_rect(z.x1, z.y1, z.x2, z.y2, { owner = crew, limit = 1 })
+        if #entered > 0 then
+            memory.ambush = true
+            game.mission.objective("reach_dock", "complete")
+            game.mission.transmit("ambush", 180)
+            local wp = m.waypoints.wave_spawn
+            local u = game.spawn_unit("KIANVIL", guard, wp.x, wp.y, 192)
+            unit.order_attack_move(u, z.x1, z.y1)
+        end
+    end
+
+    -- Destruction trigger: win once the dock was reached and no guard units remain.
+    local enemy_alive = false
+    for _, u in ipairs(game.units) do
+        if u.owner == guard then
+            enemy_alive = true
+            break
+        end
+    end
+    if memory.ambush and not enemy_alive and not game.units_truncated then
+        game.mission.objective("clear_guard", "complete")
+        game.declare_winner(crew)
+        return
+    end
+
+    -- Timeout loss trigger after 18,000 ticks.
+    if game.tick >= 18000 then
+        game.mission.objective("clear_guard", "failed")
+        game.declare_winner(guard)
+    end
+end
+```
+
+Pack and validate both missions (and verify mission-only isolation):
+
+```sh
+cargo run --locked -q -p glasnost-app --example mod_tool -- pack northern-front target/Northern-Front.zip
+cargo run --locked -q -p glasnost-app --example mod_tool -- check target/Northern-Front.zip target/free-pack --missions-only --ticks 90
+cargo run --locked -q -p glasnost-app --example mod_tool -- check target/Northern-Front.zip target/free-pack --ticks 90
+```
+
+When you apply the ZIP in the game, **Campaigns** appears on the main menu. Solo missions start directly from the briefing screen; co-op missions open the shared room host flow with fixed seats and options pinned from the pre-room editor.
+
 ## Combine the components
 
 Start with the contents of the [Signal Reach download](../../site/mods/Signal-Reach.zip?raw=1). This is its complete file tree. The [builder](../../crates/app/examples/signal_reach/main.rs) adds [setup.jsonc](../../data/synthetic/user-rules/setup.jsonc) and writes Breakwater from Crosscurrent with `4 104 temperate 71`. The [other files](../../crates/app/examples/signal_reach/content/) already have the right names.
@@ -469,21 +654,22 @@ Add each further ZIP with `--mod FILE.zip` or unpacked folder with `--mod-dir DI
 
 The checker uses the exact argument order. A live match layers client-only cosmetics after shared mods, preserving order within each group. If `notices` flags a cosmetic before a shared mod, pass all shared mods first and cosmetics last to reproduce the match’s presentation winners.
 
-For a game check, optionally give both country IDs, human first and CPU second. Omit both to use Random. Match seed `--seed` accepts 0 through 4294967295 and defaults to 193. Use `--ticks` from 1 through 1000000 to change the default 90-tick limit **per sample**. Matches can end earlier. These options require a game folder.
+For a game check, optionally give both country IDs, human first and CPU second. Omit both to use Random. Match seed `--seed` accepts 0 through 4294967295 and defaults to 193. Use `--ticks` from 1 through 1000000 to change the default 90-tick limit **per sample**. Matches can end earlier. Add `--missions-only` (without country overrides) to validate only declared campaign missions and skip ordinary skirmish, generator and extra installed-map samples. These options require a game folder.
 
 | Field | What to assert |
 | --- | --- |
-| `ok`, `scope`, `name` | Exit 0, `true`, `"skirmish"` and either the mod name or a count such as `"2 mods"`. |
-| `mods`, `notices` | Manifest names in load order and any nonblocking warnings. Duplicate gameplay programs still run separately. |
-| `matches` | One sample per effective fixed map, or the first installed map if none were included. The checker also samples each effective generator and up to four additional installed maps that match tileset bindings. Signal Reach gives two samples. |
+| `ok`, `scope`, `name` | Exit 0, `true`, `"skirmish"` (or `"missions"` with `--missions-only`, `"archive"` without a game folder) and either the mod name or a count such as `"2 mods"`. |
+| `mods`, `notices`, `warnings` | Manifest names in load order, nonblocking override notices, and optional non-fatal `warnings` (such as skipped ordinary skirmish samples on mission maps without skirmish starters, campaign-only `mod_actions` refusals in default combined check, or uncounted mission forces under `override_victory`). Duplicate gameplay programs still run separately. |
+| `campaigns` | Optional array (present when any enabled ZIP declares `campaign`) summarizing each campaign's `owner_id`, `owner_version`, `locales`, solo/co-op counts and ordered `missions`. |
+| `matches` | Every declared campaign mission runs **first** in package and mission order (even when multiple missions share a map), followed in default mode by one sample per effective fixed map (or the first installed map if none), each effective generator and up to four additional installed maps matching tileset bindings. |
 | `tileset_coverage` | Optional top-level array with one result per declared map, generator or theater binding. See the coverage rules below. |
-| `source`, `index` | `maps`, `installed` or `generators` and the one-based position in that group. Generators use four starts, size 80, temperate, map seed 42. |
+| `source`, `index`, `mission` | `mission`, `maps`, `installed`, `tileset_installed` or `generators` and the one-based position in that group. Mission samples also include a `mission` object with `owner_id`, `owner_name`, `mission_id`, `mode`, `map_name`, full authored `players`, `objectives`, `controller_script` and `isolated_controller: true`. Generators use four starts, size 80, temperate, map seed 42. |
 | `map`, `seed` | Layout content ID and **match** seed. Changing the match seed leaves the generator recipe alone. |
 | `rules_hash` | Resolved simulation rules for this layout. A weapon edit can change it before any vehicle fires. |
-| `credits_setting`, `starting_credits` | Selected starting money and the two actual balances at spawn. Unspent unit budget can affect balances. |
-| `starting_units`, `starting_buildings` | Counts of on-map mobile units and buildings for each seat at spawn. A seat with neither fails the sample. |
+| `credits_setting`, `starting_credits` | Selected starting money and the first two houses' actual balances at spawn. Mission samples also include full-roster `house_starting_credits`, `house_starting_units` and `house_starting_buildings` across all 2–8 houses. |
+| `starting_units`, `starting_buildings` | Counts of on-map mobile units and buildings for the first two seats at spawn. An ordinary non-mission seat with neither fails the sample. |
 | `lua`, `named_ais` | The selection supplied an AI and a Lua seat was selected. `named_ais` appears when named `ais` are present. Check the actual tactics in play. |
-| `scripts`, `script_activations` | Number of gameplay programs and successful event batches per program in load order. One batch can contain several events or produce no effects. A runtime fault fails the check. |
+| `scripts`, `script_activations` | Number of active gameplay programs (`1` isolated controller for mission samples) and successful event batches per program in load order. One batch can contain several events or produce no effects. A runtime fault fails the check. |
 | `logs` | Optional array (omitted when empty, up to 64 lines per sample) containing bounded non-hashed `game.log` / `map.log` output from gameplay Lua, AI and mapgen previews. |
 | `diagnostics` | Optional array per sample. Each art warning includes `severity` and `message`, plus the package name in `provider`, one-based `entry` and `named_ai` when applicable. Missing clips and animations on OBJ models use the rest pose and pass with a warning. |
 | `start`, `ticks`, `state` | Simulation hash at launch, ticks run and final simulation hash. Repeat with identical inputs. |
@@ -505,7 +691,7 @@ One short test cannot cover every seed, country, camera angle, long-game strateg
 
 ### Explain a rules field
 
-Pass a dotted path, the same ZIPs (or `--mod-dir DIR` folders) and a game folder. This resolves the same layouts as `check` without playing the matches.
+Pass a dotted path, the same ZIPs (or `--mod-dir DIR` folders) and a game folder. This resolves the same missions and layouts as `check` without playing the matches (add `--missions-only` to explain only campaign missions).
 
 ```sh
 cargo run --locked -q -p glasnost-app --example mod_tool -- explain sim.weapons.IceNeedle.damage site/mods/Frost-and-Ember.zip target/free-pack
@@ -542,4 +728,4 @@ For a successful change, try both desktop and web, return to the menu, remove th
 
 Keep the intended ZIP order when testing a combination. The host can [share the selection](../multiplayer.md#play-with-a-mod) in a browser or relay room. Give the ZIP a clear name and include only files you want every guest to receive. Test with a guest who has just the target base game. Check your map, artwork, country choices and any **Mod Lua** seats on both clients. Gameplay scripts run for all sides after acceptance. An unshared room uses matching local rules, installed maps and the bundled Lua strategy, with gameplay scripts off. Keep the exact game, base, map, ordered rules and Lua sources for a saved game or replay.
 
-Ship only your own or permitted files. Exclude local exports, archives and extracted assets. Keep source scripts for any frozen layout, along with the map seed, size, theater, starts and intended base. A package can change armies, display strings, audio, layered art, VFX hooks and how battles play within the engine’s existing mechanics. There is no hook for a custom simulation loop, native code, campaigns or arbitrary loose game data in this format.
+Ship only your own or permitted files. Exclude local exports, archives and extracted assets. Keep source scripts for any frozen layout, along with the map seed, size, theater, starts and intended base. A package can change armies, display strings, audio, layered art, VFX hooks, scripted solo/co-op campaigns and how battles play within the engine’s existing mechanics. There is no hook for a custom simulation loop, native code or arbitrary loose game data in this format.

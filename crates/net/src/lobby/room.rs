@@ -217,6 +217,12 @@ impl Room {
         if offer.as_ref().is_some_and(|o| !o.valid()) {
             return Err(Refusal::Mismatch(Field::Content));
         }
+        if let Some(mission) = offer.as_ref().and_then(|o| o.mission.as_ref())
+            && (*map != mission.map || *setup != mission.setup)
+        {
+            // Exact canonical setup & map required before any normalization.
+            return Err(Refusal::Mismatch(Field::Content));
+        }
         check_map(map)?;
         check_options(constraints, setup, map, offer.as_ref())?;
         let (lo, hi) = offered.credits;
@@ -224,6 +230,7 @@ impl Room {
         if lo > hi || ulo > uhi {
             return Err(Refusal::Bad(Value::Offered));
         }
+        let is_mission = offer.as_ref().is_some_and(|o| o.mission.is_some());
         let mut room = Room {
             code,
             build: build.clone(),
@@ -237,7 +244,9 @@ impl Room {
                 ..setup.clone()
             },
             seats: [None; MAX_SLOTS],
-            seat_revision: u64::from(offer.as_ref().is_some_and(|o| o.resume.is_some())),
+            seat_revision: u64::from(
+                is_mission || offer.as_ref().is_some_and(|o| o.resume.is_some()),
+            ),
             idle: [false; MAX_SLOTS],
             members: BTreeMap::new(),
             host,
@@ -281,6 +290,16 @@ impl Room {
     /// The immutable offer for this room, including during play.
     pub fn offer(&self) -> Option<&Offer> {
         self.offer.as_ref()
+    }
+
+    /// Whether this room is a pinned co-op campaign mission room (`#631`).
+    pub fn is_mission(&self) -> bool {
+        self.offer.as_ref().is_some_and(|o| o.mission.is_some())
+    }
+
+    /// The pinned mission offer, when this room is a campaign mission room.
+    pub fn mission(&self) -> Option<&super::content::MissionOffer> {
+        self.offer.as_ref()?.mission.as_deref()
     }
 
     /// The host.
@@ -354,7 +373,12 @@ impl Room {
 
     /// Prefer the original name if vacant. A name is a convenience,
     /// never a credential. Newly joined players may claim idle rows too.
+    /// Mission rooms always assign the strictly lowest open human row.
     fn open_row(&self, name: &str) -> Option<usize> {
+        if self.is_mission() {
+            return (0..self.rows())
+                .find(|&i| self.setup.slots[i].kind == SlotKind::Human && self.seats[i].is_none());
+        }
         let saved = self.resume();
         (0..self.rows())
             .filter(|&i| self.setup.slots[i].kind == SlotKind::Human && self.seats[i].is_none())
@@ -376,7 +400,9 @@ impl Room {
     fn unready_all(&mut self) {
         // A Ready sent before the swap may arrive after it. Even moving
         // back to the same seat needs fresh consent for the new roster.
-        if self.resume().is_some() {
+        // Mission rooms also advance seat_revision on every membership or
+        // authority change so stale Ready/Start controls are rejected.
+        if self.resume().is_some() || self.is_mission() {
             self.seat_revision += 1;
         }
         for m in self.members.values_mut() {
@@ -385,6 +411,18 @@ impl Room {
     }
 
     fn check_game(&self, credits: i32, units: i32, speed: u8) -> Result<(), Refusal> {
+        if self.is_mission() {
+            if credits != 0 {
+                return Err(Refusal::Bad(Value::Credits));
+            }
+            if units != 0 {
+                return Err(Refusal::Bad(Value::Units));
+            }
+            if speed >= SPEEDS {
+                return Err(Refusal::Bad(Value::Speed));
+            }
+            return Ok(());
+        }
         let (lo, hi) = self.offered.credits;
         // spec: S-0412 claim 1 and Import mapping. A pack may start
         // outside a slider. Unrelated edits repeat that value. Once the
@@ -551,7 +589,7 @@ impl Room {
         let row = usize::from(m.row);
         self.seats[row] = None;
         self.idle[row] = false;
-        if !self.playing && self.resume().is_none() {
+        if !self.playing && self.resume().is_none() && !self.is_mission() {
             self.setup.slots[row] = Row {
                 kind: SlotKind::Human,
                 ..Row::closed()
@@ -599,6 +637,9 @@ impl Room {
         let me = self.members.get(&id).ok_or(Refusal::NotInRoom)?.row;
         if self.playing {
             return Err(Refusal::Playing);
+        }
+        if self.is_mission() {
+            return Err(Refusal::Mismatch(Field::Setup));
         }
         let host = id == self.host;
         if self.resume().is_some() {
@@ -831,7 +872,11 @@ impl Room {
         let persons_rows: Vec<usize> = (0..self.rows())
             .filter(|&i| self.setup.slots[i].kind == SlotKind::Human)
             .collect();
-        if let Some(&i) = persons_rows
+        if self.is_mission() {
+            if let Some(&i) = persons_rows.iter().find(|&&i| self.seats[i].is_none()) {
+                return Err(Refusal::Open(i as u8));
+            }
+        } else if let Some(&i) = persons_rows
             .iter()
             .find(|&&i| self.seats[i].is_none() && !self.idle[i])
         {
@@ -896,6 +941,7 @@ impl Room {
                 params: params.sane(),
                 you: 0,
                 ticket: [0; 16],
+                mission: None,
             },
             persons,
         })

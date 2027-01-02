@@ -420,6 +420,12 @@ impl Painter {
         }
     }
 
+    /// Removes any registered size and HD sampling flag for image `id`.
+    pub fn clear_image(&mut self, id: u32) {
+        self.images.remove(&id);
+        self.hd_images.remove(&id);
+    }
+
     /// The quads of `list`, in order.
     pub fn quads(&self, list: &DrawList) -> Vec<Quad> {
         let mut out = Vec::new();
@@ -790,6 +796,15 @@ mod tests {
         let q = p.quads(&d);
         // One fill, four edges, two glyphs; the unregistered image is left out.
         assert_eq!(q.len(), 7);
+        p.set_image_size(9, (2, 2));
+        let q = p.quads(&d);
+        assert_eq!(q.len(), 8);
+        p.clear_image(9);
+        assert_eq!(p.quads(&d).len(), 7);
+        p.set_image_hd(9, (2, 2), true);
+        assert_eq!(p.quads(&d).len(), 8);
+        p.clear_image(9);
+        assert_eq!(p.quads(&d).len(), 7);
         p.set_image_size(9, (2, 2));
         let q = p.quads(&d);
         assert_eq!(q.len(), 8);

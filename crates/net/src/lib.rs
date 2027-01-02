@@ -61,7 +61,8 @@ pub const BUILD: &str = concat!(
 );
 
 pub use session::{
-    Applied, Catchup, Config, Event, Life, Paths, Phase, Session, SlotCatchup, SlotHash, Tick, Via,
+    Applied, Catchup, Config, Event, Life, MissionNoMarkerReply, Paths, Phase, Session,
+    SlotCatchup, SlotHash, Tick, Via,
 };
 pub use sim::Simulation;
 pub use start::{Field, Params, Slot, SlotKind, StartInfo};

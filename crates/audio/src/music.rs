@@ -647,6 +647,13 @@ impl MusicVoice {
     /// Mixes the next `acc.len() / 2` stereo frames into `acc` at gain `g`
     /// (16.16), advancing the voice.
     pub fn mix(&mut self, acc: &mut [i64], g: i64) {
+        let _ = self.mix_frames(acc, g);
+    }
+
+    /// Mixes up to `acc.len() / 2` stereo frames into `acc` at gain `g`
+    /// (16.16), advancing the voice and returning the number of output frames
+    /// mixed before the buffer filled or the track reached EOF / stalled.
+    pub(crate) fn mix_frames(&mut self, acc: &mut [i64], g: i64) -> usize {
         let total_frames = acc.len() / 2;
         let ch = self.channels();
         let step = self.step;
@@ -760,6 +767,7 @@ impl MusicVoice {
             self.pos = rel_pos + base_fp;
             f += run;
         }
+        f
     }
 }
 

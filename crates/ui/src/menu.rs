@@ -10,6 +10,8 @@ use crate::widget::{self, Targets};
 pub enum MenuHit {
     /// Open the skirmish setup.
     Skirmish,
+    /// Open the campaign browser and mission briefing screen.
+    Campaigns,
     /// Open the multiplayer screen (host or join a room on a relay).
     Multiplayer,
     /// Choose the game folder again.
@@ -44,13 +46,21 @@ pub enum ModMenu<'a> {
 }
 
 impl ModMenu<'_> {
-    fn buttons(self, ready: bool, can_quit: bool) -> Vec<(MenuHit, &'static str, bool)> {
-        let mut buttons = vec![
-            (MenuHit::Skirmish, "Skirmish", ready),
+    fn buttons(
+        self,
+        ready: bool,
+        can_quit: bool,
+        campaigns_available: bool,
+    ) -> Vec<(MenuHit, &'static str, bool)> {
+        let mut buttons = vec![(MenuHit::Skirmish, "Skirmish", ready)];
+        if campaigns_available {
+            buttons.push((MenuHit::Campaigns, "Campaigns", ready));
+        }
+        buttons.extend([
             (MenuHit::Multiplayer, "Multiplayer", ready),
             (MenuHit::Install, "Game folder", true),
             (MenuHit::Settings, "Settings", true),
-        ];
+        ]);
         match self {
             Self::Hidden => {}
             Self::Load | Self::Active { .. } => buttons.push((MenuHit::Mod, "Mods", true)),
@@ -130,6 +140,22 @@ pub fn view_safe(
     hover: Option<Point>,
     package: ModMenu<'_>,
 ) -> (DrawList, Targets<MenuHit>) {
+    view_safe_with_campaigns(size, safe, status, ready, can_quit, hover, package, false)
+}
+
+/// Draws the main menu respecting device `safe` insets on compact viewports,
+/// showing a reachable `Campaigns` button whenever `campaigns_available` is true.
+#[allow(clippy::too_many_arguments)]
+pub fn view_safe_with_campaigns(
+    size: (i32, i32),
+    safe: SafeArea,
+    status: &str,
+    ready: bool,
+    can_quit: bool,
+    hover: Option<Point>,
+    package: ModMenu<'_>,
+    campaigns_available: bool,
+) -> (DrawList, Targets<MenuHit>) {
     if geom::is_compact(size) {
         return view_compact(
             size,
@@ -139,6 +165,7 @@ pub fn view_safe(
             can_quit,
             hover,
             package,
+            campaigns_available,
         );
     }
     let (w, h) = size;
@@ -161,23 +188,56 @@ pub fn view_safe(
         colour::DIM,
     );
 
-    let bw = 180;
-    let x = (w - bw) / 2;
-    let mut y = h / 2 - 40;
-    let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
-    package.badge(&mut d, band, y - 44, false);
-    for (hit, label, enabled) in package.buttons(ready, can_quit) {
-        let r = Rect::new(x, y, bw, 24);
-        widget::button(&mut d, r, label, hot(r), enabled);
-        if enabled {
-            t.push(r, hit);
-        }
-        y += if h < 520 { 30 } else { 32 };
-    }
     // Keep the diagnostic visible even when a long local filename takes
     // up the first line. Four lines fit below Quit at the minimum size.
     let lines = status_lines(status, w - 2, 4);
     let count = lines.len() as i32;
+    let status_top = h - 30 - 14 * (count.max(1) - 1);
+
+    let bw = 180;
+    let x = (w - bw) / 2;
+    let hot = |r: Rect| hover.is_some_and(|p| r.contains(p));
+    let buttons = package.buttons(ready, can_quit, campaigns_available);
+    let n = buttons.len() as i32;
+    let (mut y, bh, step) = if n <= 7 {
+        let y0 = h / 2 - 40;
+        package.badge(&mut d, band, y0 - 44, false);
+        (y0, 24, if h < 520 { 30 } else { 32 })
+    } else {
+        let disc_bottom = band.bottom() + 18;
+        let badge_y = if h < 540 {
+            disc_bottom + 4
+        } else {
+            (h / 2 - 96).max(disc_bottom + 4)
+        };
+        let badge_bottom = package.badge(&mut d, band, badge_y, false);
+        let top_limit = if matches!(package, ModMenu::Active { .. }) {
+            badge_bottom + 6
+        } else {
+            disc_bottom + 10
+        };
+        let avail = (status_top - 4 - top_limit).max(n * 20);
+        let bh = if avail < n * 27 - 3 { 22 } else { 24 };
+        let max_step = if h < 520 { 30 } else { 32 };
+        let step = if n > 1 {
+            ((avail - bh) / (n - 1)).clamp(bh + 2, max_step)
+        } else {
+            bh
+        };
+        let total_h = (n - 1) * step + bh;
+        let y0 = (top_limit + (avail - total_h) / 2)
+            .max(top_limit)
+            .min((status_top - 4 - total_h).max(top_limit));
+        (y0, bh, step)
+    };
+    for (hit, label, enabled) in buttons {
+        let r = Rect::new(x, y, bw, bh);
+        widget::button(&mut d, r, label, hot(r), enabled);
+        if enabled {
+            t.push(r, hit);
+        }
+        y += step;
+    }
     for (i, line) in lines.iter().enumerate() {
         d.text_centred(
             Rect::new(0, h - 30 - 14 * (count - 1 - i as i32), w, 14),
@@ -216,6 +276,7 @@ fn status_lines(status: &str, width: i32, room: i32) -> Vec<String> {
     lines
 }
 
+#[allow(clippy::too_many_arguments)]
 fn view_compact(
     size: (i32, i32),
     safe: SafeArea,
@@ -224,6 +285,7 @@ fn view_compact(
     can_quit: bool,
     hover: Option<Point>,
     package: ModMenu<'_>,
+    campaigns_available: bool,
 ) -> (DrawList, Targets<MenuHit>) {
     let (w, h) = size;
     let mut d = DrawList::new();
@@ -293,37 +355,50 @@ fn view_compact(
         disc_y += pitch;
     }
 
-    let buttons = package.buttons(ready, can_quit);
+    let buttons = package.buttons(ready, can_quit, campaigns_available);
+    let button_count = buttons.len();
     let header = disc_y + if dense { 0 } else { 4 };
     let top = package.badge(&mut d, inner, header, dense);
-    let gap = if short { 4 } else { 10 };
-    let cols = if portrait {
-        1
-    } else if dense && buttons.len() > 6 {
+    let gap = if short {
         4
-    } else if dense {
+    } else if button_count >= 8 {
+        6
+    } else {
+        10
+    };
+    let padding = if dense { 2 } else { 6 };
+    let status_pad = if dense { 0 } else { 4 };
+    let target_h = if dense { 44 } else { 36 };
+    let one_col_fits = portrait
+        && (button_count as i32 * target_h + (button_count as i32 - 1).max(0) * gap + 2 * padding
+            <= inner.bottom() - top - (13 + 2 * status_pad));
+    let cols = if portrait && (button_count <= 7 || one_col_fits) {
+        1
+    } else if portrait {
+        2
+    } else if dense && button_count > 6 {
+        4
+    } else if dense || (button_count >= 8 && inner.h < 365) {
         3
     } else {
         2
     };
     // Keep Settings on the right, and fit Mods, Files and Quit in the
     // last row on landscape phones. This keeps all three touch-sized.
-    let split_footer = cols == 2 && buttons.len() == 7 && inner.h < 365;
+    let split_footer = cols == 2 && button_count == 7 && inner.h < 365;
+    let split_dense_7 = cols == 4 && button_count == 7;
     let rows = if split_footer {
         3
     } else {
-        buttons.len().div_ceil(cols) as i32
+        button_count.div_ceil(cols) as i32
     };
-    let padding = if dense { 2 } else { 6 };
-    let status_pad = if dense { 0 } else { 4 };
-    let target_h = if dense { 44 } else { 36 };
     let min_buttons = rows * target_h + (rows - 1) * gap + 2 * padding;
     let room = (inner.bottom() - top - min_buttons - 2 * status_pad) / 13;
     let status_lines = status_lines(status, disc_w, room);
     let status_h = (status_lines.len().max(1) as i32) * 13 + 2 * status_pad;
     let status_top = inner.bottom() - status_h;
     let avail_h = (status_top - top - 2 * padding).max(40);
-    let (bw, max_h) = if portrait {
+    let (bw, max_h) = if cols == 1 {
         ((inner.w - 32).clamp(160, 340), 48)
     } else {
         let n = cols as i32;
@@ -348,9 +423,9 @@ fn view_compact(
         // column. The four short labels share the second row.
         let (gx, bw, col, row) = if split_footer && i >= 4 {
             (gx, (grid_w - 2 * gap) / 3, i as i32 - 4, 2)
-        } else if cols == 4 && i < 3 {
+        } else if split_dense_7 && i < 3 {
             (gx, (grid_w - 2 * gap) / 3, i as i32, 0)
-        } else if cols == 4 {
+        } else if split_dense_7 {
             (gx, bw, i as i32 - 3, 1)
         } else {
             (gx, bw, (i % cols) as i32, (i / cols) as i32)
@@ -586,6 +661,79 @@ mod tests {
                     );
                 }
                 seen.push(r);
+            }
+        }
+    }
+
+    #[test]
+    fn eight_buttons_with_campaigns_fit_without_overlap_on_all_target_viewports() {
+        let package = ModMenu::Active {
+            name: "Operation Dawn",
+            summary: "Campaigns / Rules / Gameplay Lua / Maps",
+        };
+        let status = "Ready for campaign play with 2 missions loaded.";
+        let expected = [
+            MenuHit::Skirmish,
+            MenuHit::Campaigns,
+            MenuHit::Multiplayer,
+            MenuHit::Install,
+            MenuHit::Settings,
+            MenuHit::Mod,
+            MenuHit::Files,
+            MenuHit::Quit,
+        ];
+        for size in [
+            (1280, 720),
+            (800, 600),
+            (640, 480),
+            (360, 640),
+            (320, 568),
+            (568, 320),
+        ] {
+            let (d, t) = view_safe_with_campaigns(
+                size,
+                SafeArea::ZERO,
+                status,
+                true,
+                true,
+                None,
+                package,
+                true,
+            );
+            assert!(d.texts().contains(&"Campaigns"), "{size:?}");
+            assert_eq!(t.list.len(), expected.len(), "{size:?}");
+            let mut rects = Vec::new();
+            let mut max_bottom = 0;
+            for hit in expected {
+                let r = t
+                    .rect_of(&hit)
+                    .unwrap_or_else(|| panic!("{hit:?} missing at {size:?}"));
+                assert!(
+                    r.x >= 0 && r.y >= 0 && r.right() <= size.0 && r.bottom() <= size.1,
+                    "{size:?} {hit:?} offscreen {r:?}"
+                );
+                assert_eq!(t.hit(r.centre()), Some(hit), "{size:?} {hit:?}");
+                if geom::is_compact(size) {
+                    assert!(r.h >= 36, "{size:?} {hit:?} touch height {}", r.h);
+                }
+                for prev in &rects {
+                    assert!(
+                        r.intersect(prev).is_empty(),
+                        "{size:?} overlap {r:?} {prev:?}"
+                    );
+                }
+                max_bottom = max_bottom.max(r.bottom());
+                rects.push(r);
+            }
+            for prim in &d.prims {
+                if let crate::draw::Prim::Text { text, y, .. } = prim
+                    && text.starts_with("Ready")
+                {
+                    assert!(
+                        *y >= max_bottom,
+                        "{size:?} status clipped at y={y} < max_bottom={max_bottom}"
+                    );
+                }
             }
         }
     }

@@ -605,6 +605,7 @@ fn option_edits_broadcast_to_both_members_and_stale_consent_is_refused() {
             ticket: b.ticket,
             build: b.build.clone(),
             rules_hash: b.rules_hash.clone(),
+            mission: None,
         }),
     );
     assert!(lobby_out(&h.take_out()).contains(&(back, FromRelay::Rejoined(b.clone()))));

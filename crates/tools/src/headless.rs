@@ -58,6 +58,12 @@ pub(crate) fn check_replay_scripts(rep: &Replay) -> Result<(), String> {
 /// with AI houses (an AI tournament's) is refused with the command that
 /// plays it (#466): its AI has to play again.
 pub fn replay(rep: &Replay) -> Result<Vec<String>, String> {
+    if rep.mission.is_some() {
+        return Err(format!(
+            "This replay is a campaign mission. Play it with {} FILE --mod ZIP or open it in Glasnost.",
+            crate::ai_tournament::REPLAY_COMMAND
+        ));
+    }
     if !rep.mod_options.is_empty() {
         return Err("This replay needs mod options. Open it with the original mods in Glasnost or use ai-replay FILE --mod ZIP for a tournament.".into());
     }

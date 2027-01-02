@@ -19,7 +19,8 @@ use glasnost_fmt::aud::{Aud, AudCompression, AudHeader};
 use glasnost_fmt::idx::{Idx, IdxEntry};
 use glasnost_fmt::limits::MAX_DECOMPRESSED;
 use glasnost_fmt::pcm::Pcm;
-use glasnost_fmt::wav::{WavCoding, WavInfo};
+use glasnost_fmt::wav::WavCoding;
+pub use glasnost_fmt::wav::WavInfo;
 use glasnost_vfs::Vfs;
 
 use crate::mixer::Clip;
@@ -27,6 +28,12 @@ use crate::mixer::Clip;
 /// Default PCM byte budget for lazy-decoded clips cached by [`SoundBank`]
 /// (our design: 24 MiB of decoded 16-bit PCM).
 pub const DEFAULT_CACHE_BYTES: usize = 24 * 1024 * 1024;
+/// Maximum decoded 16-bit PCM size accepted for a campaign audio cue
+/// (16 MiB; nocite: design #631).
+pub const MAX_CUE_DECODED_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum duration accepted for a campaign audio cue, in seconds
+/// (120 s; nocite: design #631).
+pub const MAX_CUE_SECONDS: u32 = 120;
 
 /// Where a sample's bytes are.
 #[derive(Clone, Debug)]
@@ -126,6 +133,54 @@ pub fn validate_wav_within(bytes: &[u8], max_pcm_bytes: usize) -> Option<WavInfo
         }
     }
     Some(info)
+}
+
+/// Validates a WAVE file without decoding its sample data, requiring its
+/// decoded 16-bit PCM size to fit within `max_decoded_bytes` (capped at
+/// [`MAX_DECOMPRESSED`]) and its duration to be strictly positive and at
+/// most `max_seconds` seconds using exact integer arithmetic.
+// nocite: design #631
+pub fn validate_wav_within_duration(
+    bytes: &[u8],
+    max_decoded_bytes: usize,
+    max_seconds: u32,
+) -> Result<WavInfo, String> {
+    let info =
+        validate_wav_within(bytes, max_decoded_bytes).ok_or_else(|| {
+            match WavInfo::parse(bytes) {
+                Err(e) => format!("invalid WAVE audio: {e}"),
+                Ok(parsed) => {
+                    let frames = parsed.frames(bytes.len());
+                    let limit = max_decoded_bytes.min(MAX_DECOMPRESSED) as u64;
+                    let decoded = frames
+                        .saturating_mul(u64::from(parsed.channels))
+                        .saturating_mul(2);
+                    if frames == 0 {
+                        "WAVE audio has zero frames".into()
+                    } else if decoded > limit {
+                        format!(
+                            "WAVE decoded PCM size ({decoded} bytes) exceeds limit ({limit} bytes)"
+                        )
+                    } else {
+                        "WAVE audio contains invalid IMA ADPCM block header".into()
+                    }
+                }
+            }
+        })?;
+    let frames = info.frames(bytes.len());
+    if frames == 0 || info.sample_rate == 0 {
+        return Err("WAVE audio has zero duration".into());
+    }
+    let max_frames = u64::from(info.sample_rate)
+        .checked_mul(u64::from(max_seconds))
+        .ok_or_else(|| "WAVE duration limit overflow".to_owned())?;
+    if frames > max_frames {
+        return Err(format!(
+            "WAVE audio duration exceeds {max_seconds}s limit ({frames} frames at {} Hz)",
+            info.sample_rate
+        ));
+    }
+    Ok(info)
 }
 
 /// Validates a WAVE file without decoding its sample data, matching the exact
@@ -885,5 +940,93 @@ mod tests {
         let mut bank = SoundBank::new();
         assert!(bank.override_file_bytes("riff_aud", Arc::new(aud)));
         assert_eq!(bank.clip("RIFF_AUD").unwrap().frames(), 18_000 + 17_948);
+    }
+
+    // nocite: design #631
+    #[test]
+    fn validate_wav_within_duration_enforces_frames_duration_and_decoded_cap() {
+        // Positive valid WAV at exact 120s boundary (100 Hz * 120s = 12_000 frames).
+        let exact_120s = Pcm {
+            sample_rate: 100,
+            channels: 1,
+            samples: vec![1000; 12_000],
+        }
+        .to_wav();
+        let info =
+            validate_wav_within_duration(&exact_120s, MAX_CUE_DECODED_BYTES, MAX_CUE_SECONDS)
+                .expect("exact 120s WAV must pass");
+        assert_eq!(info.sample_rate, 100);
+        assert_eq!(info.frames(exact_120s.len()), 12_000);
+
+        // 1 frame over 120s must fail with exact integer math (no float rounding).
+        let over_120s = Pcm {
+            sample_rate: 100,
+            channels: 1,
+            samples: vec![1000; 12_001],
+        }
+        .to_wav();
+        assert!(
+            validate_wav_within_duration(&over_120s, MAX_CUE_DECODED_BYTES, MAX_CUE_SECONDS)
+                .is_err(),
+            "1 frame over 120s must fail"
+        );
+
+        // Zero frames fails.
+        let empty_wav = Pcm {
+            sample_rate: 22_050,
+            channels: 1,
+            samples: Vec::new(),
+        }
+        .to_wav();
+        assert!(
+            validate_wav_within_duration(&empty_wav, MAX_CUE_DECODED_BYTES, MAX_CUE_SECONDS)
+                .is_err()
+        );
+
+        // Zero max_seconds fails for any positive WAV, and tight decoded limit is enforced.
+        let short_wav = tone(22_050, 1, 7).to_wav();
+        assert!(validate_wav_within_duration(&short_wav, MAX_CUE_DECODED_BYTES, 0).is_err());
+        assert!(validate_wav_within_duration(&short_wav, 1200, MAX_CUE_SECONDS).is_ok());
+        assert!(validate_wav_within_duration(&short_wav, 1199, MAX_CUE_SECONDS).is_err());
+
+        // Non-WAV input fails.
+        assert!(
+            validate_wav_within_duration(b"not a wave", MAX_CUE_DECODED_BYTES, MAX_CUE_SECONDS)
+                .is_err()
+        );
+
+        // Valid mono IMA ADPCM WAV within <= 120s duration (87.9s @ 96 kHz) whose
+        // decoded 16-bit PCM exceeds 16 MiB (8_300 * 1017 * 2 = 16_882_200 bytes).
+        let block_align: u16 = 512;
+        let blocks = 8_300usize;
+        let data_len = blocks * usize::from(block_align);
+        let mut over_16mib = Vec::with_capacity(44 + data_len);
+        over_16mib.extend_from_slice(b"RIFF");
+        over_16mib.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+        over_16mib.extend_from_slice(b"WAVE");
+        over_16mib.extend_from_slice(b"fmt ");
+        over_16mib.extend_from_slice(&16u32.to_le_bytes());
+        over_16mib.extend_from_slice(&0x11u16.to_le_bytes()); // IMA ADPCM
+        over_16mib.extend_from_slice(&1u16.to_le_bytes()); // mono
+        over_16mib.extend_from_slice(&96_000u32.to_le_bytes()); // 96 kHz
+        over_16mib.extend_from_slice(&48_000u32.to_le_bytes()); // byte rate
+        over_16mib.extend_from_slice(&block_align.to_le_bytes());
+        over_16mib.extend_from_slice(&4u16.to_le_bytes()); // 4-bit IMA
+        over_16mib.extend_from_slice(b"data");
+        over_16mib.extend_from_slice(&(data_len as u32).to_le_bytes());
+        over_16mib.resize(over_16mib.len() + data_len, 0);
+
+        let parsed = WavInfo::parse(&over_16mib).expect("valid IMA WAV header");
+        let decoded_bytes = parsed.frames(over_16mib.len()) as usize * 2;
+        assert!(decoded_bytes > MAX_CUE_DECODED_BYTES);
+        assert!(
+            validate_wav_within_duration(&over_16mib, MAX_CUE_DECODED_BYTES, MAX_CUE_SECONDS)
+                .is_err(),
+            "decoded PCM over 16 MiB must fail"
+        );
+        assert!(
+            validate_wav_within_duration(&over_16mib, decoded_bytes, MAX_CUE_SECONDS).is_ok(),
+            "raising decoded cap accepts the same <=120s IMA WAV"
+        );
     }
 }

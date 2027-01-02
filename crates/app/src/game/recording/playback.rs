@@ -27,6 +27,9 @@ const QUARTERS: [i64; 6] = [1, 2, 4, 8, 16, 32];
 fn issue_due(game: &mut Game, replay: &Replay) -> Result<(), String> {
     let count = game.replay().orders.len();
     let tick = game.world.tick;
+    if replay.mission.is_some() && game.outcome().is_some() {
+        return Err("Cannot apply orders after a mission has ended.".into());
+    }
     for (t, h, order) in replay
         .orders
         .get(count..)
@@ -49,15 +52,38 @@ fn finish(game: &mut Game, replay: &Replay) -> Result<(), String> {
         // spec: S-0414 claims 19 and 23 (the last tick freezes and the
         // displayed scores are fixed once, just as in Play::follow_outcome).
         let listed = outcome.results.iter().map(|r| r.0).collect::<Vec<_>>();
-        glasnost_sim::econ::stats::finish(&mut game.world, &listed);
+        let already_finished = listed.iter().any(|&h| {
+            glasnost_sim::econ::stats::of(&game.world, h)
+                .shown
+                .is_some()
+        });
+        if !already_finished {
+            glasnost_sim::econ::stats::finish(&mut game.world, &listed);
+        }
         if game.replay().ticks != replay.ticks {
             return Err(format!(
                 "This game ended early at tick {}. Try the original build.",
                 game.replay().ticks
             ));
         }
+        if replay.mission.is_some()
+            && (game.replay().orders.len() != replay.orders.len() || game.replay() != replay)
+        {
+            return Err(
+                "The mission replay orders differ from the recording. Try the original build."
+                    .into(),
+            );
+        }
     } else if game.replay().ticks == replay.ticks {
         issue_due(game, replay)?;
+        if replay.mission.is_some()
+            && (game.replay().orders.len() != replay.orders.len() || game.replay() != replay)
+        {
+            return Err(
+                "The mission replay has unconsumed or mismatched orders. Try the original build."
+                    .into(),
+            );
+        }
     }
     Ok(())
 }
@@ -98,7 +124,14 @@ impl Seek {
                 break;
             }
             issue_due(game, replay)?;
+            let before = game.replay().ticks;
             game.step();
+            if replay.mission.is_some() && game.replay().ticks <= before {
+                return Err(
+                    "Mission playback failed to advance simulation tick. Try the original build."
+                        .into(),
+                );
+            }
             game.world.effects.clear();
             if game.replay().ticks % spacing == 0 && game.outcome().is_none() {
                 self.index.insert(Snapshot::periodic(game));
@@ -206,6 +239,7 @@ impl Playback {
     /// feedback. Only a verified final frame confirms an exact recording.
     pub fn verification(&self) -> &'static str {
         match self.file.core.origin {
+            Origin::Disputed => "Disputed (read-only)",
             Origin::Unverified => "Unverified",
             Origin::Recovered => "Recovered copy",
             Origin::Exact if self.verified() => "State verified",
@@ -220,7 +254,7 @@ impl Playback {
         self.pause();
         self.seek = None;
         self.verified_end = false;
-        self.file.core.origin = Origin::Unverified;
+        self.file.core.origin = self.file.core.origin.max(Origin::Unverified);
         self.message = why;
     }
 
@@ -350,6 +384,7 @@ impl Playback {
         self.file.core.origin = origin;
         self.message = match origin {
             Origin::Exact | Origin::Recovered => "End of replay",
+            Origin::Disputed => "Disputed run (diagnostic replay only)",
             Origin::Unverified
                 if self.file.core.hash.is_empty() && self.file.core.receipt_v1.is_none() =>
             {

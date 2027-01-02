@@ -28,7 +28,7 @@ use glasnost_sim::world::{HouseId, ObjectId, Pos, World};
 use crate::bank::SoundBank;
 use crate::catalog::{EntryId, FULL, SoundCatalog, SoundEntry};
 use crate::mixer::{
-    self, InstanceId, MixQuirks, Mixer, PASS_MS, Prepared, SharedPrepared, View, Where,
+    self, CueBus, InstanceId, MixQuirks, Mixer, PASS_MS, Prepared, SharedPrepared, View, Where,
 };
 use crate::music::Music;
 use crate::names::{Announcement, SoundNames, TypeSounds};
@@ -444,6 +444,31 @@ impl Audio {
         self.mixer.set_music(None);
     }
 
+    /// Plays a replaceable streaming campaign audio cue on `bus` from shared
+    /// raw WAVE bytes, replacing any previous cue immediately.
+    // nocite: design #631
+    pub fn play_cue(&mut self, bytes: Arc<Vec<u8>>, bus: CueBus) -> Result<(), String> {
+        self.mixer.play_cue(bytes, bus)
+    }
+
+    /// Stops any active campaign audio cue immediately.
+    // nocite: design #631
+    pub fn stop_cue(&mut self) {
+        self.mixer.stop_cue();
+    }
+
+    /// Whether a campaign audio cue is loaded and unfinished.
+    // nocite: design #631
+    pub fn has_cue(&self) -> bool {
+        self.mixer.has_cue()
+    }
+
+    /// Whether a [`CueBus::Music`] campaign audio cue is loaded and unfinished.
+    // nocite: design #631
+    pub fn has_music_cue(&self) -> bool {
+        self.mixer.has_music_cue()
+    }
+
     /// A game starts to load (S-0703 claim 11): whatever plays stops at
     /// once and the loading track, if any, starts.
     pub fn loading_music(&mut self) {
@@ -546,6 +571,7 @@ impl Audio {
     /// Keep music, the current mix settings and the map geometry intact.
     pub fn reset_effects(&mut self) {
         self.mixer.clear_sounds();
+        self.mixer.stop_cue();
         self.announcer.reset();
         self.slots.clear();
         self.motion.clear();

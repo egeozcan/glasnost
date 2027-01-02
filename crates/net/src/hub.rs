@@ -84,7 +84,8 @@ mod content;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::lobby::{
-    self, CODE_LEN, ChatLine, FromRelay, MemberId, Part, Refusal, Room, Signal, Started, Ticket,
+    self, CODE_LEN, ChatLine, FromRelay, MemberId, MissionAgreed, MissionBegin, MissionDecision,
+    MissionRejoin, MissionReport, NoMarkerKind, Part, Refusal, Room, Signal, Started, Ticket,
     ToRelay, Value, normalise_code,
 };
 use crate::wire::{
@@ -447,6 +448,70 @@ struct Rejoin {
     /// When an unfinished rejoin is cancelled so it cannot starve other
     /// dropped slots.
     deadline: u64,
+    /// Donor sent `MissionNoMarker(Terminal, frame)` before its terminal
+    /// `MissionResult` arrived (`#631` R4 P1, allows either arrival order).
+    pending_terminal_no_marker: Option<u32>,
+    /// Catching conn sent `MissionResult` while an unresolved mission ask was
+    /// pending; held until the ask resolves (`#631` R4 P1).
+    held_terminal_report: Option<MissionReport>,
+}
+
+/// One fixed terminal vote recorded for an original human slot (`#631` R5).
+#[derive(Clone, Debug)]
+struct MissionVote {
+    report: MissionReport,
+    /// Suspended while this slot has an active reconnect in flight before
+    /// decision settlement until the current attachment resubmits identically.
+    suspended: bool,
+}
+
+/// Co-op campaign mission state attached to a begun [`Game`] (`#631`).
+#[derive(Clone, Debug)]
+struct MissionGame {
+    instance: [u8; 16],
+    content: crate::lobby::content::ContentId,
+    seed: u32,
+    saved_base: u32,
+    /// Per-slot Hub-issued interruption generation (1-based for original humans).
+    interruption_gen: Vec<u64>,
+    /// Frozen surrender tick `S = kept + grace_ticks` for each active drop.
+    frozen_surrender_at: Vec<Option<u32>>,
+    /// Per-slot drop-wide latch: once no-marker is confirmed, never send a new
+    /// readmission ask or accept a new marker for this drop.
+    live_admission_closed: Vec<bool>,
+    /// At most `MAX_SLOTS` terminal-only connections by original human slot
+    /// retained for decision delivery (accepting no simulation input).
+    terminal_conns: Vec<Option<ConnId>>,
+    /// Whether each slot has sent a valid terminal report (including after
+    /// abort, used to confirm `NoMarkerKind::Terminal`).
+    terminal_reported: Vec<bool>,
+    /// Highest `ran` reported via a valid live terminal `MissionResult` per
+    /// slot, so direct-WebRTC relay lag cannot hide a `ran > S` grace expiry
+    /// once all live peers report (`#631` CR1-A P1 #1).
+    reported_ran: Vec<Option<u32>>,
+    /// At most one fixed vote per original human slot.
+    votes: Vec<Option<MissionVote>>,
+    /// Common match digest pinned by the first valid report.
+    match_digest: Option<[u8; 32]>,
+    /// Bounded 120 s settlement deadline started on the first valid report.
+    deadline: Option<u64>,
+    /// Latched abort/failure reason.
+    aborted: Option<String>,
+    /// Immutable settled decision (no revocation after release).
+    decision: Option<MissionDecision>,
+}
+
+impl MissionGame {
+    fn failed_or_aborted(&self) -> bool {
+        self.aborted.is_some() || self.decision.as_ref().is_some_and(|d| d.agreed.is_none())
+    }
+
+    fn terminal_slot_of(&self, conn: ConnId) -> Option<u8> {
+        self.terminal_conns
+            .iter()
+            .position(|c| *c == Some(conn))
+            .map(|s| s as u8)
+    }
 }
 
 /// A marker the hub let through: it may come again in resent frames.
@@ -482,16 +547,78 @@ struct Game {
     signalled: BTreeSet<(u8, u8)>,
     /// Drops waiting for answers (N7).
     rounds: Vec<Round>,
+    /// Co-op campaign mission rendezvous and readmission state (`#631`).
+    mission: Option<MissionGame>,
 }
 
 impl Game {
+    fn is_mission(&self) -> bool {
+        self.mission.is_some()
+    }
+
+    fn has_terminal_conn(&self, slot: u8) -> bool {
+        self.mission
+            .as_ref()
+            .and_then(|mg| mg.terminal_conns.get(usize::from(slot)).copied().flatten())
+            .is_some()
+    }
+
     fn human(&self, slot: u8) -> bool {
         self.started.persons.iter().any(|&(_, s)| s == slot)
     }
 
     /// The tick a dropped slot's house surrenders on.
     fn surrender_at(&self, slot: u8) -> u32 {
+        if let Some(s) = self.mission.as_ref().and_then(|mg| {
+            mg.frozen_surrender_at
+                .get(usize::from(slot))
+                .copied()
+                .flatten()
+        }) {
+            return s;
+        }
         self.kept[usize::from(slot)].saturating_add(self.started.begin.params.grace_ticks)
+    }
+
+    fn freeze_drop(&mut self, slot: u8) {
+        let s = usize::from(slot);
+        let surrender_at = self.kept[s].saturating_add(self.started.begin.params.grace_ticks);
+        if let Some(mg) = self.mission.as_mut()
+            && s < mg.frozen_surrender_at.len()
+        {
+            mg.frozen_surrender_at[s] = Some(surrender_at);
+            mg.live_admission_closed[s] = false;
+        }
+    }
+
+    fn clear_drop(&mut self, slot: u8) {
+        let s = usize::from(slot);
+        if let Some(mg) = self.mission.as_mut()
+            && s < mg.frozen_surrender_at.len()
+        {
+            mg.frozen_surrender_at[s] = None;
+            mg.live_admission_closed[s] = false;
+        }
+    }
+
+    fn ran_cap_for(&self, slot: u8) -> u32 {
+        let slack = if self.signalled.iter().any(|&(a, b)| a == slot || b == slot) {
+            crate::session::lead(&self.started.begin.params)
+        } else {
+            0
+        };
+        self.live()
+            .filter(|&(s, _)| s != slot)
+            .map(|(s, _)| self.kept[usize::from(s)].saturating_add(slack))
+            .fold(self.kept[usize::from(slot)], u32::min)
+    }
+
+    fn mission_recipients(&self) -> Vec<ConnId> {
+        let mut out: Vec<ConnId> = self.live().map(|(_, c)| c).chain(self.catching()).collect();
+        if let Some(mg) = &self.mission {
+            out.extend(mg.terminal_conns.iter().flatten().copied());
+        }
+        out
     }
 
     /// Whether a dropped slot's house has surrendered, as far as the hub
@@ -558,14 +685,46 @@ const ONE: u64 = 1000;
 // nocite: the WebSocket protocol (RFC 6455, 125-byte control frames)
 pub const MAX_REASON: usize = 123;
 
+/// Bounded Hub settlement timeout from the first valid co-op mission terminal
+/// report (`#631` R5).
+// nocite: design #631 120-second mission terminal rendezvous timeout
+pub const MISSION_DECISION_TIMEOUT_MS: u64 = 120_000;
+
+/// Maximum UTF-8 bytes of a sanitized mission abort/failure reason.
+// nocite: design #631 bounded mission failure reason length
+const MAX_MISSION_REASON_BYTES: usize = 128;
+
+/// Maximum completed simulation tick accepted in a mission terminal report.
+// nocite: design #631 bounded mission completed tick count
+const MAX_MISSION_TICKS: i32 = 100_000_000;
+
 /// A lockstep message of the relay's own.
 fn relay_message(body: Body) -> Vec<u8> {
     wire::encode(&Envelope { from: RELAY, body })
 }
 
+fn clean_mission_reason(text: &str) -> String {
+    let s: String = text
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_MISSION_REASON_BYTES * 2)
+        .collect();
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return "mission aborted".into();
+    }
+    let mut end = trimmed.len().min(MAX_MISSION_REASON_BYTES);
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].to_owned()
+}
+
 /// Whether every readmission marker in `slot`'s frames is one the hub
 /// asked that peer for, in one frame (N5); a new one is recorded as the
-/// rejoin's.
+/// rejoin's. Campaign mission rooms additionally enforce `!live_admission_closed`
+/// and `frame < frozen_surrender_at`, while preserving exact retransmissions of
+/// previously accepted markers (`#631` R4 P1).
 fn markers_allowed(g: &mut Game, slot: u8, first: u32, resumes: &RelayResumes) -> bool {
     for (i, target) in resumes.iter() {
         let n = first.saturating_add(i);
@@ -575,16 +734,42 @@ fn markers_allowed(g: &mut Game, slot: u8, first: u32, resumes: &RelayResumes) -
         {
             continue;
         }
-        match g.rejoin.as_mut() {
-            Some(r) if r.asked && r.donor == slot && r.slot == target && r.marker.is_none() => {
-                r.marker = Some(n);
-                g.markers.push(Marker {
-                    from: slot,
-                    frame: n,
-                    slot: target,
-                });
+        if let Some(mg) = &g.mission {
+            let target_idx = usize::from(target);
+            if target_idx >= mg.live_admission_closed.len() || mg.live_admission_closed[target_idx]
+            {
+                return false;
             }
-            _ => return false,
+            let surrender_at = g.surrender_at(target);
+            match g.rejoin.as_mut() {
+                Some(r)
+                    if r.asked
+                        && r.donor == slot
+                        && r.slot == target
+                        && r.marker.is_none()
+                        && n < surrender_at =>
+                {
+                    r.marker = Some(n);
+                    g.markers.push(Marker {
+                        from: slot,
+                        frame: n,
+                        slot: target,
+                    });
+                }
+                _ => return false,
+            }
+        } else {
+            match g.rejoin.as_mut() {
+                Some(r) if r.asked && r.donor == slot && r.slot == target && r.marker.is_none() => {
+                    r.marker = Some(n);
+                    g.markers.push(Marker {
+                        from: slot,
+                        frame: n,
+                        slot: target,
+                    });
+                }
+                _ => return false,
+            }
         }
     }
     true
@@ -832,6 +1017,7 @@ impl Hub {
                     .collect();
                 g.signalled.retain(|&(a, b)| a != slot && b != slot);
                 if peers.is_empty() {
+                    g.freeze_drop(slot);
                     let bytes = relay_message(Body::Dropped { slot, kept });
                     self.stats.drops += 1;
                     for t in g.live().map(|(_, c)| c).chain(g.catching()) {
@@ -869,6 +1055,11 @@ impl Hub {
                         )
                     }));
                 }
+            } else if let Some(slot) = g.mission.as_mut().and_then(|mg| mg.terminal_slot_of(conn)) {
+                if let Some(mg) = g.mission.as_mut() {
+                    mg.terminal_conns[usize::from(slot)] = None;
+                }
+                e.room.leave(conn);
             } else {
                 // A connection whose rejoin already ended (its serving peer
                 // left, its game was too large, its house surrendered): it
@@ -878,6 +1069,15 @@ impl Hub {
             let empty = g.live().next().is_none();
             if empty {
                 closes.extend(g.catching().map(|c| (c, "everyone else left the game")));
+                if let Some(mg) = &g.mission {
+                    closes.extend(
+                        mg.terminal_conns
+                            .iter()
+                            .flatten()
+                            .copied()
+                            .map(|c| (c, "everyone else left the game")),
+                    );
+                }
                 self.rooms.remove(&room);
             }
             for (t, b) in sends {
@@ -1150,7 +1350,9 @@ impl Hub {
                     self.close(now_ms, conn, "a readmission marker nobody asked for");
                     return;
                 }
-                game.markers.retain(|m| m.from != slot || m.frame >= first);
+                if !game.is_mission() {
+                    game.markers.retain(|m| m.from != slot || m.frame >= first);
+                }
                 // With no other live person, every frame of the slot is
                 // held by everyone, so a gap counts too: a lone peer sends
                 // none of the frames nobody needs (its first is its next
@@ -1173,16 +1375,7 @@ impl Hub {
                 // frame of, nor one it lacks another live peer's frame of:
                 // that frame came through the hub, or on a direct link at
                 // most a lead past the relay frontier (N7).
-                let slack = if game.signalled.iter().any(|&(a, b)| a == slot || b == slot) {
-                    crate::session::lead(&game.started.begin.params)
-                } else {
-                    0
-                };
-                let ran_cap = game
-                    .live()
-                    .filter(|&(s, _)| s != slot)
-                    .map(|(s, _)| game.kept[usize::from(s)].saturating_add(slack))
-                    .fold(game.kept[usize::from(slot)], u32::min);
+                let ran_cap = game.ran_cap_for(slot);
                 game.max_ran = game.max_ran.max(ran.min(ran_cap));
                 // design: net (#487)
                 if let Some(r) = game.rejoin.as_mut().filter(|r| r.donor == slot) {
@@ -1204,9 +1397,14 @@ impl Hub {
             recipients[count] = to;
             count += 1;
         }
-        // With no rejoin under way a forward changes nothing after it.
+        // With no rejoin under way (and no mission terminal-only conns to
+        // check against surrender) a forward changes nothing after it.
         // design: perf (#566)
-        let rejoining = game.rejoin.is_some();
+        let check_after = game.rejoin.is_some()
+            || game
+                .mission
+                .as_ref()
+                .is_some_and(|mg| mg.terminal_conns.iter().any(Option::is_some));
         self.stats.forwarded += 1;
         if let Some((&last, rest)) = recipients[..count].split_last() {
             // Zero-copy on receive_bytes, one shared copy on receive.
@@ -1216,7 +1414,7 @@ impl Hub {
             }
             self.send(now_ms, last, shared);
         }
-        if rejoining {
+        if check_after {
             self.after_forward(now_ms, room);
         }
     }
@@ -1228,70 +1426,163 @@ impl Hub {
         let Some(g) = self.rooms.get_mut(&room).and_then(|e| e.game.as_mut()) else {
             return;
         };
-        let Some(r) = g.rejoin.clone() else {
-            return;
-        };
-        let s = usize::from(r.slot);
         let mut sends = Vec::new();
-        let mut close = None;
-        if let Some(n) = r.marker {
-            g.rejoin = None;
-            if n >= g.surrender_at(r.slot) {
-                // Too late: every peer surrenders the house before its tick
-                // and lets the marker go.
+        let mut closes: Vec<(ConnId, &'static str)> = Vec::new();
+        let mut held_after_promote: Option<(Option<ConnId>, u8, MissionReport, bool)> = None;
+        let mut failure_broadcast: Option<(MissionDecision, Vec<ConnId>)> = None;
+        let mut rejoin_surrendered = false;
+        let mut extra_failure_recipient: Option<ConnId> = None;
+        let mut fallback_failure_digest: Option<[u8; 32]> = None;
+
+        if let Some(r) = g.rejoin.clone() {
+            let s = usize::from(r.slot);
+            if let Some(n) = r.marker {
+                g.rejoin = None;
+                if n >= g.surrender_at(r.slot) {
+                    // Too late: every peer surrenders the house before its tick
+                    // and lets the marker go.
+                    g.surrendered[s] = true;
+                    rejoin_surrendered = true;
+                    extra_failure_recipient = r.conn;
+                    if let Some(c) = r.conn {
+                        closes.push((
+                            c,
+                            "too late: the grace period ran out and your house surrendered",
+                        ));
+                    }
+                } else {
+                    let gap = u32::from(g.started.begin.params.max_delay) + 1; // nocite: our own netcode (as `Session`'s readmission)
+                    let from = n.saturating_add(gap).max(g.kept[s]);
+                    g.kept[s] = from;
+                    match r.conn {
+                        Some(c) => {
+                            g.conns[s] = Some(c);
+                            g.clear_drop(r.slot);
+                            self.stats.readmitted += 1;
+                            if let Some(report) = r.held_terminal_report {
+                                held_after_promote = Some((Some(c), r.slot, report, true));
+                            }
+                        }
+                        None => {
+                            g.freeze_drop(r.slot);
+                            let bytes = relay_message(Body::Dropped {
+                                slot: r.slot,
+                                kept: from,
+                            });
+                            self.stats.drops += 1;
+                            sends.extend(g.live().map(|(_, c)| (c, bytes.clone())));
+                            let expired = g.surrendered(r.slot)
+                                || r.held_terminal_report
+                                    .is_some_and(|rep| rep.ran > g.surrender_at(r.slot));
+                            if expired {
+                                g.surrendered[s] = true;
+                                rejoin_surrendered = true;
+                                fallback_failure_digest =
+                                    r.held_terminal_report.map(|rep| rep.match_digest);
+                            } else if let Some(report) = r.held_terminal_report {
+                                held_after_promote = Some((None, r.slot, report, false));
+                            }
+                        }
+                    }
+                }
+            } else if g.surrendered(r.slot)
+                // An asked serving peer's marker may be on the way: it decides,
+                // unless that peer ran past the surrender without making it
+                // (#487). design: net (#487)
+                && (!r.asked || r.donor_ran > g.surrender_at(r.slot))
+            {
+                g.rejoin = None;
                 g.surrendered[s] = true;
-                close = r.conn.map(|c| {
-                    (
+                rejoin_surrendered = true;
+                extra_failure_recipient = r.conn;
+                sends.push((
+                    r.donor_conn,
+                    relay_message(Body::Serve {
+                        slot: r.slot,
+                        on: false,
+                    }),
+                ));
+                if let Some(c) = r.conn {
+                    closes.push((
                         c,
                         "too late: the grace period ran out and your house surrendered",
-                    )
+                    ));
+                }
+            }
+        }
+
+        // Check dropped mission slots retained as terminal-only connections if
+        // verified `ran > S` has now elapsed while still dropped (`#631` R4 P1).
+        let surrendered_slots: Vec<u8> = if let Some(mg) = &g.mission {
+            mg.terminal_conns
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| {
+                    let s = i as u8;
+                    (c.is_some() && g.conns[i].is_none() && g.surrendered(s)).then_some(s)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if rejoin_surrendered || !surrendered_slots.is_empty() {
+            for &s in &surrendered_slots {
+                g.surrendered[usize::from(s)] = true;
+            }
+            let mut latched_decision = None;
+            if let Some(mg) = g.mission.as_mut()
+                && mg.decision.is_none()
+            {
+                mg.aborted.get_or_insert_with(|| {
+                    "a dropped player's grace period expired before completion".into()
                 });
-            } else {
-                let gap = u32::from(g.started.begin.params.max_delay) + 1; // nocite: our own netcode (as `Session`'s readmission)
-                let from = n.saturating_add(gap).max(g.kept[s]);
-                g.kept[s] = from;
-                match r.conn {
-                    Some(c) => {
-                        g.conns[s] = Some(c);
-                        self.stats.readmitted += 1;
-                    }
-                    None => {
-                        let bytes = relay_message(Body::Dropped {
-                            slot: r.slot,
-                            kept: from,
-                        });
-                        self.stats.drops += 1;
-                        sends.extend(g.live().map(|(_, c)| (c, bytes.clone())));
+                let decision = MissionDecision {
+                    instance: mg.instance,
+                    content: mg.content,
+                    seed: mg.seed,
+                    match_digest: mg
+                        .match_digest
+                        .or(fallback_failure_digest)
+                        .unwrap_or([0; 32]),
+                    agreed: None,
+                    reason: mg.aborted.clone(),
+                };
+                mg.decision = Some(decision.clone());
+                mg.deadline = None;
+                latched_decision = Some(decision);
+            }
+            if let Some(decision) = latched_decision {
+                let mut recipients = g.mission_recipients();
+                if let Some(c) = extra_failure_recipient
+                    && !recipients.contains(&c)
+                {
+                    recipients.push(c);
+                }
+                failure_broadcast = Some((decision, recipients));
+            }
+            if let Some(mg) = g.mission.as_mut() {
+                for s in surrendered_slots {
+                    if let Some(c) = mg.terminal_conns[usize::from(s)].take() {
+                        closes.push((
+                            c,
+                            "too late: the grace period ran out and your house surrendered",
+                        ));
                     }
                 }
             }
-        } else if g.surrendered(r.slot)
-            // An asked serving peer's marker may be on the way: it decides,
-            // unless that peer ran past the surrender without making it
-            // (#487). design: net (#487)
-            && (!r.asked || r.donor_ran > g.surrender_at(r.slot))
-        {
-            g.rejoin = None;
-            g.surrendered[s] = true;
-            sends.push((
-                r.donor_conn,
-                relay_message(Body::Serve {
-                    slot: r.slot,
-                    on: false,
-                }),
-            ));
-            close = r.conn.map(|c| {
-                (
-                    c,
-                    "too late: the grace period ran out and your house surrendered",
-                )
-            });
         }
+
         for (t, b) in sends {
             self.send(now_ms, t, b);
         }
-        if let Some((c, why)) = close {
+        if let Some((decision, recipients)) = failure_broadcast {
+            self.broadcast_mission_decision(now_ms, &recipients, &decision);
+        }
+        for (c, why) in closes {
             self.close(now_ms, c, why);
+        }
+        if let Some((c, slot, report, is_live)) = held_after_promote {
+            self.record_mission_vote(now_ms, room, c, slot, report, is_live);
         }
     }
 
@@ -1411,6 +1702,7 @@ impl Hub {
                 ticket,
                 build,
                 rules_hash,
+                mission,
             } => {
                 if in_room.is_some() {
                     return self.refuse(now_ms, conn, Refusal::InRoom);
@@ -1421,7 +1713,16 @@ impl Hub {
                 if content != self.rooms[&id].room.offer().map(|o| o.id) {
                     return self.refuse(now_ms, conn, Refusal::Mismatch(Field::Content));
                 }
-                self.rejoin(now_ms, conn, id, slot, &ticket, &build, &rules_hash);
+                self.rejoin(
+                    now_ms,
+                    conn,
+                    id,
+                    slot,
+                    &ticket,
+                    &build,
+                    &rules_hash,
+                    mission,
+                );
             }
             ToRelay::Snapshot(part) => self.on_snapshot(now_ms, conn, in_room, &part),
             ToRelay::CaughtUp => {
@@ -1433,14 +1734,42 @@ impl Hub {
                 };
                 let Some(r) = g
                     .rejoin
-                    .as_mut()
+                    .as_ref()
                     .filter(|r| r.conn == Some(conn) && !r.asked)
                 else {
                     return;
                 };
-                r.asked = true;
-                let (to, slot) = (r.donor_conn, r.slot);
-                self.send(now_ms, to, relay_message(Body::Resume { slot }));
+                let (donor_conn, slot, serve) = (r.donor_conn, r.slot, r.serve);
+                if g.is_mission() {
+                    if g.surrendered(slot) {
+                        return;
+                    }
+                    let closed = g
+                        .mission
+                        .as_ref()
+                        .is_some_and(|mg| mg.live_admission_closed[usize::from(slot)]);
+                    if closed {
+                        // Live readmission is closed for this drop; preserve
+                        // snapshot, frame, and vote service without asking.
+                        return;
+                    }
+                    let surrender_at = g.surrender_at(slot);
+                    let instance = g.mission.as_ref().expect("mission").instance;
+                    g.rejoin.as_mut().expect("rejoin").asked = true;
+                    self.send_lobby(
+                        now_ms,
+                        donor_conn,
+                        &FromRelay::MissionReadmitAsk {
+                            instance,
+                            slot,
+                            serve,
+                            surrender_at,
+                        },
+                    );
+                } else {
+                    g.rejoin.as_mut().expect("rejoin").asked = true;
+                    self.send(now_ms, donor_conn, relay_message(Body::Resume { slot }));
+                }
             }
             ToRelay::Signal {
                 to,
@@ -1448,6 +1777,769 @@ impl Hub {
                 signal,
             } => self.on_signal(now_ms, conn, in_room, to, attempt, &signal),
             ToRelay::Ping { stamp } => self.send_lobby(now_ms, conn, &FromRelay::Pong { stamp }),
+            ToRelay::MissionResult(report) => {
+                self.on_mission_result(now_ms, conn, in_room, report);
+            }
+            ToRelay::MissionAbort {
+                instance,
+                content,
+                seed,
+                reason,
+            } => {
+                self.on_mission_abort(now_ms, conn, in_room, instance, content, seed, &reason);
+            }
+            ToRelay::MissionNoMarker {
+                instance,
+                slot,
+                serve,
+                kind,
+                frame,
+            } => {
+                self.on_mission_no_marker(
+                    now_ms, conn, in_room, instance, slot, serve, kind, frame,
+                );
+            }
+        }
+    }
+
+    fn broadcast_mission_decision(
+        &mut self,
+        now_ms: u64,
+        recipients: &[ConnId],
+        decision: &MissionDecision,
+    ) {
+        let bytes = Bytes::from(lobby::wire::encode(&FromRelay::MissionDecision(
+            decision.clone(),
+        )));
+        for &to in recipients {
+            self.send(now_ms, to, bytes.clone());
+        }
+    }
+
+    fn expire_mission_deadline(&mut self, now_ms: u64, room: RoomId) {
+        let expired = {
+            let Some(g) = self.rooms.get_mut(&room).and_then(|e| e.game.as_mut()) else {
+                return;
+            };
+            let Some(mg) = g.mission.as_mut() else {
+                return;
+            };
+            if mg.decision.is_some() || mg.deadline.is_none_or(|d| now_ms < d) {
+                return;
+            }
+            mg.aborted.get_or_insert_with(|| {
+                "timed out waiting for all players to report mission result".into()
+            });
+            let decision = MissionDecision {
+                instance: mg.instance,
+                content: mg.content,
+                seed: mg.seed,
+                match_digest: mg.match_digest.unwrap_or([0; 32]),
+                agreed: None,
+                reason: mg.aborted.clone(),
+            };
+            mg.decision = Some(decision.clone());
+            mg.deadline = None;
+            (decision, g.mission_recipients())
+        };
+        self.broadcast_mission_decision(now_ms, &expired.1, &expired.0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_mission_no_marker(
+        &mut self,
+        now_ms: u64,
+        conn: ConnId,
+        in_room: Option<RoomId>,
+        instance: [u8; 16],
+        slot: u8,
+        serve: u32,
+        kind: NoMarkerKind,
+        frame: u32,
+    ) {
+        let Some(room) = in_room else {
+            return;
+        };
+        self.expire_mission_deadline(now_ms, room);
+        let Some(g) = self.rooms.get_mut(&room).and_then(|e| e.game.as_mut()) else {
+            return;
+        };
+        let Some(mg_instance) = g.mission.as_ref().map(|m| m.instance) else {
+            return;
+        };
+        if instance != mg_instance {
+            return;
+        }
+        let valid_ask = g.rejoin.as_ref().is_some_and(|r| {
+            r.donor_conn == conn
+                && g.slot_of(conn) == Some(r.donor)
+                && r.slot == slot
+                && r.serve == serve
+                && r.asked
+                && r.marker.is_none()
+        });
+        if !valid_ask {
+            self.stats.forged_rejoins += 1;
+            return;
+        }
+        let surrender_at = g.surrender_at(slot);
+        match kind {
+            NoMarkerKind::Horizon => {
+                if frame < surrender_at {
+                    self.stats.forged_rejoins += 1;
+                    return;
+                }
+                self.confirm_mission_no_marker(now_ms, room);
+            }
+            NoMarkerKind::Terminal => {
+                let donor = g.rejoin.as_ref().expect("rejoin").donor;
+                let donor_reported = g
+                    .mission
+                    .as_ref()
+                    .is_some_and(|mg| mg.terminal_reported[usize::from(donor)]);
+                if donor_reported {
+                    self.confirm_mission_no_marker(now_ms, room);
+                } else if let Some(r) = g.rejoin.as_mut() {
+                    r.pending_terminal_no_marker = Some(frame);
+                }
+            }
+        }
+    }
+
+    fn confirm_mission_no_marker(&mut self, now_ms: u64, room: RoomId) {
+        let mut serve_off: Option<(ConnId, u8)> = None;
+        let mut failure_broadcast: Option<(MissionDecision, Vec<ConnId>)> = None;
+        let mut close_surrendered: Option<ConnId> = None;
+        let mut process_held: Option<(Option<ConnId>, u8, MissionReport)> = None;
+        if let Some(g) = self.rooms.get_mut(&room).and_then(|e| e.game.as_mut())
+            && let Some((slot, donor_conn, catching_conn)) = g
+                .rejoin
+                .as_ref()
+                .filter(|r| r.asked && r.marker.is_none())
+                .map(|r| (r.slot, r.donor_conn, r.conn))
+        {
+            let surrendered = g.surrendered(slot);
+            let surrender_at = g.surrender_at(slot);
+            let held = {
+                let r = g.rejoin.as_mut().expect("rejoin");
+                r.asked = false;
+                r.pending_terminal_no_marker = None;
+                r.held_terminal_report.take()
+            };
+            if let Some(mg) = g.mission.as_mut() {
+                mg.live_admission_closed[usize::from(slot)] = true;
+            }
+            if let Some(catching_conn) = catching_conn {
+                let expired = match held {
+                    Some(report) => surrendered || report.ran > surrender_at,
+                    None => surrendered,
+                };
+                if expired {
+                    g.rejoin = None;
+                    g.surrendered[usize::from(slot)] = true;
+                    serve_off = Some((donor_conn, slot));
+                    close_surrendered = Some(catching_conn);
+                    let mut latched_decision = None;
+                    if let Some(mg) = g.mission.as_mut()
+                        && mg.decision.is_none()
+                    {
+                        mg.aborted.get_or_insert_with(|| {
+                            "a dropped player's grace period expired before completion".into()
+                        });
+                        let decision = MissionDecision {
+                            instance: mg.instance,
+                            content: mg.content,
+                            seed: mg.seed,
+                            match_digest: mg
+                                .match_digest
+                                .or_else(|| held.map(|r| r.match_digest))
+                                .unwrap_or([0; 32]),
+                            agreed: None,
+                            reason: mg.aborted.clone(),
+                        };
+                        mg.decision = Some(decision.clone());
+                        mg.deadline = None;
+                        latched_decision = Some(decision);
+                    }
+                    if let Some(decision) = latched_decision {
+                        let mut recipients = g.mission_recipients();
+                        if !recipients.contains(&catching_conn) {
+                            recipients.push(catching_conn);
+                        }
+                        failure_broadcast = Some((decision, recipients));
+                    }
+                } else if let Some(report) = held {
+                    g.rejoin = None;
+                    serve_off = Some((donor_conn, slot));
+                    if let Some(mg) = g.mission.as_mut() {
+                        mg.terminal_conns[usize::from(slot)] = Some(catching_conn);
+                    }
+                    process_held = Some((Some(catching_conn), slot, report));
+                }
+            } else {
+                g.rejoin = None;
+                let expired = surrendered || held.is_some_and(|r| r.ran > surrender_at);
+                if expired {
+                    g.surrendered[usize::from(slot)] = true;
+                    let mut latched_decision = None;
+                    if let Some(mg) = g.mission.as_mut()
+                        && mg.decision.is_none()
+                    {
+                        mg.aborted.get_or_insert_with(|| {
+                            "a dropped player's grace period expired before completion".into()
+                        });
+                        let decision = MissionDecision {
+                            instance: mg.instance,
+                            content: mg.content,
+                            seed: mg.seed,
+                            match_digest: mg
+                                .match_digest
+                                .or_else(|| held.map(|r| r.match_digest))
+                                .unwrap_or([0; 32]),
+                            agreed: None,
+                            reason: mg.aborted.clone(),
+                        };
+                        mg.decision = Some(decision.clone());
+                        mg.deadline = None;
+                        latched_decision = Some(decision);
+                    }
+                    if let Some(decision) = latched_decision {
+                        failure_broadcast = Some((decision, g.mission_recipients()));
+                    }
+                } else if let Some(report) = held {
+                    process_held = Some((None, slot, report));
+                }
+                serve_off = Some((donor_conn, slot));
+            }
+        }
+        if let Some((donor_conn, slot)) = serve_off {
+            self.send(
+                now_ms,
+                donor_conn,
+                relay_message(Body::Serve { slot, on: false }),
+            );
+        }
+        if let Some((decision, recipients)) = failure_broadcast {
+            self.broadcast_mission_decision(now_ms, &recipients, &decision);
+        }
+        if let Some(c) = close_surrendered {
+            self.close(
+                now_ms,
+                c,
+                "too late: the grace period ran out and your house surrendered",
+            );
+        }
+        if let Some((catching_conn, slot, report)) = process_held {
+            self.record_mission_vote(now_ms, room, catching_conn, slot, report, false);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_mission_abort(
+        &mut self,
+        now_ms: u64,
+        conn: ConnId,
+        in_room: Option<RoomId>,
+        instance: [u8; 16],
+        content: crate::lobby::content::ContentId,
+        seed: u32,
+        reason: &str,
+    ) {
+        let Some(room) = in_room else {
+            return;
+        };
+        self.expire_mission_deadline(now_ms, room);
+        let broadcast = {
+            let Some(g) = self.rooms.get_mut(&room).and_then(|e| e.game.as_mut()) else {
+                return;
+            };
+            let Some(mg) = g.mission.as_ref() else {
+                return;
+            };
+            let slot = g
+                .slot_of(conn)
+                .or_else(|| {
+                    g.rejoin
+                        .as_ref()
+                        .filter(|r| r.conn == Some(conn))
+                        .map(|r| r.slot)
+                })
+                .or_else(|| mg.terminal_slot_of(conn));
+            let Some(slot) = slot.filter(|&s| g.human(s)) else {
+                return;
+            };
+            let _ = slot;
+            if instance != mg.instance || content != mg.content || seed != mg.seed {
+                return;
+            }
+            if mg.decision.is_some() {
+                return;
+            }
+            let clean = clean_mission_reason(reason);
+            let mg = g.mission.as_mut().expect("mission");
+            mg.aborted.get_or_insert(clean);
+            let decision = MissionDecision {
+                instance: mg.instance,
+                content: mg.content,
+                seed: mg.seed,
+                match_digest: mg.match_digest.unwrap_or([0; 32]),
+                agreed: None,
+                reason: mg.aborted.clone(),
+            };
+            mg.decision = Some(decision.clone());
+            mg.deadline = None;
+            (decision, g.mission_recipients())
+        };
+        self.broadcast_mission_decision(now_ms, &broadcast.1, &broadcast.0);
+    }
+
+    fn on_mission_result(
+        &mut self,
+        now_ms: u64,
+        conn: ConnId,
+        in_room: Option<RoomId>,
+        report: MissionReport,
+    ) {
+        let Some(room) = in_room else {
+            return;
+        };
+        self.expire_mission_deadline(now_ms, room);
+        #[derive(Clone, Copy)]
+        enum Role {
+            Live,
+            Catching { asked: bool },
+            Terminal,
+        }
+        let mut serve_off: Option<(ConnId, u8)> = None;
+        let mut close_surrendered: Option<ConnId> = None;
+        let mut failure_broadcast: Option<(MissionDecision, Vec<ConnId>)> = None;
+        let mut proceed: Option<(u8, bool)> = None;
+
+        if let Some(g) = self.rooms.get_mut(&room).and_then(|e| e.game.as_mut()) {
+            let validated = g.mission.as_ref().and_then(|mg| {
+                let sender = if let Some(s) = g.slot_of(conn) {
+                    Some((s, Role::Live))
+                } else if let Some(r) = g.rejoin.as_ref().filter(|r| r.conn == Some(conn)) {
+                    Some((r.slot, Role::Catching { asked: r.asked }))
+                } else {
+                    mg.terminal_slot_of(conn).map(|s| (s, Role::Terminal))
+                };
+                let (slot, role) = sender.filter(|&(s, _)| g.human(s))?;
+                let valid_ticks = report.ran > 0
+                    && report.completed_ticks > 0
+                    && report.completed_ticks <= MAX_MISSION_TICKS
+                    && mg
+                        .saved_base
+                        .checked_add(report.ran)
+                        .and_then(|v| i32::try_from(v).ok())
+                        == Some(report.completed_ticks);
+                (report.instance == mg.instance
+                    && report.content == mg.content
+                    && report.seed == mg.seed
+                    && valid_ticks)
+                    .then_some((slot, role))
+            });
+            let Some((slot, role)) = validated else {
+                return;
+            };
+            // design: #631 R4 P1 / CR2-A P1: only immediately expire non-asked
+            // Catching or Terminal slots; an active `asked: true` readmission ask
+            // must NEVER be cancelled by a vote while the donor's timely marker
+            // may be in flight — hold it in `held_terminal_report` until resolved.
+            if matches!(role, Role::Catching { asked: false } | Role::Terminal)
+                && g.conns[usize::from(slot)].is_none()
+                && (g.surrendered(slot) || report.ran > g.surrender_at(slot))
+            {
+                g.surrendered[usize::from(slot)] = true;
+                if g.rejoin.as_ref().is_some_and(|r| r.slot == slot) {
+                    let r = g.rejoin.take().expect("rejoin");
+                    serve_off = Some((r.donor_conn, slot));
+                }
+                let mut latched_decision = None;
+                if let Some(mg) = g.mission.as_mut() {
+                    if mg.terminal_conns[usize::from(slot)] == Some(conn) {
+                        mg.terminal_conns[usize::from(slot)] = None;
+                    }
+                    if mg.decision.is_none() {
+                        mg.aborted.get_or_insert_with(|| {
+                            "a dropped player's grace period expired before completion".into()
+                        });
+                        let decision = MissionDecision {
+                            instance: mg.instance,
+                            content: mg.content,
+                            seed: mg.seed,
+                            match_digest: mg.match_digest.unwrap_or(report.match_digest),
+                            agreed: None,
+                            reason: mg.aborted.clone(),
+                        };
+                        mg.decision = Some(decision.clone());
+                        mg.deadline = None;
+                        latched_decision = Some(decision);
+                    }
+                }
+                if let Some(decision) = latched_decision {
+                    let mut recipients = g.mission_recipients();
+                    if !recipients.contains(&conn) {
+                        recipients.push(conn);
+                    }
+                    failure_broadcast = Some((decision, recipients));
+                }
+                close_surrendered = Some(conn);
+            } else {
+                match role {
+                    Role::Live => proceed = Some((slot, true)),
+                    Role::Terminal => proceed = Some((slot, false)),
+                    Role::Catching { asked: true } => {
+                        // An unresolved readmission ask cannot be cancelled by a
+                        // vote; hold the vote until the ask resolves (`#631` R4 P1).
+                        let conflict = {
+                            let r = g.rejoin.as_mut().expect("rejoin");
+                            match r.held_terminal_report {
+                                None => {
+                                    r.held_terminal_report = Some(report);
+                                    false
+                                }
+                                Some(prev) if prev == report => false,
+                                Some(_) => true,
+                            }
+                        };
+                        if conflict {
+                            let mut latched_decision = None;
+                            if let Some(mg) = g.mission.as_mut()
+                                && mg.decision.is_none()
+                            {
+                                mg.aborted.get_or_insert_with(|| {
+                                    "conflicting terminal report from rejoining player".into()
+                                });
+                                let decision = MissionDecision {
+                                    instance: mg.instance,
+                                    content: mg.content,
+                                    seed: mg.seed,
+                                    match_digest: mg.match_digest.unwrap_or(report.match_digest),
+                                    agreed: None,
+                                    reason: mg.aborted.clone(),
+                                };
+                                mg.decision = Some(decision.clone());
+                                mg.deadline = None;
+                                latched_decision = Some(decision);
+                            }
+                            if let Some(decision) = latched_decision {
+                                failure_broadcast = Some((decision, g.mission_recipients()));
+                            }
+                        }
+                    }
+                    Role::Catching { asked: false } => {
+                        let r = g.rejoin.take().expect("rejoin");
+                        serve_off = Some((r.donor_conn, slot));
+                        if let Some(mg) = g.mission.as_mut() {
+                            mg.terminal_conns[usize::from(slot)] = Some(conn);
+                        }
+                        proceed = Some((slot, false));
+                    }
+                }
+            }
+        }
+
+        if let Some((donor_conn, slot)) = serve_off {
+            self.send(
+                now_ms,
+                donor_conn,
+                relay_message(Body::Serve { slot, on: false }),
+            );
+        }
+        if let Some((decision, recipients)) = failure_broadcast {
+            self.broadcast_mission_decision(now_ms, &recipients, &decision);
+        }
+        if let Some(c) = close_surrendered {
+            self.close(
+                now_ms,
+                c,
+                "too late: the grace period ran out and your house surrendered",
+            );
+            return;
+        }
+        if let Some((slot, is_live)) = proceed {
+            self.record_mission_vote(now_ms, room, Some(conn), slot, report, is_live);
+        }
+    }
+
+    fn record_mission_vote(
+        &mut self,
+        now_ms: u64,
+        room: RoomId,
+        conn: Option<ConnId>,
+        slot: u8,
+        report: MissionReport,
+        is_live: bool,
+    ) {
+        self.expire_mission_deadline(now_ms, room);
+        let mut broadcast: Option<(MissionDecision, Vec<ConnId>)> = None;
+        let mut replay_single: Option<MissionDecision> = None;
+        let mut should_confirm_no_marker = false;
+
+        if let Some(g) = self.rooms.get_mut(&room).and_then(|e| e.game.as_mut()) {
+            let s = usize::from(slot);
+            if is_live {
+                if g.live().all(|(ls, _)| ls == slot) {
+                    g.kept[s] = g.kept[s].max(report.ran);
+                    g.max_ran = g.max_ran.max(report.ran);
+                } else {
+                    let cap = g.ran_cap_for(slot);
+                    g.max_ran = g.max_ran.max(report.ran.min(cap));
+                }
+                if let Some(r) = g.rejoin.as_mut().filter(|r| r.donor == slot) {
+                    r.donor_ran = r.donor_ran.max(report.ran);
+                }
+            }
+            if let Some(mg) = g.mission.as_mut() {
+                mg.terminal_reported[s] = true;
+                if is_live {
+                    mg.reported_ran[s] =
+                        Some(mg.reported_ran[s].map_or(report.ran, |prev| prev.max(report.ran)));
+                }
+            }
+            if is_live && let Some(mg) = g.mission.as_ref() {
+                let mut min_live: Option<u32> = None;
+                let mut all_live_reported = true;
+                for (ls, _) in g.live() {
+                    match mg.reported_ran[usize::from(ls)] {
+                        Some(r) => min_live = Some(min_live.map_or(r, |m| m.min(r))),
+                        None => {
+                            all_live_reported = false;
+                            break;
+                        }
+                    }
+                }
+                if all_live_reported && let Some(min_ran) = min_live {
+                    g.max_ran = g.max_ran.max(min_ran);
+                }
+            }
+            should_confirm_no_marker = g.rejoin.as_ref().is_some_and(|r| {
+                r.donor == slot && r.asked && r.pending_terminal_no_marker.is_some()
+            });
+
+            let mut settled_decision: Option<MissionDecision> = None;
+            if let Some(mg) = g.mission.as_mut() {
+                if let Some(existing_decision) = mg.decision.clone() {
+                    if existing_decision.agreed.is_none()
+                        || existing_decision.matches_report(&report)
+                    {
+                        replay_single = Some(existing_decision);
+                    }
+                } else {
+                    if mg.deadline.is_none() {
+                        mg.deadline = Some(now_ms.saturating_add(MISSION_DECISION_TIMEOUT_MS));
+                    }
+                    mg.match_digest.get_or_insert(report.match_digest);
+
+                    let mut fail_reason: Option<String> = mg.aborted.clone();
+                    if fail_reason.is_none() {
+                        match mg.votes[s].as_mut() {
+                            None => {
+                                mg.votes[s] = Some(MissionVote {
+                                    report,
+                                    suspended: false,
+                                });
+                            }
+                            Some(v) if v.report == report => {
+                                v.suspended = false;
+                            }
+                            Some(_) => {
+                                fail_reason =
+                                    Some("conflicting terminal report from same player".into());
+                            }
+                        }
+                    }
+                    if fail_reason.is_none()
+                        && mg
+                            .votes
+                            .iter()
+                            .flatten()
+                            .any(|other| other.report != report)
+                    {
+                        fail_reason = Some("players reported differing mission outcomes".into());
+                    }
+
+                    if let Some(reason) = fail_reason {
+                        mg.aborted.get_or_insert(reason);
+                        let decision = MissionDecision {
+                            instance: mg.instance,
+                            content: mg.content,
+                            seed: mg.seed,
+                            match_digest: mg.match_digest.unwrap_or(report.match_digest),
+                            agreed: None,
+                            reason: mg.aborted.clone(),
+                        };
+                        mg.decision = Some(decision.clone());
+                        mg.deadline = None;
+                        settled_decision = Some(decision);
+                    }
+                }
+            }
+            if let Some(decision) = settled_decision {
+                broadcast = Some((decision, g.mission_recipients()));
+            }
+        }
+
+        if let Some((decision, recipients)) = broadcast {
+            self.broadcast_mission_decision(now_ms, &recipients, &decision);
+        } else if let (Some(decision), Some(c)) = (replay_single, conn) {
+            self.send_lobby(now_ms, c, &FromRelay::MissionDecision(decision));
+        }
+        self.try_settle_mission(now_ms, room);
+        if is_live {
+            self.after_forward(now_ms, room);
+        }
+        if should_confirm_no_marker {
+            self.confirm_mission_no_marker(now_ms, room);
+        }
+    }
+
+    /// Attempt to settle an undecided co-op mission once votes and drop rounds
+    /// permit a decision (`#631` R5 / CR4-A / CR5-A).
+    ///
+    /// - If every original human slot has an active (non-suspended) agreeing
+    ///   vote:
+    ///   - Fail immediately if any dropped human slot (without an open drop
+    ///     round) has surrendered or has `report.ran > surrender_at(slot)`.
+    ///   - Otherwise, if any original human slot still has an open WebRTC drop
+    ///     round (`g.rounds`), defer settlement until `finish_rounds` reveals
+    ///     its final `kept` and `surrender_at`.
+    ///   - Otherwise, settle `MissionDecision { agreed: Some(...) }`.
+    /// - If not all slots have agreed yet, but at least one vote has arrived
+    ///   and any original human slot has permanently surrendered (with no
+    ///   active rejoin that can still produce a timely marker), fail
+    ///   immediately instead of waiting the 120 s timeout.
+    fn try_settle_mission(&mut self, now_ms: u64, room: RoomId) {
+        self.expire_mission_deadline(now_ms, room);
+        let mut broadcast: Option<(MissionDecision, Vec<ConnId>)> = None;
+        let mut terminal_closes: Vec<ConnId> = Vec::new();
+        if let Some(g) = self.rooms.get_mut(&room).and_then(|e| e.game.as_mut()) {
+            let Some(mg_ref) = g.mission.as_ref() else {
+                return;
+            };
+            if mg_ref.decision.is_some() || !mg_ref.votes.iter().any(Option::is_some) {
+                return;
+            }
+            let mut common_report: Option<MissionReport> = None;
+            let mut all_agreed = !g.started.persons.is_empty();
+            for &(_, pslot) in &g.started.persons {
+                match mg_ref.votes[usize::from(pslot)].as_ref() {
+                    Some(v) if !v.suspended => match common_report {
+                        None => common_report = Some(v.report),
+                        Some(prev) if prev == v.report => {}
+                        Some(_) => {
+                            all_agreed = false;
+                            break;
+                        }
+                    },
+                    _ => {
+                        all_agreed = false;
+                        break;
+                    }
+                }
+            }
+
+            let expired_slots: Vec<u8> = if let Some(report) = common_report.filter(|_| all_agreed)
+            {
+                g.started
+                    .persons
+                    .iter()
+                    .map(|&(_, pslot)| pslot)
+                    .filter(|&pslot| {
+                        g.surrendered(pslot)
+                            || (g.conns[usize::from(pslot)].is_none()
+                                && !g.rounds.iter().any(|r| r.slot == pslot)
+                                && report.ran > g.surrender_at(pslot))
+                    })
+                    .collect()
+            } else {
+                g.started
+                    .persons
+                    .iter()
+                    .map(|&(_, pslot)| pslot)
+                    .filter(|&pslot| {
+                        g.surrendered(pslot)
+                            && !g.rejoin.as_ref().is_some_and(|r| {
+                                r.slot == pslot
+                                    && (r.marker.is_some()
+                                        || (r.asked && r.donor_ran <= g.surrender_at(pslot)))
+                            })
+                    })
+                    .collect()
+            };
+            let any_human_round_open = g
+                .started
+                .persons
+                .iter()
+                .any(|&(_, pslot)| g.rounds.iter().any(|r| r.slot == pslot));
+
+            let mut settled_decision: Option<MissionDecision> = None;
+            let mut mark_surrendered: Vec<u8> = Vec::new();
+            if !expired_slots.is_empty() {
+                mark_surrendered = expired_slots;
+                if let Some(mg) = g.mission.as_mut() {
+                    mg.aborted.get_or_insert_with(|| {
+                        "a dropped player's grace period expired before completion".into()
+                    });
+                    let digest = mg
+                        .match_digest
+                        .or_else(|| common_report.map(|r| r.match_digest))
+                        .unwrap_or([0; 32]);
+                    let decision = MissionDecision {
+                        instance: mg.instance,
+                        content: mg.content,
+                        seed: mg.seed,
+                        match_digest: digest,
+                        agreed: None,
+                        reason: mg.aborted.clone(),
+                    };
+                    mg.decision = Some(decision.clone());
+                    mg.deadline = None;
+                    settled_decision = Some(decision);
+                }
+            } else if all_agreed
+                && !any_human_round_open
+                && let Some(report) = common_report
+                && let Some(mg) = g.mission.as_mut()
+            {
+                let decision = MissionDecision {
+                    instance: mg.instance,
+                    content: mg.content,
+                    seed: mg.seed,
+                    match_digest: report.match_digest,
+                    agreed: Some(MissionAgreed::from_report(&report)),
+                    reason: None,
+                };
+                mg.decision = Some(decision.clone());
+                mg.deadline = None;
+                settled_decision = Some(decision);
+            }
+
+            if let Some(decision) = settled_decision {
+                let recipients = g.mission_recipients();
+                for &pslot in &mark_surrendered {
+                    g.surrendered[usize::from(pslot)] = true;
+                }
+                if let Some(mg) = g.mission.as_mut() {
+                    for &pslot in &mark_surrendered {
+                        if let Some(c) = mg.terminal_conns[usize::from(pslot)].take() {
+                            terminal_closes.push(c);
+                        }
+                    }
+                }
+                broadcast = Some((decision, recipients));
+            }
+        }
+        if let Some((decision, recipients)) = broadcast {
+            self.broadcast_mission_decision(now_ms, &recipients, &decision);
+        }
+        for c in terminal_closes {
+            self.close(
+                now_ms,
+                c,
+                "too late: the grace period ran out and your house surrendered",
+            );
         }
     }
 
@@ -1462,10 +2554,15 @@ impl Hub {
         ticket: &Ticket,
         build: &str,
         rules_hash: &str,
+        mission_rejoin: Option<MissionRejoin>,
     ) {
+        self.expire_mission_deadline(now_ms, room);
         let Some(g) = self.rooms.get(&room).and_then(|e| e.game.as_ref()) else {
             return self.refuse(now_ms, conn, Refusal::NoGame);
         };
+        if !g.is_mission() && mission_rejoin.is_some() {
+            return self.refuse(now_ms, conn, Refusal::Mismatch(Field::Content));
+        }
         if !g.human(slot) || g.tickets[usize::from(slot)] != *ticket {
             return self.refuse(now_ms, conn, Refusal::Ticket);
         }
@@ -1492,6 +2589,9 @@ impl Hub {
             None => {}
         }
         replaced.extend(g.conns[usize::from(slot)]);
+        if let Some(mg) = &g.mission {
+            replaced.extend(mg.terminal_conns[usize::from(slot)]);
+        }
         for old in replaced {
             self.close(now_ms, old, "replaced by a rejoin of the same slot");
         }
@@ -1516,6 +2616,59 @@ impl Hub {
         let mut begin = g.started.begin.clone();
         begin.you = slot;
         begin.ticket = g.tickets[s];
+        let mut failure_broadcast: Option<(MissionDecision, Vec<ConnId>)> = None;
+        let mut replay_failure: Option<MissionDecision> = None;
+        let mut latched_rejoin_failure: Option<MissionDecision> = None;
+        if let Some(mg) = g.mission.as_mut() {
+            let expected_gen = mg.interruption_gen[s];
+            let (prior_gen, veto) = match mission_rejoin {
+                Some(mr) => (mr.prior_gen, mr.veto),
+                None => (None, false),
+            };
+            let mut latch_reason: Option<String> = None;
+            if veto {
+                latch_reason = Some("rejoining player reported a local mission veto".into());
+            } else if prior_gen != Some(expected_gen) {
+                latch_reason =
+                    Some("rejoining player is missing matching interruption evidence".into());
+            }
+            mg.interruption_gen[s] = expected_gen.saturating_add(1);
+            if mg.decision.is_none()
+                && let Some(vote) = mg.votes[s].as_mut()
+            {
+                vote.suspended = true;
+            }
+            if let Some(reason) = latch_reason
+                && mg.decision.is_none()
+            {
+                mg.aborted.get_or_insert(reason);
+                let decision = MissionDecision {
+                    instance: mg.instance,
+                    content: mg.content,
+                    seed: mg.seed,
+                    match_digest: mg.match_digest.unwrap_or([0; 32]),
+                    agreed: None,
+                    reason: mg.aborted.clone(),
+                };
+                mg.decision = Some(decision.clone());
+                mg.deadline = None;
+                latched_rejoin_failure = Some(decision);
+            } else if let Some(decision) = &mg.decision
+                && decision.agreed.is_none()
+            {
+                replay_failure = Some(decision.clone());
+            }
+            begin.mission = Some(MissionBegin {
+                instance: mg.instance,
+                interruption_gen: mg.interruption_gen[s],
+                prior_abort: mg.failed_or_aborted(),
+            });
+        }
+        if let Some(decision) = latched_rejoin_failure {
+            let mut recipients = g.mission_recipients();
+            recipients.push(conn);
+            failure_broadcast = Some((decision, recipients));
+        }
         let row = begin.rows.get(s).copied().unwrap_or(0);
         let name = begin.names.get(s).cloned().unwrap_or_default();
         // design: net (#490)
@@ -1532,6 +2685,8 @@ impl Hub {
             serve,
             sent: 0,
             deadline: now_ms.saturating_add(self.limits.rejoin_ms),
+            pending_terminal_no_marker: None,
+            held_terminal_report: None,
         });
         let _ = e.room.rejoin(conn, row, &name);
         self.stats.rejoins += 1;
@@ -1544,6 +2699,11 @@ impl Hub {
             donor_conn,
             relay_message(Body::Serve { slot, on: true }),
         );
+        if let Some((decision, recipients)) = failure_broadcast {
+            self.broadcast_mission_decision(now_ms, &recipients, &decision);
+        } else if let Some(decision) = replay_failure {
+            self.send_lobby(now_ms, conn, &FromRelay::MissionDecision(decision));
+        }
     }
 
     /// A part of the game from the serving peer of its room's rejoin: on to
@@ -1663,6 +2823,7 @@ impl Hub {
         };
         let mut sends = Vec::new();
         let mut closes = Vec::new();
+        let mut finished_any = false;
         let mut i = 0;
         while i < g.rounds.len() {
             let r = &g.rounds[i];
@@ -1671,12 +2832,14 @@ impl Hub {
                 i += 1;
                 continue;
             }
+            finished_any = true;
             let r = g.rounds.remove(i);
             for &s in r.waiting.keys() {
                 closes.extend(g.conns[usize::from(s)]);
             }
             let kept = r.forwarded.saturating_add(r.merged.len() as u32);
             g.kept[usize::from(r.slot)] = kept;
+            g.freeze_drop(r.slot);
             let mut out = crate::session::held_parts(RELAY, r.slot, r.forwarded, r.merged);
             out.push(relay_message(Body::Dropped { slot: r.slot, kept }));
             self.stats.drops += 1;
@@ -1699,6 +2862,10 @@ impl Hub {
             self.stats.unanswered += 1;
             self.close(now_ms, c, "did not answer a drop in time");
         }
+        if finished_any {
+            self.try_settle_mission(now_ms, room);
+            self.after_forward(now_ms, room);
+        }
     }
 
     fn enter(&mut self, now_ms: u64, conn: ConnId, room: RoomId) {
@@ -1709,12 +2876,48 @@ impl Hub {
         }
     }
 
-    fn begin(&mut self, now_ms: u64, room: RoomId, started: Started) {
+    fn begin(&mut self, now_ms: u64, room: RoomId, mut started: Started) {
         let slots = started.begin.slots.len();
         let mut tickets = vec![[0u8; 16]; slots];
         for &(_, slot) in &started.persons {
             self.entropy.fill(&mut tickets[usize::from(slot)]);
         }
+        let mission_meta = self.rooms.get(&room).and_then(|e| {
+            let offer = e.room.offer()?;
+            offer.mission.as_ref()?;
+            let saved_base = offer.resume.as_deref().map_or(0, |r| r.tick);
+            Some((offer.id, saved_base))
+        });
+        let mission = mission_meta.map(|(content, saved_base)| {
+            let mut instance = [0u8; 16];
+            self.entropy.fill(&mut instance);
+            let mut interruption_gen = vec![0u64; slots];
+            for &(_, slot) in &started.persons {
+                interruption_gen[usize::from(slot)] = 1;
+            }
+            started.begin.mission = Some(MissionBegin {
+                instance,
+                interruption_gen: 0,
+                prior_abort: false,
+            });
+            MissionGame {
+                instance,
+                content,
+                seed: started.begin.seed,
+                saved_base,
+                interruption_gen,
+                frozen_surrender_at: vec![None; slots],
+                live_admission_closed: vec![false; slots],
+                terminal_conns: vec![None; slots],
+                terminal_reported: vec![false; slots],
+                reported_ran: vec![None; slots],
+                votes: vec![None; slots],
+                match_digest: None,
+                deadline: None,
+                aborted: None,
+                decision: None,
+            }
+        });
         let mut game = Game {
             conns: vec![None; slots],
             kept: vec![0; slots],
@@ -1726,6 +2929,7 @@ impl Hub {
             markers: Vec::new(),
             signalled: BTreeSet::new(),
             rounds: Vec::new(),
+            mission,
         };
         for &(m, slot) in &started.persons {
             game.conns[usize::from(slot)] = Some(m);
@@ -1736,6 +2940,13 @@ impl Hub {
             .filter_map(|&(m, slot)| {
                 let mut b = started.begin_for(m)?;
                 b.ticket = game.tickets[usize::from(slot)];
+                if let Some(mg) = &game.mission {
+                    b.mission = Some(MissionBegin {
+                        instance: mg.instance,
+                        interruption_gen: mg.interruption_gen[usize::from(slot)],
+                        prior_abort: false,
+                    });
+                }
                 Some((m, b))
             })
             .collect();
@@ -1812,6 +3023,22 @@ impl Hub {
         for room in late {
             self.finish_rounds(now_ms, room, true);
         }
+        let mission_expired: Vec<RoomId> = self
+            .rooms
+            .iter()
+            .filter(|(_, e)| {
+                e.game
+                    .as_ref()
+                    .and_then(|g| g.mission.as_ref())
+                    .is_some_and(|mg| {
+                        mg.decision.is_none() && mg.deadline.is_some_and(|d| now_ms >= d)
+                    })
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for room in mission_expired {
+            self.expire_mission_deadline(now_ms, room);
+        }
         // A rejoin not caught up by its deadline is cancelled, but only
         // while another person's slot is away and could rejoin in its
         // place: alone, a slow rejoin still has until its house surrenders
@@ -1825,7 +3052,10 @@ impl Hub {
                 let g = e.game.as_ref()?;
                 let r = g.rejoin.as_ref()?;
                 let other_away = g.started.persons.iter().any(|&(_, s)| {
-                    s != r.slot && g.conns[usize::from(s)].is_none() && !g.surrendered(s)
+                    s != r.slot
+                        && g.conns[usize::from(s)].is_none()
+                        && !g.surrendered(s)
+                        && !g.has_terminal_conn(s)
                 });
                 (!r.asked && now_ms >= r.deadline && other_away)
                     .then_some(r.conn)

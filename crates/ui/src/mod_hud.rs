@@ -7,6 +7,8 @@
 //!
 //! // nocite: design: #634 declarative engine-owned mod HUD widgets
 
+use std::collections::BTreeMap;
+
 use glasnost_rules::mod_actions::{Action, Cost, ModActions};
 use glasnost_sim::mod_actions::{self, Status};
 use glasnost_sim::mod_hud::{
@@ -149,6 +151,36 @@ pub struct ChoiceCardView {
     pub options: Vec<ChoiceOptionView>,
 }
 
+/// Verified mission localization table for HUD projection (`#631`).
+///
+/// Owned with ordered data so callers can hold or rebuild it cleanly on
+/// locale change without lifetime friction.
+// nocite: design: #631 pure mission HUD localization projection input
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MissionHudLookup {
+    /// Zero-based publisher index of the bound mission controller (`0`).
+    pub publisher: u8,
+    /// Declared public mission objectives `(id, localized_label)` in authored
+    /// display order (`1..=8`).
+    pub objectives: Vec<(String, String)>,
+    /// Map from declared transmission definition ID to localized text.
+    pub transmissions: BTreeMap<String, String>,
+}
+
+/// Projected active public campaign transmission banner (`#631`).
+// nocite: design: #631 campaign transmission HUD banner view model
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransmissionView {
+    /// Declared transmission definition ID.
+    pub id: String,
+    /// Completed tick when posted (`0` from `start`, else `>= 1`).
+    pub posted_tick: i32,
+    /// Localized transmission text.
+    pub text: String,
+    /// Remaining simulation ticks before expiry.
+    pub remaining_ticks: u32,
+}
+
 /// Fresh per-frame HUD model projected from canonical [`World`] state.
 // nocite: design: #634 per-frame mod HUD projection model
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -157,6 +189,8 @@ pub struct Model {
     pub rows: Vec<TrackerRow>,
     /// Ordered choice cards visible to the current viewer.
     pub choices: Vec<ChoiceCardView>,
+    /// Active public campaign transmission banner, if any (`#631`).
+    pub transmission: Option<TransmissionView>,
     /// `true` for Watch, spectator, replay, or post-defeat observer views.
     pub read_only: bool,
     /// In-flight `(offer_id, action_id)` awaiting lockstep acknowledgement.
@@ -166,9 +200,9 @@ pub struct Model {
 }
 
 impl Model {
-    /// Whether there are neither tracker rows nor choice cards to display.
+    /// Whether there are no tracker rows, choice cards, or transmissions to display.
     pub fn is_empty(&self) -> bool {
-        self.rows.is_empty() && self.choices.is_empty()
+        self.rows.is_empty() && self.choices.is_empty() && self.transmission.is_none()
     }
 }
 
@@ -178,6 +212,8 @@ impl Model {
 pub enum Control {
     /// Entire occupied tracker/pill/sheet rectangle (for bounds & click swallowing).
     Panel,
+    /// Occupied non-blocking campaign transmission popup rectangle (swallows clicks).
+    Comms,
     /// Collapse/expand desktop tracker or open/close compact detail sheet.
     ToggleTracker,
     /// Step to previous tracker page.
@@ -285,6 +321,29 @@ pub fn build_model(
     pending: Option<(u64, u8)>,
     refused: bool,
 ) -> Model {
+    build_model_with_mission(w, viewer, read_only, pending, refused, None)
+}
+
+/// Build a fresh per-frame HUD view model from canonical [`World`] state with
+/// optional verified campaign mission projection and localization (`#631`).
+///
+/// When `mission` is supplied and its controller publisher is still active:
+/// - Declared mission objectives are emitted first in authored order,
+///   synthesizing `ObjectiveStatus::Active` for missing initial keys and
+///   localizing by verified `(publisher, id)`.
+/// - Duplicate generic `RecordKind::Objective` rows for those reserved keys are
+///   suppressed.
+/// - Any live public `RecordKind::Transmission` stored under `"mission_comms"`
+///   is projected into [`Model::transmission`].
+// nocite: design: #631 #634 scope-filtered pure HUD projection with mission localization
+pub fn build_model_with_mission(
+    w: &World,
+    viewer: Option<HouseId>,
+    read_only: bool,
+    pending: Option<(u64, u8)>,
+    refused: bool,
+    mission: Option<&MissionHudLookup>,
+) -> Model {
     let effective_read_only = read_only || viewer.is_none();
     let visible = |scope: Scope| match scope {
         Scope::Public => true,
@@ -297,6 +356,33 @@ pub fn build_model(
 
     let mut rows = Vec::new();
     let mut choices = Vec::new();
+    let mut transmission = None;
+
+    let mission_active = mission.filter(|m| {
+        w.mod_hud.as_deref().is_some_and(|hud| {
+            mod_hud::publisher_bit(m.publisher).is_some_and(|bit| hud.active_mask & bit != 0)
+        })
+    });
+
+    if let (Some(m), Some(hud)) = (mission_active, w.mod_hud.as_deref()) {
+        for (obj_id, localized_label) in &m.objectives {
+            let status = hud
+                .records
+                .get(&mod_hud::Key {
+                    publisher: m.publisher,
+                    id: obj_id.clone(),
+                })
+                .and_then(|rec| match (&rec.scope, &rec.kind) {
+                    (Scope::Public, RecordKind::Objective(obj)) => Some(obj.status),
+                    _ => None,
+                })
+                .unwrap_or(ObjectiveStatus::Active);
+            rows.push(TrackerRow::Objective(ObjectiveRow {
+                label: localized_label.clone(),
+                status,
+            }));
+        }
+    }
 
     for (key, record) in mod_hud::records(w) {
         if !visible(record.scope) {
@@ -304,6 +390,12 @@ pub fn build_model(
         }
         match &record.kind {
             RecordKind::Objective(obj) => {
+                if let Some(m) = mission_active
+                    && key.publisher == m.publisher
+                    && m.objectives.iter().any(|(oid, _)| oid == &key.id)
+                {
+                    continue;
+                }
                 rows.push(TrackerRow::Objective(lower_objective(obj)));
             }
             RecordKind::Score {
@@ -407,6 +499,34 @@ pub fn build_model(
                     });
                 }
             }
+            RecordKind::Transmission(tx) => {
+                if record.scope != Scope::Public || key.id != glasnost_sim::mission::COMMS_KEY {
+                    continue;
+                }
+                if let Some(m) = mission_active {
+                    if key.publisher != m.publisher {
+                        continue;
+                    }
+                    let text = m
+                        .transmissions
+                        .get(&tx.id)
+                        .cloned()
+                        .unwrap_or_else(|| tx.id.clone());
+                    transmission = Some(TransmissionView {
+                        id: tx.id.clone(),
+                        posted_tick: tx.posted_tick,
+                        text,
+                        remaining_ticks: tx.remaining,
+                    });
+                } else {
+                    transmission = Some(TransmissionView {
+                        id: tx.id.clone(),
+                        posted_tick: tx.posted_tick,
+                        text: tx.id.clone(),
+                        remaining_ticks: tx.remaining,
+                    });
+                }
+            }
             RecordKind::Ring { .. }
             | RecordKind::Badge { .. }
             | RecordKind::Bar { .. }
@@ -418,6 +538,7 @@ pub fn build_model(
     Model {
         rows,
         choices,
+        transmission,
         read_only: effective_read_only,
         pending_offer: effective_pending,
         refused: !effective_read_only && refused,
@@ -462,9 +583,28 @@ fn format_choice_status(status: &Status, this_pending: bool, any_pending: bool) 
     text
 }
 
-/// The occupied tracker/pill/sheet rectangle in logical HUD pixels, if any.
+/// The occupied campaign transmission comms popup rectangle in logical HUD
+/// pixels, if any (`#631`).
+pub fn comms_bounds(targets: &Targets<HudHit>) -> Option<Rect> {
+    targets.rect_of(&HudHit::ModHud(Control::Comms))
+}
+
+/// The occupied tracker/pill/sheet/comms rectangle in logical HUD pixels, if any.
 pub fn bounds(targets: &Targets<HudHit>) -> Option<Rect> {
-    targets.rect_of(&HudHit::ModHud(Control::Panel))
+    let panel = targets.rect_of(&HudHit::ModHud(Control::Panel));
+    let comms = comms_bounds(targets);
+    match (panel, comms) {
+        (Some(a), Some(b)) => {
+            let x0 = a.x.min(b.x);
+            let y0 = a.y.min(b.y);
+            let x1 = a.right().max(b.right());
+            let y1 = a.bottom().max(b.bottom());
+            Some(Rect::new(x0, y0, x1 - x0, y1 - y0))
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 fn scaled_part(box_r: Rect, x: i32, y: i32, w: i32, h: i32) -> Rect {
@@ -979,11 +1119,106 @@ fn draw_summary_pill(
     }
 }
 
+fn draw_comms_card(d: &mut DrawList, r: Rect, tx: &TransmissionView, pitch: i32) {
+    if r.w < 48 || r.h < 24 {
+        return;
+    }
+    d.fill(r, colour::BACKDROP);
+    d.frame(r, colour::EDGE);
+    d.fill(Rect::new(r.x, r.y, 2, r.h), colour::ACCENT);
+    let head_h = if pitch <= 11 { 13 } else { 15 };
+    let head = Rect::new(r.x + 2, r.y + 1, (r.w - 3).max(0), head_h);
+    d.fill(head, colour::RAISED);
+    let timer = format!("{}t", tx.remaining_ticks);
+    let timer_w = (font::text_width(&timer) + 8).min(head.w / 2);
+    d.text_left(
+        Rect::new(head.x + 2, head.y, (head.w - timer_w - 4).max(20), head.h),
+        "COMMS",
+        colour::ACCENT,
+    );
+    d.text_right_med(
+        Rect::new(head.right() - timer_w - 1, head.y, timer_w, head.h),
+        &timer,
+        colour::DIM,
+    );
+    let text_x = r.x + 6;
+    let text_w = (r.w - 10).max(24);
+    let mut lines = Vec::new();
+    wrap_lines(&mut lines, &tx.text, text_w);
+    let body_top = head.bottom() + 2;
+    let avail_h = (r.bottom() - body_top - 2).max(0);
+    let max_lines = (avail_h / pitch).max(1) as usize;
+    for (i, line) in lines.iter().take(max_lines).enumerate() {
+        let lr = Rect::new(text_x, body_top + i as i32 * pitch, text_w, pitch);
+        if i + 1 == max_lines && lines.len() > max_lines {
+            let trimmed = font::fit(&format!("{line}..."), text_w);
+            d.text_left(lr, &trimmed, colour::TEXT);
+        } else {
+            d.text_left(lr, line, colour::TEXT);
+        }
+    }
+}
+
+fn draw_comms_popup(
+    d: &mut DrawList,
+    safe: Rect,
+    obstacles: &[Rect],
+    anchor: Option<Rect>,
+    tx: &TransmissionView,
+    narrow: bool,
+    targets: &mut Targets<HudHit>,
+) {
+    let pitch = if narrow { 11 } else { 12 };
+    let head_h = if narrow { 13 } else { 15 };
+    let max_lines = if narrow { 3 } else { 6 };
+    let desired_w = anchor
+        .map_or(if narrow { 260 } else { 248 }, |r| r.w)
+        .min(safe.w)
+        .max(1);
+    let min_w = if narrow { 160 } else { 188 }.min(safe.w).max(1);
+
+    let measure_h = |w: i32| {
+        let mut lines = Vec::new();
+        wrap_lines(&mut lines, &tx.text, (w - 10).max(24));
+        let shown = lines.len().clamp(1, max_lines) as i32;
+        (head_h + 6 + shown * pitch).min(safe.h)
+    };
+
+    // Prefer stacking directly beneath the desktop tracker in the same column
+    // when space allows, keeping the center of the battlefield clear.
+    if let Some(tr) = anchor
+        && !narrow
+    {
+        let h = measure_h(tr.w);
+        let below = Rect::new(tr.x, tr.bottom() + 4, tr.w, h);
+        if below.intersect(&safe) == below
+            && obstacles.iter().all(|o| o.intersect(&below).is_empty())
+        {
+            targets.push_hit(below, HudHit::ModHud(Control::Comms));
+            draw_comms_card(d, below, tx, pitch);
+            return;
+        }
+    }
+
+    let mut all_obstacles = obstacles.to_vec();
+    if let Some(tr) = anchor {
+        all_obstacles.push(tr);
+    }
+    let desired_h = measure_h(desired_w);
+    let rect = place_box(safe, &all_obstacles, desired_w, desired_h, min_w);
+    if rect.w < 48 || rect.h < 24 {
+        return;
+    }
+    targets.push_hit(rect, HudHit::ModHud(Control::Comms));
+    draw_comms_card(d, rect, tx, pitch);
+}
+
 /// Draw the declarative mod HUD tracker or narrow summary pill/sheet inside `map`.
 ///
 /// Emits nothing and pushes zero hit targets when `model.is_empty()`.
-/// Always registers `HudHit::ModHud(Control::Panel)` for the occupied footprint
-/// so [`bounds`] and `upgrades::notice_area` can reserve space cleanly.
+/// Always registers `HudHit::ModHud(Control::Panel)` (and `Control::Comms` for
+/// active transmissions) for the occupied footprint so [`bounds`],
+/// [`comms_bounds`], and `upgrades::notice_area` can reserve space cleanly.
 // nocite: design: #634 responsive desktop/compact mod HUD tracker layout
 pub fn view_tracker(
     map: Rect,
@@ -1001,26 +1236,34 @@ pub fn view_tracker(
 
     let narrow = compact || map.w < DESKTOP_MIN_MAP_W || map.h < DESKTOP_MIN_MAP_H;
     let obstacles = collect_obstacles(map, countdowns, targets);
+    let has_tracker = !model.rows.is_empty() || !model.choices.is_empty();
 
     if narrow {
         let safe = map.inset(4);
         if safe.w < 64 || safe.h < MIN_TOUCH_PILL_H {
             return d;
         }
-        if !state.compact_sheet_open {
-            let pill_h = 32.min(safe.h);
-            let desired_w = if !model.rows.is_empty() && !model.choices.is_empty() {
-                236.min(safe.w)
-            } else {
-                172.min(safe.w)
-            };
-            let min_w = if !model.rows.is_empty() && !model.choices.is_empty() {
-                164.min(safe.w)
-            } else {
-                112.min(safe.w)
-            };
-            let pill = place_box(safe, &obstacles, desired_w, pill_h, min_w);
-            draw_summary_pill(&mut d, targets, pill, model, hover);
+        if !state.compact_sheet_open || !has_tracker {
+            let mut pill_rect = None;
+            if has_tracker {
+                let pill_h = 32.min(safe.h);
+                let desired_w = if !model.rows.is_empty() && !model.choices.is_empty() {
+                    236.min(safe.w)
+                } else {
+                    172.min(safe.w)
+                };
+                let min_w = if !model.rows.is_empty() && !model.choices.is_empty() {
+                    164.min(safe.w)
+                } else {
+                    112.min(safe.w)
+                };
+                let pill = place_box(safe, &obstacles, desired_w, pill_h, min_w);
+                draw_summary_pill(&mut d, targets, pill, model, hover);
+                pill_rect = Some(pill);
+            }
+            if let Some(tx) = &model.transmission {
+                draw_comms_popup(&mut d, safe, &obstacles, pill_rect, tx, true, targets);
+            }
             return d;
         }
 
@@ -1087,11 +1330,20 @@ pub fn view_tracker(
             sheet.w - 8,
             foot_h,
         );
+        let mut body_top = head.bottom() + 4;
+        if let Some(tx) = &model.transmission {
+            let comms_h = 44.min((footer.y - body_top - 24).max(0));
+            if comms_h >= 28 {
+                let cr = Rect::new(sheet.x + 4, body_top, sheet.w - 8, comms_h);
+                draw_comms_card(&mut d, cr, tx, 11);
+                body_top = cr.bottom() + 4;
+            }
+        }
         let body = Rect::new(
             sheet.x + 4,
-            head.bottom() + 4,
+            body_top,
             sheet.w - 8,
-            (footer.y - head.bottom() - 8).max(16),
+            (footer.y - body_top - 4).max(16),
         );
 
         let row_h = if body.h >= 120 { 28 } else { 22 };
@@ -1135,6 +1387,13 @@ pub fn view_tracker(
         return d;
     }
 
+    if !has_tracker {
+        if let Some(tx) = &model.transmission {
+            draw_comms_popup(&mut d, safe, &obstacles, None, tx, false, targets);
+        }
+        return d;
+    }
+
     // If only choices exist or user collapsed the tracker, draw a compact top-right pill.
     if state.tracker_collapsed || model.rows.is_empty() {
         let pill_h = 30.min(safe.h);
@@ -1145,6 +1404,9 @@ pub fn view_tracker(
         };
         let pill = place_box(safe, &obstacles, desired_w, pill_h, 136.min(safe.w));
         draw_summary_pill(&mut d, targets, pill, model, hover);
+        if let Some(tx) = &model.transmission {
+            draw_comms_popup(&mut d, safe, &obstacles, Some(pill), tx, false, targets);
+        }
         return d;
     }
 
@@ -1161,6 +1423,9 @@ pub fn view_tracker(
         // Too crowded to expand cleanly: collapse into a non-overlapping summary pill.
         let pill = place_box(safe, &obstacles, desired_w, 30, 136.min(safe.w));
         draw_summary_pill(&mut d, targets, pill, model, hover);
+        if let Some(tx) = &model.transmission {
+            draw_comms_popup(&mut d, safe, &obstacles, Some(pill), tx, false, targets);
+        }
         return d;
     }
 
@@ -1277,6 +1542,10 @@ pub fn view_tracker(
             false,
             hover,
         );
+    }
+
+    if let Some(tx) = &model.transmission {
+        draw_comms_popup(&mut d, safe, &obstacles, Some(panel), tx, false, targets);
     }
 
     d
@@ -2380,5 +2649,149 @@ mod tests {
             "pill {panel:?} overlapped radar {radar:?}"
         );
         assert!(panel.h >= MIN_TOUCH_PILL_H);
+    }
+
+    // nocite: design: #631 mission HUD projection synthesizes declared order, localizes, suppresses duplicates, projects transmission
+    #[test]
+    fn mission_projection_synthesizes_localizes_dedups_and_renders_comms() {
+        let mut w = world_with_hud(vec![]);
+        let hud = w.mod_hud.as_deref_mut().unwrap();
+        // Only the second declared objective ("alpha") has been updated in World;
+        // the first ("zebra") is absent and must synthesize Active first in declared order!
+        hud.records.insert(
+            Key {
+                publisher: 0,
+                id: "alpha".into(),
+            },
+            Record {
+                scope: Scope::Public,
+                kind: RecordKind::Objective(Objective {
+                    label: "alpha".into(),
+                    status: ObjectiveStatus::Complete,
+                }),
+            },
+        );
+        // A generic non-mission objective on the same publisher stays after mission objectives.
+        hud.records.insert(
+            Key {
+                publisher: 0,
+                id: "bonus".into(),
+            },
+            Record {
+                scope: Scope::Public,
+                kind: RecordKind::Objective(Objective {
+                    label: "Bonus radar".into(),
+                    status: ObjectiveStatus::Active,
+                }),
+            },
+        );
+        // Active public transmission under "mission_comms".
+        hud.records.insert(
+            Key {
+                publisher: 0,
+                id: glasnost_sim::mission::COMMS_KEY.into(),
+            },
+            Record {
+                scope: Scope::Public,
+                kind: RecordKind::Transmission(glasnost_sim::mod_hud::Transmission {
+                    id: "found".into(),
+                    posted_tick: 12,
+                    remaining: 240,
+                }),
+            },
+        );
+
+        let mut transmissions = BTreeMap::new();
+        transmissions.insert("found".into(), "Convoy sighted near the harbor!".into());
+        let lookup = MissionHudLookup {
+            publisher: 0,
+            objectives: vec![
+                ("zebra".into(), "Secure northern dock".into()),
+                ("alpha".into(), "Rescue convoy".into()),
+            ],
+            transmissions,
+        };
+
+        let model = build_model_with_mission(&w, Some(H0), false, None, false, Some(&lookup));
+        // Declared order: zebra (synthesized Active), alpha (localized Complete), bonus (generic).
+        // Duplicate generic "alpha" must be suppressed!
+        assert_eq!(model.rows.len(), 3);
+        assert_eq!(
+            model.rows[0],
+            TrackerRow::Objective(ObjectiveRow {
+                label: "Secure northern dock".into(),
+                status: ObjectiveStatus::Active,
+            })
+        );
+        assert_eq!(
+            model.rows[1],
+            TrackerRow::Objective(ObjectiveRow {
+                label: "Rescue convoy".into(),
+                status: ObjectiveStatus::Complete,
+            })
+        );
+        assert_eq!(
+            model.rows[2],
+            TrackerRow::Objective(ObjectiveRow {
+                label: "Bonus radar".into(),
+                status: ObjectiveStatus::Active,
+            })
+        );
+
+        let tx = model.transmission.as_ref().expect("transmission projected");
+        assert_eq!(tx.id, "found");
+        assert_eq!(tx.posted_tick, 12);
+        assert_eq!(tx.text, "Convoy sighted near the harbor!");
+        assert_eq!(tx.remaining_ticks, 240);
+
+        // Render on desktop and narrow mobile viewports: comms popup stays in bounds,
+        // does not overlap tracker panel, and is covered by bounds(&targets) & comms_bounds(&targets).
+        for (size, compact) in [
+            ((1280, 720), false),
+            ((800, 600), false),
+            ((360, 640), true),
+            ((320, 568), true),
+            ((568, 320), true),
+        ] {
+            let mut hm = HudModel::default();
+            hm.compact.touch_ui = compact;
+            let l = Layout::for_view(size, &hm.buttons, hm.compact);
+            let map = l.overlay_map;
+            let mut targets = Targets::new();
+            let d = view_tracker(
+                map,
+                Rect::default(),
+                &model,
+                PanelState::default(),
+                compact,
+                None,
+                &mut targets,
+            );
+            let text = d.texts().join(" ");
+            assert!(text.contains("COMMS"), "{size:?} {text}");
+            assert!(text.contains("Convoy"), "{size:?} {text}");
+            let panel_r = targets
+                .rect_of(&HudHit::ModHud(Control::Panel))
+                .expect("tracker panel");
+            let comms_r = comms_bounds(&targets).expect("comms bounds");
+            let total_r = bounds(&targets).expect("combined bounds");
+            assert_eq!(comms_r.intersect(&map), comms_r, "{size:?} comms offscreen");
+            assert!(
+                panel_r.intersect(&comms_r).is_empty(),
+                "{size:?} panel {panel_r:?} overlapped comms {comms_r:?}"
+            );
+            assert_eq!(total_r.intersect(&panel_r), panel_r, "{size:?}");
+            assert_eq!(total_r.intersect(&comms_r), comms_r, "{size:?}");
+            assert_eq!(
+                targets.hit(comms_r.centre()),
+                Some(HudHit::ModHud(Control::Comms)),
+                "{size:?} comms must swallow map clicks"
+            );
+        }
+
+        // Faulting the mission publisher retires both objectives and transmission.
+        mod_hud::fault_publisher(&mut w, 0);
+        let after_fault = build_model_with_mission(&w, Some(H0), false, None, false, Some(&lookup));
+        assert!(after_fault.is_empty());
     }
 }

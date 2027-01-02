@@ -757,3 +757,206 @@ fn validate_rejects_all_malformed_and_stale_hud_states() {
     hud_only.mod_hud.as_mut().unwrap().last_offer_id = 1;
     assert!(validate(&hud_only).is_err());
 }
+
+// nocite: design #631 mission HUD reservations, transmission aging, and restore checks
+#[test]
+fn mission_hud_reserved_rows_clear_fault_and_transmission_validation() {
+    let mut w = hud_world(false);
+    w.tick = 0; // Opening phase (`ticks_run == 0`)
+    w.mod_hud = Some(Box::new(State::new(0b0001, 0)));
+
+    let rules = MissionHudRules {
+        publisher: 0,
+        objective_ids: ["rescue", "extract"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        transmission_ids: ["rescue", "radio"].into_iter().map(str::to_owned).collect(),
+    };
+    assert_eq!(rules.reserved_rows(), 3);
+    assert_eq!(rules.generic_screen_row_limit(), MAX_SCREEN_ROWS - 3);
+
+    // Generic Set / Remove on reserved keys fault atomically.
+    for reserved in ["rescue", "extract", crate::mission::COMMS_KEY] {
+        assert_eq!(
+            stage_batch_with_mission(
+                &w,
+                0,
+                &[HudOp::Set {
+                    id: reserved.into(),
+                    record: RecordInput {
+                        scope: Scope::Public,
+                        kind: RecordKindInput::Timer {
+                            label: "X".into(),
+                            remaining: 10,
+                            color: ColorToken::Neutral,
+                        },
+                    },
+                }],
+                Some(&rules),
+            )
+            .unwrap_err(),
+            HudBatchError::ReservedKey
+        );
+        assert_eq!(
+            stage_batch_with_mission(&w, 0, &[HudOp::Remove(reserved.into())], Some(&rules))
+                .unwrap_err(),
+            HudBatchError::ReservedKey
+        );
+    }
+
+    // Generic ScreenRow capacity is enforced even before reserved keys are written.
+    let mut fill_ops = Vec::new();
+    for i in 0..rules.generic_screen_row_limit() {
+        fill_ops.push(HudOp::Set {
+            id: format!("g{i}"),
+            record: RecordInput {
+                scope: Scope::Public,
+                kind: RecordKindInput::Timer {
+                    label: format!("T{i}"),
+                    remaining: 20,
+                    color: ColorToken::Neutral,
+                },
+            },
+        });
+    }
+    let staged = stage_batch_with_mission(&w, 0, &fill_ops, Some(&rules)).unwrap();
+    commit_batch(&mut w, staged);
+
+    // One more generic ScreenRow overflows even though reserved rows are still absent.
+    assert_eq!(
+        stage_batch_with_mission(
+            &w,
+            0,
+            &[HudOp::Set {
+                id: "overflow".into(),
+                record: RecordInput {
+                    scope: Scope::Public,
+                    kind: RecordKindInput::Timer {
+                        label: "Over".into(),
+                        remaining: 10,
+                        color: ColorToken::Neutral,
+                    },
+                },
+            }],
+            Some(&rules),
+        )
+        .unwrap_err(),
+        HudBatchError::CategoryLimitExceeded(Category::ScreenRow)
+    );
+
+    // Duplicate transmission in one batch faults atomically.
+    assert_eq!(
+        stage_batch_with_mission(
+            &w,
+            0,
+            &[
+                HudOp::MissionTransmit {
+                    id: "radio".into(),
+                    ticks: 5,
+                },
+                HudOp::MissionTransmit {
+                    id: "rescue".into(),
+                    ticks: 5,
+                },
+            ],
+            Some(&rules),
+        )
+        .unwrap_err(),
+        HudBatchError::DuplicateTransmission
+    );
+
+    // Opening-phase (`ticks_run == 0`) mission objectives + transmission all fit in reserved slots.
+    let staged = stage_batch_with_mission(
+        &w,
+        0,
+        &[
+            HudOp::MissionObjective {
+                id: "rescue".into(),
+                status: ObjectiveStatus::Active,
+            },
+            HudOp::MissionObjective {
+                id: "extract".into(),
+                status: ObjectiveStatus::Complete,
+            },
+            HudOp::MissionTransmit {
+                id: "rescue".into(), // Same ID as objective is allowed!
+                ticks: 2,
+            },
+        ],
+        Some(&rules),
+    )
+    .unwrap();
+    commit_batch(&mut w, staged);
+
+    // Simulate tick 1 completion (`opening = true`): transmission keeps full duration 2.
+    w.tick = 1;
+    end_tick(&mut w, true);
+    let tx = transmission(&w, 0).unwrap();
+    assert_eq!(tx.id, "rescue");
+    assert_eq!(tx.posted_tick, 0);
+    assert_eq!(tx.remaining, 2);
+    validate(&w).unwrap();
+    validate_mission_rules(&w, &rules).unwrap();
+
+    // Generic Clear removes generic rows while preserving reserved mission rows.
+    let cleared = stage_batch_with_mission(&w, 0, &[HudOp::Clear], Some(&rules)).unwrap();
+    commit_batch(&mut w, cleared);
+    assert_eq!(w.mod_hud.as_ref().unwrap().records.len(), 3);
+    assert!(transmission(&w, 0).is_some());
+
+    // Step 2 (`opening = false`): remaining decrements 2 -> 1.
+    w.tick = 2;
+    end_tick(&mut w, false);
+    assert_eq!(transmission(&w, 0).unwrap().remaining, 1);
+    validate(&w).unwrap();
+
+    // Step 3 (`opening = false`): remaining 1 -> 0, pruned.
+    w.tick = 3;
+    end_tick(&mut w, false);
+    assert!(transmission(&w, 0).is_none());
+
+    // Post-tick transmission at completed tick 3 sets `posted_tick = 3`.
+    let post = stage_batch_with_mission(
+        &w,
+        0,
+        &[HudOp::MissionTransmit {
+            id: "radio".into(),
+            ticks: MAX_TICKS,
+        }],
+        Some(&rules),
+    )
+    .unwrap();
+    commit_batch(&mut w, post);
+    assert_eq!(transmission(&w, 0).unwrap().posted_tick, 3);
+    validate(&w).unwrap();
+    validate_mission_rules(&w, &rules).unwrap();
+
+    // Forged lifetime (`remaining == MAX_TICKS` after elapsed == 1) fails validate().
+    let mut bad_lifetime = w.clone();
+    bad_lifetime.tick = 4;
+    assert!(validate(&bad_lifetime).is_err());
+
+    // Forged undeclared transmission ID fails validate_mission_rules().
+    let mut bad_id = w.clone();
+    if let RecordKind::Transmission(tx) = &mut bad_id
+        .mod_hud
+        .as_mut()
+        .unwrap()
+        .records
+        .get_mut(&Key {
+            publisher: 0,
+            id: crate::mission::COMMS_KEY.into(),
+        })
+        .unwrap()
+        .kind
+    {
+        tx.id = "forged".into();
+    }
+    validate(&bad_id).unwrap();
+    assert!(validate_mission_rules(&bad_id, &rules).is_err());
+
+    // Controller fault retires ALL records including reserved mission rows.
+    fault_publisher(&mut w, 0);
+    assert!(w.mod_hud.as_ref().unwrap().records.is_empty());
+}

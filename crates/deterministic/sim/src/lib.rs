@@ -55,6 +55,7 @@ pub mod load;
 pub mod loops;
 pub mod mark;
 pub mod mind;
+pub mod mission;
 pub mod mod_actions;
 pub mod mod_hud;
 pub mod mod_options;

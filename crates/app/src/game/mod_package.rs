@@ -2,11 +2,13 @@
 //! respective hosts. The install's search path never sees the ZIP.
 
 pub(in crate::game) mod archive;
+pub mod campaign;
 mod declarations;
 mod layout;
 mod linking;
 use declarations::Declarations;
 pub use declarations::Dependency;
+pub use layout::LayoutMeta;
 use linking::{Entry, Libraries, Programs};
 mod library;
 mod options;
@@ -17,8 +19,8 @@ pub mod pack_split;
 use library::Budget;
 pub(crate) use library::layer_presentation_content;
 pub use library::{
-    LOCAL_MAX_BYTES, LOCAL_MAX_MODS, MAX_PROFILES, ModLibrary, ModMap, ModProfile, ModSet,
-    ProfileEntry, RemoteMatch,
+    ActiveCampaign, LOCAL_MAX_BYTES, LOCAL_MAX_MODS, LaunchPrograms, MAX_PROFILES, ModLibrary,
+    ModMap, ModProfile, ModSet, ProfileEntry, RemoteMatch, ResolvedMissionLaunch,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use library::{ModInput, load_mod_set};
@@ -284,6 +286,12 @@ struct Manifest {
     vehicle_destroyed: Option<Box<RawValue>>,
     #[serde(default)]
     effects: Vec<Box<RawValue>>,
+    #[serde(rename = "campaign", default, deserialize_with = "present")]
+    raw_campaign: Option<Box<RawValue>>,
+    #[serde(skip)]
+    campaign: Option<campaign::CampaignDecl>,
+    #[serde(skip)]
+    parsed_scripts: Vec<Script>,
 }
 
 impl Manifest {
@@ -299,6 +307,8 @@ impl Manifest {
             || !self.scripts.is_empty()
             || !self.generators.is_empty()
             || !self.maps.is_empty()
+            || self.raw_campaign.is_some()
+            || self.campaign.is_some()
     }
 
     fn is_local_cosmetic_only(&self) -> bool {
@@ -390,6 +400,49 @@ impl Manifest {
                 gameplay::MAX_SCRIPTS
             ));
         }
+        let mut parsed_scripts = Vec::with_capacity(m.scripts.len());
+        let mut mission_scripts = 0usize;
+        for (i, value) in m.scripts.iter().enumerate() {
+            let n = i + 1;
+            let script: Script = object(value.get().as_bytes())
+                .map_err(|why| format!("mod.json script {n}: {why}"))?;
+            if script.mission {
+                mission_scripts += 1;
+                if m.raw_campaign.is_none() {
+                    return Err(format!(
+                        "mod.json script {n}: 'mission: true' is only allowed in a campaign mod"
+                    ));
+                }
+                if script.api_version != Some(gameplay::API_VERSION)
+                    || !script.hud
+                    || !script.events.iter().any(|e| e == "start")
+                {
+                    return Err(format!(
+                        "mod.json script {n}: campaign mission controller requires api_version: 2, hud: true and 'start' in events"
+                    ));
+                }
+            }
+            parsed_scripts.push(script);
+        }
+        if let Some(raw_campaign) = m.raw_campaign.take() {
+            if m.id.is_none() || m.version.is_none() {
+                return Err(
+                    "mod.json campaign: declare explicit 'id' and 'version' on campaign mods"
+                        .into(),
+                );
+            }
+            if mission_scripts != 1 {
+                return Err(
+                    "mod.json campaign: declare exactly one script with 'mission: true'".into(),
+                );
+            }
+            let raw_map_names: Vec<String> = parse_named_entries_borrowed(&m.maps, "map", 0)?
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect();
+            m.campaign = Some(campaign::parse_decl(&raw_campaign, &raw_map_names)?);
+        }
+        m.parsed_scripts = parsed_scripts;
         let decl = Declarations::parse(&m)?;
         // Each distinct imported template requires a separate retained
         // provider file in addition to this ZIP's local and exported rules.
@@ -417,11 +470,12 @@ impl Manifest {
             && m.vehicle_destroyed.is_none()
             && m.effects.is_empty()
             && m.exports.is_none()
+            && m.campaign.is_none()
             && decl.import_rules.is_empty()
             && decl.import_assets.is_empty()
         {
             return Err(
-                "mod.json: declare rules, ai, ais, scripts, options, generators, maps, art, strings, audio, vfx, tilesets, vehicle_destroyed or effects"
+                "mod.json: declare rules, ai, ais, scripts, options, generators, maps, campaign, art, strings, audio, vfx, tilesets, vehicle_destroyed or effects"
                     .into(),
             );
         }
@@ -538,6 +592,8 @@ struct Script {
     override_victory: bool,
     #[serde(default)]
     hud: bool,
+    #[serde(default)]
+    mission: bool,
 }
 
 #[derive(Deserialize)]
@@ -585,6 +641,9 @@ pub struct ModPackage {
     libraries: Libraries,
     programs: Programs,
     pub(super) maps: Vec<Arc<LocalMap>>,
+    pub(super) map_raw_names: Vec<String>,
+    pub(super) map_metas: Vec<layout::LayoutMeta>,
+    pub(super) campaign: Option<campaign::CampaignManifest>,
     pub(super) art: Option<Arc<art::Bundle>>,
     pub(super) strings: Option<strings::ModStrings>,
     pub(super) audio: Option<mod_audio::ModAudio>,
@@ -694,6 +753,14 @@ const _: () = assert!(MAX_NAMED == glasnost_ai::scripts::MAX_MOD_AIS);
 
 fn parse_named_entries(
     raw: Vec<Box<RawValue>>,
+    role: &str,
+    prior: usize,
+) -> Result<Vec<Named>, String> {
+    parse_named_entries_borrowed(&raw, role, prior)
+}
+
+fn parse_named_entries_borrowed(
+    raw: &[Box<RawValue>],
     role: &str,
     prior: usize,
 ) -> Result<Vec<Named>, String> {
@@ -865,6 +932,40 @@ impl ModPackage {
         glasnost_net::sim::hex(&self.file.digest)
     }
 
+    /// Raw 32-byte SHA-256 digest of the validated ZIP archive bytes.
+    pub fn zip_sha256(&self) -> [u8; 32] {
+        self.file.digest
+    }
+
+    /// Validated campaign manifest owned by this package, if any.
+    pub fn campaign(&self) -> Option<&campaign::CampaignManifest> {
+        self.campaign.as_ref()
+    }
+
+    /// Zero-based declaration index of this package's `mission: true` script, if any.
+    pub fn mission_script_index(&self) -> Option<usize> {
+        self.programs.mission_script_index
+    }
+
+    /// Raw manifest `maps[].name` entries in declaration order (parallel to packaged maps).
+    pub fn map_raw_names(&self) -> &[String] {
+        &self.map_raw_names
+    }
+
+    /// Checked [`LayoutMeta`] entries in declaration order (parallel to packaged maps).
+    pub fn map_metas(&self) -> &[layout::LayoutMeta] {
+        &self.map_metas
+    }
+
+    /// Direct same-ZIP lookup for a mission map by its exact manifest `maps[].name`.
+    pub(in crate::game) fn find_mission_map(
+        &self,
+        raw_name: &str,
+    ) -> Option<(usize, &Arc<LocalMap>, &layout::LayoutMeta)> {
+        let idx = self.map_raw_names.iter().position(|n| n == raw_name)?;
+        Some((idx, self.maps.get(idx)?, self.map_metas.get(idx)?))
+    }
+
     /// Explicit stable slug from the validated manifest, if declared.
     pub fn id(&self) -> Option<&str> {
         self.metadata.id.as_deref()
@@ -977,17 +1078,60 @@ impl ModPackage {
         total
     }
 
-    /// Total raw bytes retained across unique audio files in this package.
+    /// Total raw bytes retained across unique audio files in this package
+    /// (ordinary `audio.json` overrides plus campaign WAV cues).
     pub(super) fn unique_audio_bytes(&self) -> usize {
-        self.audio
+        let mod_audio_bytes = self
+            .audio
             .as_ref()
-            .map_or(0, mod_audio::ModAudio::unique_bytes)
+            .map_or(0, mod_audio::ModAudio::unique_bytes);
+        let campaign_bytes = self
+            .campaign
+            .as_ref()
+            .map_or(0, campaign::CampaignManifest::unique_audio_bytes);
+        mod_audio_bytes.saturating_add(campaign_bytes)
+    }
+
+    /// Total decoded pixels retained across campaign briefing/result art PNGs.
+    pub(super) fn campaign_art_pixels(&self) -> u64 {
+        self.campaign
+            .as_ref()
+            .map_or(0, campaign::CampaignManifest::art_pixels)
+    }
+
+    /// Total campaign JSON text bytes (locales + scenarios) in this package.
+    pub(super) fn campaign_text_bytes(&self) -> usize {
+        self.campaign
+            .as_ref()
+            .map_or(0, campaign::CampaignManifest::text_bytes)
     }
 
     pub(super) fn contents(&self) -> Contents {
+        let campaign_scripts = usize::from(self.mission_script_index().is_some());
+        let gameplay = self.script_count();
+        let ordinary_scripts = gameplay.saturating_sub(campaign_scripts);
+        let (campaign_missions, campaign_solo, campaign_coop) =
+            self.campaign.as_ref().map_or((0, 0, 0), |c| {
+                let solo = c
+                    .missions
+                    .iter()
+                    .filter(|m| m.mode == campaign::CampaignMode::Solo)
+                    .count();
+                let coop = c
+                    .missions
+                    .iter()
+                    .filter(|m| m.mode == campaign::CampaignMode::Coop)
+                    .count();
+                (c.missions.len(), solo, coop)
+            });
         Contents {
             rules: !self.rules.is_empty() || !self.libraries.rule_imports.is_empty(),
-            gameplay: self.script_count(),
+            gameplay,
+            ordinary_scripts,
+            campaign_scripts,
+            campaign_missions,
+            campaign_solo,
+            campaign_coop,
             options: !self.options.is_empty(),
             ai: self.programs.has_ai(),
             maps: !self.maps.is_empty(),
@@ -1163,10 +1307,7 @@ impl ModPackage {
                 .read(Entry::Named(name), &file, &mut files, &libraries, work)
                 .await?;
         }
-        for (i, value) in m.scripts.iter().enumerate() {
-            let n = i + 1;
-            let script: Script = object(value.get().as_bytes())
-                .map_err(|why| format!("mod.json script {n}: {why}"))?;
+        for script in m.parsed_scripts {
             let file = script.file.clone();
             programs
                 .read(Entry::Gameplay(script), &file, &mut files, &libraries, work)
@@ -1179,17 +1320,20 @@ impl ModPackage {
         }
         programs.link_local(&libraries, prior, work).await?;
         let mut maps = Vec::new();
+        let mut map_raw_names = Vec::new();
+        let mut map_metas = Vec::new();
         let mut budget = prior.layouts;
         for Named { name, file } in parse_named_entries(m.maps, "map", prior.maps)? {
             let bytes = files
                 .take(&file, ".map")
                 .map_err(|why| format!("{name}: {why}"))?;
             work.checkpoint(bytes.len().max(256 * 1024)).await?;
-            maps.push(Arc::new(
-                budget
-                    .map(&name, bytes)
-                    .map_err(|why| format!("{name}: {why}"))?,
-            ));
+            let (map, meta) = budget
+                .map_with_meta(&name, bytes)
+                .map_err(|why| format!("{name}: {why}"))?;
+            maps.push(Arc::new(map));
+            map_raw_names.push(name);
+            map_metas.push(meta);
         }
         let mut decoded_effects: BTreeMap<String, (usize, Arc<image::RgbaImage>)> = BTreeMap::new();
         let mut pkg_effect_pixels = libraries
@@ -1314,6 +1458,44 @@ impl ModPackage {
         } else {
             None
         };
+        let campaign = if let Some(campaign_decl) = m.campaign {
+            let owner_id =
+                m.id.clone()
+                    .ok_or_else(|| "mod.json campaign: missing explicit id".to_owned())?;
+            let owner_version = m
+                .version
+                .clone()
+                .ok_or_else(|| "mod.json campaign: missing explicit version".to_owned())?;
+            let pkg_prior_audio_bytes = audio.as_ref().map_or(0, mod_audio::ModAudio::unique_bytes);
+            let prior_audio_bytes = prior
+                .audio_bytes
+                .checked_add(pkg_prior_audio_bytes)
+                .ok_or_else(|| "combined mod audio byte overflow".to_owned())?;
+            let limits = campaign::LoadLimits {
+                prior_art_pixels: prior.campaign_art_pixels,
+                art_pixel_limit: prior.campaign_art_pixel_limit,
+                prior_text_bytes: prior.campaign_text_bytes,
+                text_byte_limit: prior.campaign_text_byte_limit,
+                pkg_prior_audio_bytes,
+                prior_audio_bytes,
+                audio_byte_limit: prior.audio_byte_limit,
+            };
+            Some(
+                Box::pin(campaign::load_from_archive(
+                    campaign_decl,
+                    owner_id,
+                    owner_version,
+                    file.digest,
+                    &mut files,
+                    &map_metas,
+                    limits,
+                    work,
+                ))
+                .await?,
+            )
+        } else {
+            None
+        };
         let art = if let Some(path) = m.art {
             if !path.eq_ignore_ascii_case("glasnost-art/pack.json") {
                 return Err("Set art to glasnost-art/pack.json".into());
@@ -1352,6 +1534,9 @@ impl ModPackage {
             programs,
             libraries,
             maps,
+            map_raw_names,
+            map_metas,
+            campaign,
             art,
             strings: mod_strings,
             audio,

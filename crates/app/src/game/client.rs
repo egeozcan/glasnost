@@ -412,17 +412,20 @@ pub enum Key {
 pub struct FrameImages {
     /// `(id, width, height, rgba)`.
     pub changed: Vec<(u32, u32, u32, Vec<u8>)>,
+    /// Image ids removed from the scene whose GPU textures should be freed.
+    pub cleared: Vec<u32>,
 }
 
 /// Remember the control the player actually saw. Scrolling, loading a
 /// folder or resizing can put a different action under a held pointer.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct PressOrigin {
     at: Point,
     touch: bool,
     net: Option<NetHit>,
     menu: Option<MenuHit>,
     room: Option<SetupHit>,
+    campaign: Option<glasnost_ui::campaign::CampaignHit>,
     upgrade: Option<glasnost_ui::upgrades::Action>,
     action: Option<super::session::ActionPress>,
     mod_hud: Option<super::session::ModHudPress>,
@@ -555,14 +558,14 @@ pub struct Client {
     pending_browser_invite: bool,
     pending_mount_error: Option<String>,
     remote_review: Option<catalog::RemoteReview>,
-    catalog: catalog::CatalogState,
+    catalog: Box<catalog::CatalogState>,
     mod_picker: packages::Picker,
     /// A file may apply to the menu and conflict with a particular map.
     rules_error: Option<(usize, String)>,
     /// Explicit native strategy. Never used when joining or hosting a lobby.
     pub(crate) lua_ai: Option<glasnost_ai::lua::Program>,
     pub(crate) lua_map: Option<Result<String, String>>,
-    generation: generation::State,
+    generation: Box<generation::State>,
     /// The quads' atlas and palettes.
     pub painter: Painter,
     /// The side of the painter's atlas: the device's sprite atlas side
@@ -678,7 +681,7 @@ pub struct Client {
     /// One verified snapshot retained only for an interrupted relay game.
     rejoin_content: Option<Arc<net::Shared>>,
     /// Local seek points for the same interrupted relay match.
-    rejoin_index: Option<super::capture::Interrupted>,
+    rejoin_index: Option<Box<super::capture::Interrupted>>,
     /// The connection whose private map load may finish later.
     room_start: Option<std::sync::Weak<()>>,
     net_status: (String, bool),
@@ -779,7 +782,7 @@ pub struct Client {
     previews: maps::Previews,
     /// Indexed once per successful install, alongside the preview cache.
     map_list: glasnost_ui::mappick::MapList<'static>,
-    blind_rules: Option<ui_setup::SetupRules>,
+    blind_rules: Option<Box<ui_setup::SetupRules>>,
     /// True during headless `mod_tool check` visits: uses only the explicit
     /// selection and omits ambient library cosmetics and loose `glasnost-art/`.
     pub(super) check_mode: bool,
@@ -789,6 +792,10 @@ pub struct Client {
     /// Canonical map label & origin captured at `start_game` / `net_begin`
     /// and stamped onto `Session` on `Done::Started`.
     pub(super) pending_map_origin: Option<(String, super::session::MapOrigin)>,
+    /// Scripted campaign browser, briefing, active mission, and co-op agreement state (`#631`).
+    campaign: Box<campaign::State>,
+    /// Image ids cleared since the last device frame, drained into `FrameImages::cleared`.
+    pub(super) pending_cleared_images: Vec<u32>,
 }
 
 impl Client {
@@ -835,7 +842,7 @@ impl Client {
             pending_browser_invite: false,
             pending_mount_error: None,
             remote_review: None,
-            catalog: catalog::CatalogState::default(),
+            catalog: Box::default(),
             mod_picker: Default::default(),
             rules_error: None,
             shell: Shell::new(),
@@ -957,6 +964,8 @@ impl Client {
             check_mode: false,
             loading_audio: None,
             pending_map_origin: None,
+            campaign: Box::default(),
+            pending_cleared_images: Vec::new(),
         }
     }
 
@@ -1261,9 +1270,13 @@ impl Client {
                 || next.as_ref().is_some_and(|k| k.button(p).is_some())
         };
         if self.keyboard != next
-            && (self.press.is_some_and(|(_, origin)| covered(origin.at))
+            && (self
+                .press
+                .as_ref()
+                .is_some_and(|(_, origin)| covered(origin.at))
                 || self
                     .touch_start
+                    .as_ref()
                     .is_some_and(|(_, origin)| covered(origin.at)))
         {
             self.cancel_game_gesture();
@@ -1544,7 +1557,7 @@ impl Client {
         if self.vfs.is_none() {
             self.replace_package(None);
             self.install = None;
-            self.generation = Default::default();
+            *self.generation = Default::default();
             self.map_list = Default::default();
             self.blind_rules = None;
             self.previews = maps::Previews::default();
@@ -1789,14 +1802,17 @@ impl Client {
     /// Common adoption path for a new, resumed or recorded match. The
     /// previous game remains usable until this point.
     fn enter_game(&mut self, mut s: Session, voices: SoundBank, private: bool) {
+        let ordinary_sources = self
+            .campaign
+            .pending_ordinary_programs
+            .take()
+            .map(|p| p.script_sources);
         if s.play.game.gameplay_script_count() != 0
+            && s.play.script_sources.is_empty()
             && let Some(set) = self.match_package().filter(|m| m.packages.len() > 1)
         {
-            s.play.script_sources = set
-                .packages
-                .iter()
-                .flat_map(|p| (1..=p.script_count()).map(|n| (p.name().to_owned(), n)))
-                .collect();
+            s.play.script_sources =
+                ordinary_sources.unwrap_or_else(|| set.launch_programs_ordinary().script_sources);
         }
         // spec: S-0015 State and ordering (the string table is read once, when the program starts; each game gets the install's copy)
         let base_strings = self.install.as_ref().and_then(|i| i.strings.as_ref());
@@ -2015,27 +2031,47 @@ impl Client {
         let Some(a) = self.audio.as_mut() else {
             return;
         };
-        let Some(phase) = a.music().map(Music::phase) else {
-            return;
-        };
         if self.shell.screen == Screen::Game && self.session.is_some() {
             return;
         }
-        // spec: S-0703 claims 11 to 13. Off-game tracks are timed by the
-        // output. A permanently silent output can never finish a track.
+        // spec: S-0703 claims 11 to 13, #631 R6 P1.2. Off-game tracks and
+        // campaign cues are timed by the output. A permanently silent output
+        // can never finish either, so stop both to avoid an idle spin loop.
+        if matches!(a.state(), OutputState::Silent(_)) {
+            a.stop_cue();
+            if let Some(phase) = a.music().map(Music::phase) {
+                if self.shell.screen == Screen::Game && self.busy && phase == MusicPhase::Loading {
+                    // The in-flight job owns this screen. Its completion will
+                    // replace the player and drop the reader without polling.
+                    return;
+                }
+                a.stop_music();
+                if phase == MusicPhase::Loading {
+                    // Drop an unpolled loading receiver and release its worker.
+                    a.set_music(None);
+                }
+            }
+            return;
+        }
+        let Some(phase) = a.music().map(Music::phase) else {
+            // Free Pack / music-less install (#631 R6 P1.2): still pump active
+            // briefing/result cues to the output.
+            if a.mixer().has_cue() {
+                a.menu_frame();
+            }
+            return;
+        };
         // A browser waiting for a gesture can still play it later.
         let leftover = !matches!(self.shell.screen, Screen::Game | Screen::End(_))
             && !matches!(phase, MusicPhase::Menu | MusicPhase::Off);
-        if leftover || matches!(a.state(), OutputState::Silent(_)) {
-            if self.shell.screen == Screen::Game && self.busy && phase == MusicPhase::Loading {
-                // The in-flight job owns this screen. Its completion will
-                // replace the player and drop the reader without polling.
-                return;
-            }
+        if leftover {
             a.stop_music();
             if phase == MusicPhase::Loading {
                 // Drop an unpolled loading receiver and release its worker.
                 a.set_music(None);
+            }
+            if a.mixer().has_cue() {
+                a.menu_frame();
             }
             return;
         }
@@ -2182,10 +2218,21 @@ impl Client {
         {
             Arc::make_mut(tilesets).selected_generator = Some(binding.clone());
         }
+        let offered = install.setup.countries.clone();
+        let speech = install
+            .speech
+            .as_ref()
+            .map(SpeechCatalog::from_ini)
+            .unwrap_or_default();
+        let cursor = install.cursor_palette.clone();
         let Some(vfs) = self.vfs.take() else {
             self.shell.start_failed();
             return;
         };
+        self.clear_active_mission();
+        self.campaign.pending_ordinary_programs = shared_owned
+            .as_deref()
+            .map(ModSet::launch_programs_ordinary);
         self.loading_audio = presentation.audio.clone();
         self.pending_map_origin = Some((selected_label, selected_origin));
         self.session = None;
@@ -2200,15 +2247,11 @@ impl Client {
             presentation,
             file,
             lobby,
-            offered: install.setup.countries.clone(),
+            offered,
             seed: self.next_seed,
-            speech: install
-                .speech
-                .as_ref()
-                .map(SpeechCatalog::from_ini)
-                .unwrap_or_default(),
+            speech,
             local: None,
-            cursor: install.cursor_palette.clone(),
+            cursor,
             palettes: self.palettes.clone(),
             colour_blind: self.settings.colour_blind,
             xbrz_upscale: self.loads_xbrz(),
@@ -2296,9 +2339,13 @@ impl Client {
         if self.cameo_press.is_some()
             || self.uses_setup_scroll()
             || self.shell.screen == Screen::Menu
+            || self.shell.screen == Screen::Campaigns
             || self.sharing_dialog_open()
         {
             self.cancel_game_gesture();
+        }
+        if self.shell.screen == Screen::Campaigns {
+            self.campaign_reset_controls();
         }
         if self.shell.screen == Screen::Menu {
             self.menu_targets = Default::default();
@@ -2465,6 +2512,24 @@ impl Client {
             };
             s.scroll_watch(step);
             (s.watch_scroll, s.watch_scroll_metrics.max_scroll())
+        } else if self.shell.screen == Screen::Campaigns {
+            let on_list = self.pointer.is_some_and(|p| {
+                let ui = self.ui_scale().to_ui(p);
+                self.campaign.metrics.list.max_scroll() > 0
+                    && self.campaign.metrics.list.viewport.contains(ui)
+            });
+            self.campaign_scroll(step);
+            if on_list {
+                (
+                    self.campaign.ui.list_scroll,
+                    self.campaign.metrics.list.max_scroll(),
+                )
+            } else {
+                (
+                    self.campaign.ui.intel_scroll,
+                    self.campaign.metrics.intel.max_scroll(),
+                )
+            }
         } else if self.picker_scrolls() && glasnost_ui::geom::is_compact(self.ui_size()) {
             self.scroll_picker_px(step);
             (
@@ -2529,6 +2594,8 @@ impl Client {
             }
             s.wheel(delta);
             self.check_cameo_press();
+        } else if self.shell.screen == Screen::Campaigns && delta != 0 {
+            self.campaign_scroll(-delta.signum() * 36);
         } else if self.scroll_metrics.max_scroll() > 0 && delta != 0 {
             self.scroll_screen(-delta.signum() * 36);
         }
@@ -2573,7 +2640,11 @@ impl Client {
             return;
         }
         if self.shell.screen != Screen::Game {
-            if self.scroll_metrics.max_scroll() > 0 && dy != 0 {
+            if self.shell.screen == Screen::Campaigns {
+                if dy != 0 {
+                    self.campaign_scroll(-dy * 100 / self.ui_scale().percent.max(1));
+                }
+            } else if self.scroll_metrics.max_scroll() > 0 && dy != 0 {
                 self.scroll_screen(-dy * 100 / self.ui_scale().percent.max(1));
             }
             return;
@@ -2734,6 +2805,7 @@ impl Client {
                 self.cancel_game_gesture();
             } else if self
                 .touch_start
+                .as_ref()
                 .is_some_and(|(_, origin)| self.keyboard_button(origin.at).is_some())
             {
                 self.touches.discard_gesture();
@@ -2749,9 +2821,9 @@ impl Client {
                 }
                 return;
             }
-        } else if let Some((owner, origin)) = self.touch_start {
+        } else if let Some((owner, origin)) = self.touch_start.clone() {
             if id == owner && contact_phase == touch::Phase::End {
-                lifted = Some(origin);
+                lifted = Some(origin.clone());
                 self.touch_start = None;
             }
             if let Some(button) = self.keyboard_button(origin.at) {
@@ -2952,6 +3024,24 @@ impl Client {
             (Screen::Setup, _) if self.picker_scrolls() => {
                 (touch::Region::Bar, self.picker_pitch())
             }
+            (Screen::Campaigns, _)
+                if (self.campaign.metrics.list.max_scroll() > 0
+                    && self
+                        .campaign
+                        .metrics
+                        .list
+                        .viewport
+                        .contains(self.ui_scale().to_ui(p)))
+                    || (self.campaign.metrics.intel.max_scroll() > 0
+                        && self
+                            .campaign
+                            .metrics
+                            .intel
+                            .viewport
+                            .contains(self.ui_scale().to_ui(p))) =>
+            {
+                (touch::Region::Scroll, 1)
+            }
             _ if self.scroll_metrics.max_scroll() > 0
                 && self
                     .scroll_metrics
@@ -3012,6 +3102,8 @@ impl Client {
                     if !s.choice_modal_open() {
                         s.scroll_watch(ui_dy);
                     }
+                } else if self.shell.screen == Screen::Campaigns {
+                    self.campaign_scroll(ui_dy);
                 } else if compact_picker {
                     self.scroll_picker_px(ui_dy);
                 } else {
@@ -3039,9 +3131,9 @@ impl Client {
                 if self.shell.screen == Screen::Game
                     && let Some(s) = &mut self.session
                 {
-                    let before = lifted.and_then(|origin| origin.upgrade);
-                    let action = lifted.and_then(|origin| origin.action);
-                    let mod_hud = lifted.and_then(|origin| origin.mod_hud);
+                    let before = lifted.as_ref().and_then(|origin| origin.upgrade);
+                    let action = lifted.as_ref().and_then(|origin| origin.action);
+                    let mod_hud = lifted.as_ref().and_then(|origin| origin.mod_hud);
                     if before != s.upgrade_at(at)
                         || before != s.upgrade_at(p)
                         || (b == Button::Left
@@ -3067,10 +3159,11 @@ impl Client {
                 if self.options_open
                     || matches!(
                         self.shell.screen,
-                        Screen::Menu | Screen::Multiplayer | Screen::Room
+                        Screen::Menu | Screen::Campaigns | Screen::Multiplayer | Screen::Room
                     )
                 {
                     self.menu_focus.shown = false;
+                    self.campaign.focus.shown = false;
                     self.net_focus.shown = false;
                     self.setup_focus.shown = false;
                     self.press = lifted.map(|origin| (b, origin));
@@ -3112,12 +3205,13 @@ impl Client {
 
     fn press_origin(&mut self, at: Point, touch: bool) -> PressOrigin {
         let ui = || self.ui_scale().to_ui(at);
-        let (menu, net, room) = match self.shell.screen {
-            _ if self.options_open => (None, None, self.setup_targets.hit(ui())),
-            Screen::Menu => (self.menu_targets.hit(ui()), None, None),
-            Screen::Multiplayer => (None, self.net_targets.hit(ui()), None),
-            Screen::Room => (None, None, self.setup_targets.hit(ui())),
-            _ => (None, None, None),
+        let (menu, net, room, campaign) = match self.shell.screen {
+            _ if self.options_open => (None, None, self.setup_targets.hit(ui()), None),
+            Screen::Menu => (self.menu_targets.hit(ui()), None, None, None),
+            Screen::Campaigns => (None, None, None, self.campaign.targets.hit(ui())),
+            Screen::Multiplayer => (None, self.net_targets.hit(ui()), None, None),
+            Screen::Room => (None, None, self.setup_targets.hit(ui()), None),
+            _ => (None, None, None, None),
         };
         PressOrigin {
             at,
@@ -3125,6 +3219,7 @@ impl Client {
             net,
             menu,
             room,
+            campaign,
             upgrade: self.session.as_ref().and_then(|s| s.upgrade_at(at)),
             action: self
                 .session
@@ -3156,6 +3251,7 @@ impl Client {
         self.press = Some((b, self.press_origin(p, false)));
         // The pointer takes over from the keyboard: the focus marks go.
         self.menu_focus.shown = false;
+        self.campaign.focus.shown = false;
         self.setup_focus.shown = false;
         self.net_focus.shown = false;
         self.settings_focus.shown = false;
@@ -3189,8 +3285,9 @@ impl Client {
         // The screens outside the game are laid out in the interface's
         // logical pixels.
         let q = self.ui_scale().to_ui(at);
-        let from =
-            pressed.and_then(|(b, start)| self.keyboard_button(start.at).map(|key| (b, key)));
+        let from = pressed
+            .as_ref()
+            .and_then(|(b, start)| self.keyboard_button(start.at).map(|key| (*b, key)));
         let to = self.keyboard_button(at);
         if from.is_some() || to.is_some() {
             if let Some(s) = self.session.as_mut() {
@@ -3237,7 +3334,7 @@ impl Client {
                 || (self.busy && self.editor.is_none() && self.remote_review.is_none()) => {}
             _ if self.options_open => {
                 if let Some(hit) = self.setup_targets.hit(q)
-                    && matches!(pressed,Some((Button::Left,origin)) if origin.room==Some(hit))
+                    && matches!(&pressed, Some((Button::Left, origin)) if origin.room == Some(hit))
                 {
                     self.setup_focus.at = Some(hit);
                     self.option_press(hit);
@@ -3245,12 +3342,12 @@ impl Client {
             }
             Screen::Menu => {
                 if let Some(hit) = self.menu_targets.hit(q) {
-                    if !matches!(pressed, Some((Button::Left, origin)) if origin.menu == Some(hit))
+                    if !matches!(&pressed, Some((Button::Left, origin)) if origin.menu == Some(hit))
                     {
                         return;
                     }
                     if !self.busy
-                        && matches!(pressed, Some((_, origin)) if origin.touch)
+                        && matches!(&pressed, Some((_, origin)) if origin.touch)
                         && matches!(hit, MenuHit::Manage(a) if a.in_list() || a == glasnost_ui::mods::Action::AllOff)
                     {
                         self.haptic_pulse = true;
@@ -3259,6 +3356,16 @@ impl Client {
                     self.menu_press(hit);
                 } else if self.mod_catalog_typing() {
                     self.catalog.focus = None;
+                }
+            }
+            Screen::Campaigns => {
+                if let Some(hit) = self.campaign.targets.hit(q) {
+                    if !matches!(&pressed, Some((Button::Left, origin)) if origin.campaign.as_ref() == Some(&hit))
+                    {
+                        return;
+                    }
+                    self.campaign.focus.at = Some(hit.clone());
+                    self.campaign_press(hit);
                 }
             }
             Screen::Setup => {
@@ -3281,7 +3388,8 @@ impl Client {
             }
             Screen::Multiplayer => {
                 if let Some(hit) = self.net_targets.hit(q) {
-                    if !matches!(pressed, Some((Button::Left, origin)) if origin.net == Some(hit)) {
+                    if !matches!(&pressed, Some((Button::Left, origin)) if origin.net == Some(hit))
+                    {
                         return;
                     }
                     self.net_focus.at = Some(hit);
@@ -3297,7 +3405,7 @@ impl Client {
                 }
             }
             Screen::Room => {
-                if matches!(pressed, Some((Button::Left, origin)) if origin.room == self.setup_targets.hit(q))
+                if matches!(&pressed, Some((Button::Left, origin)) if origin.room == self.setup_targets.hit(q))
                 {
                     self.room_click(q);
                 }
@@ -3344,6 +3452,7 @@ impl Client {
 
     /// Check for art fallbacks on return, after the last live draw.
     fn close_session(&mut self) {
+        self.stop_campaign_cue();
         self.clear_match_files();
         if let Some(s) = self.session.take() {
             // Without a game font, the match-start message could not be shown.
@@ -3386,6 +3495,7 @@ impl Client {
                     self.keep_rejoin(None);
                 }
                 self.net_leave();
+                self.clear_active_mission();
                 self.shell.leave_game();
                 // spec: S-0703 claim 13 (our engine: leaving through the options menu stops the track at once, with no music update or pick; the main menu starts the menu track)
                 self.main_menu_music();
@@ -3431,6 +3541,12 @@ impl Client {
             return;
         }
         let ready = self.install.is_some();
+        if hit == MenuHit::Campaigns {
+            if ready && self.has_campaigns() {
+                self.open_campaigns();
+            }
+            return;
+        }
         if hit == MenuHit::Skirmish && !ready {
             return;
         }
@@ -3462,13 +3578,18 @@ impl Client {
         match hit {
             EndHit::Menu => self.end_press(),
             EndHit::Export => self.match_panel(),
+            EndHit::Retry => self.campaign_end_retry(),
+            EndHit::NextMission => self.campaign_end_next(),
+            EndHit::ToggleCue => self.campaign_toggle_result_cue(),
         }
     }
 
     /// The end screen's control pressed.
     fn end_press(&mut self) {
         self.close_session();
+        self.keep_rejoin(None);
         self.net_leave();
+        self.clear_active_mission();
         self.shell.end_done();
         // spec: S-0703 claim 12 (leaving the end screen for the main menu stops the score track at once; the menu track, if any, starts)
         self.main_menu_music();
@@ -3807,6 +3928,10 @@ impl Client {
     /// A key on a screen outside the game: the keyboard focus moves
     /// through its controls and presses them (our own keys, M8 step C3).
     fn menu_key(&mut self, k: Key) {
+        if self.shell.screen == Screen::Campaigns {
+            self.campaign_key(k);
+            return;
+        }
         let nav = self.nav_of(k);
         if k == Key::Escape {
             self.menu_back();
@@ -3897,7 +4022,7 @@ impl Client {
                     self.end_action(hit);
                 }
             }
-            Screen::Settings | Screen::Game => {}
+            Screen::Settings | Screen::Game | Screen::Campaigns => {}
         }
     }
 
@@ -3919,6 +4044,7 @@ impl Client {
     /// control does (the main menu has none).
     fn menu_back(&mut self) {
         match self.shell.screen {
+            Screen::Campaigns => self.campaign_back(),
             Screen::Setup => self.setup_press(SetupHit::Back),
             Screen::Room => self.room_press(SetupHit::Back),
             Screen::Multiplayer => self.net_menu(NetHit::Back),
@@ -3942,6 +4068,9 @@ impl Client {
         if !on {
             if self.editor.is_some() || self.remote_review.is_some() {
                 self.menu_focus = Focus::new();
+            }
+            if self.shell.screen == Screen::Campaigns {
+                self.campaign.focus = Focus::new();
             }
             if self.options_open {
                 self.setup_focus = Focus::new();
@@ -3995,6 +4124,7 @@ impl Client {
         self.advance_rebuild();
         self.advance_fling(now_ms);
         self.pump_network(now_ms);
+        self.tick_campaign_end(now_ms);
         self.screen_music(now_ms);
         if self.shell.screen != Screen::Game || self.session.is_none() {
             self.last_audio_pump = Some(now_ms);
@@ -4127,17 +4257,23 @@ impl Client {
                 project: glasnost_render::projection::project_lifted,
             });
         }
+        self.poll_transmission_cue();
         self.pump_game_audio(now_ms, ticked.then_some(cycle_ms));
-        if let Some(end) = end {
+        if let Some(mut end) = end {
             self.held = [false; 4];
             self.cancel_game_gesture();
+            self.stop_campaign_cue();
+            self.finish_campaign_game(&mut end, now_ms, networked);
             self.shell.game_over(end);
             if let Some(a) = self.audio.as_mut() {
                 // spec: S-0703 claim 12 and S-0701 claim 30 (our engine: the end screen opens at the end of the cycle that runs the end delay's final tick, after that cycle's audio pass; no music update after it; the score track starts)
                 a.game_over_music();
             }
-            if networked {
+            if networked && !self.campaign_terminal_pending() {
                 // The game is over: nothing to rejoin (M9 N5).
+                // For live co-op campaigns with pending terminal agreement
+                // (#631 R6 P2.2), keep the rejoin ticket until confirmed,
+                // timed out, or explicitly exited.
                 self.keep_rejoin(None);
             }
         }
@@ -4306,14 +4442,17 @@ impl Client {
                     .is_some_and(|m| m.phase() != MusicPhase::Off && !m.database().is_empty());
             return match want {
                 Stand::Unfocused => false,
-                // spec: S-0703 claims 10 and 13. Music-only passes continue
-                // in the in-game options and settings screens.
-                Stand::Menu => music,
-                Stand::Play => music || a.mixer().alive() > 0 || a.mixer().speaking(),
+                // spec: S-0703 claims 10 and 13, #631 R7 P1.2. Music-only passes
+                // continue in the in-game options and settings screens, including
+                // active music-bus campaign cues.
+                Stand::Menu => music || a.mixer().has_music_cue(),
+                Stand::Play => {
+                    music || a.mixer().alive() > 0 || a.mixer().speaking() || a.mixer().has_cue()
+                }
             };
         }
         let Some(m) = a.music() else {
-            return a.mixer().has_music();
+            return a.mixer().has_music() || a.mixer().has_cue();
         };
         // Non-game/non-end screens need one pass of `screen_music` to stop any
         // leftover game, loading, or score music (S-0703 claims 11 to 13).
@@ -4327,9 +4466,9 @@ impl Client {
             && m.phase() == MusicPhase::Loading
             && matches!(a.state(), OutputState::Silent(_))
         {
-            return false;
+            return a.mixer().has_cue();
         }
-        a.mixer().has_music() || m.playing().is_some()
+        a.mixer().has_music() || a.mixer().has_cue() || m.playing().is_some()
     }
 
     /// Whether the client needs another GPU frame immediately without waiting
@@ -4445,6 +4584,9 @@ impl Client {
                 push(next);
             }
         }
+        if let Some(deadline) = self.campaign_terminal_deadline_ms() {
+            push(deadline);
+        }
         best
     }
 
@@ -4502,6 +4644,7 @@ impl Client {
             None
         };
         let sharing = self.sharing_stage();
+        let campaign_agreement = self.campaign_agreement_snapshot(self.clock);
         let mut changed = self.network_view.is_none();
         let seen = self.network_view.get_or_insert_with(Default::default);
         changed |= remember(&mut seen.connecting, &n.connecting());
@@ -4521,6 +4664,7 @@ impl Client {
             .as_ref()
             .map(|ls| (ls.phase(), ls.catching_up().then(|| ls.ran())));
         changed |= remember(&mut seen.lockstep, &lockstep);
+        changed |= remember(&mut seen.campaign_agreement, &campaign_agreement);
         changed
     }
 
@@ -4536,6 +4680,7 @@ impl Client {
                     s.play.messages.len(),
                 )
             }),
+            campaign_agreement: self.campaign_agreement_snapshot(self.clock),
         }
     }
 
@@ -4565,6 +4710,7 @@ impl Client {
             if self.net.is_some() {
                 self.pump_network(now_ms);
             }
+            self.tick_campaign_end(now_ms);
             if self.shell.screen == Screen::Game
                 && let Some(s) = self.session.as_mut()
                 && (!self.focused || s.paused)
@@ -4646,9 +4792,16 @@ impl Client {
         let mut changed = Vec::new();
         let here = std::mem::discriminant(&self.shell.screen);
         if self.last_screen != Some(here) {
+            let left_campaigns =
+                self.last_screen == Some(std::mem::discriminant(&Screen::Campaigns));
             // A new screen starts without keyboard focus or leftover scroll.
             self.last_screen = Some(here);
+            if left_campaigns {
+                self.clear_briefing_image();
+                self.stop_campaign_cue();
+            }
             self.menu_focus = Focus::new();
+            self.campaign.focus = Focus::new();
             self.setup_focus = Focus::new();
             self.net_focus = Focus::new();
             self.settings_focus = Focus::new();
@@ -4675,7 +4828,7 @@ impl Client {
                 } else {
                     self.status.clone()
                 };
-                let (mut d, t) = menu::view_safe(
+                let (mut d, t) = menu::view_safe_with_campaigns(
                     size,
                     safe,
                     &status,
@@ -4690,9 +4843,17 @@ impl Client {
                         None if self.offer_mod() => menu::ModMenu::Load,
                         None => menu::ModMenu::Hidden,
                     },
+                    self.has_campaigns(),
                 );
                 self.menu_focus.mark(&mut d, &t);
                 self.menu_targets = t;
+                d
+            }
+            Screen::Campaigns => {
+                let mut d = self.campaign_frame(size, safe, hover, &mut changed);
+                if self.busy {
+                    busy_veil(&mut d, size, &self.status);
+                }
                 d
             }
             Screen::Multiplayer => {
@@ -4866,7 +5027,11 @@ impl Client {
                         });
                         s.end_frame();
                         self.pending_typing_scroll = false;
-                        return (list, FrameImages { changed }, radar_changed);
+                        let cleared = match radar {
+                            RadarTarget::Device => std::mem::take(&mut self.pending_cleared_images),
+                            RadarTarget::Snapshot => Vec::new(),
+                        };
+                        return (list, FrameImages { changed, cleared }, radar_changed);
                     }
                     None => {
                         // Loading the map.
@@ -4927,7 +5092,11 @@ impl Client {
         let mut out = DrawList::new();
         out.scaled(scale, list);
         self.pending_typing_scroll = false;
-        (out, FrameImages { changed }, false)
+        let cleared = match radar {
+            RadarTarget::Device => std::mem::take(&mut self.pending_cleared_images),
+            RadarTarget::Snapshot => Vec::new(),
+        };
+        (out, FrameImages { changed, cleared }, false)
     }
 
     /// A new GPU device draws the frames from now on (the first, or one
@@ -4940,6 +5109,7 @@ impl Client {
         self.painter.touch_icon_pages();
         self.radar_key = None;
         self.previews.forget_upload();
+        self.campaign.uploaded_art = None;
     }
 
     /// Keeps the running game's enhanced voxel images to what a renderer
@@ -4974,7 +5144,7 @@ impl Client {
         rules: &'a ui_setup::SetupRules,
     ) -> &'a ui_setup::SetupRules {
         if self.settings.colour_blind {
-            self.blind_rules.as_ref().unwrap_or(rules)
+            self.blind_rules.as_deref().unwrap_or(rules)
         } else {
             rules
         }
@@ -4986,14 +5156,20 @@ impl Client {
         // scene or reveal a field. Preserve a due device frame across
         // any number of snapshots without waking an idle window.
         self.snapshot_redraw_pending |= self.redraw_due(self.clock);
-        // A setup snapshot needs its own preview and cannot count as
-        // having uploaded that image to the device.
+        // A setup/campaign snapshot needs its own preview/art and cannot count
+        // as having uploaded that image to the device.
         if self.shell.screen == Screen::Setup {
             self.previews.forget_upload();
         }
+        let saved_briefing_art = (self.shell.screen == Screen::Campaigns)
+            .then(|| self.campaign.uploaded_art.take())
+            .flatten();
         let (list, images, _) = self.prepare_frame_for(RadarTarget::Snapshot, None);
         if self.shell.screen == Screen::Setup {
             self.previews.forget_upload();
+        }
+        if self.shell.screen == Screen::Campaigns {
+            self.campaign.uploaded_art = saved_briefing_art;
         }
         for (id, w, h, rgba) in images.changed {
             self.cpu_images.insert(
@@ -5057,6 +5233,7 @@ struct NetworkView {
     refused: Option<String>,
     rejoin: Option<String>,
     lockstep: Option<(glasnost_net::Phase, Option<u32>)>,
+    campaign_agreement: Option<campaign::CampaignAgreementSnapshot>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -5064,6 +5241,7 @@ struct BackgroundView {
     screen: std::mem::Discriminant<Screen>,
     busy: bool,
     game: Option<(i32, u64, usize)>,
+    campaign_agreement: Option<campaign::CampaignAgreementSnapshot>,
 }
 
 /// What a pressed key does in a running game.
@@ -5125,6 +5303,9 @@ pub fn bound_with(b: &Bindings, k: Key) -> Option<Bound> {
         _ => None,
     }
 }
+
+#[path = "client_campaign.rs"]
+pub(super) mod campaign;
 
 #[path = "client_records.rs"]
 mod records;

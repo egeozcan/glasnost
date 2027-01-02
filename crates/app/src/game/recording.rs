@@ -10,6 +10,8 @@ mod playback;
 mod room;
 pub(super) use room::SavedRoom;
 
+#[cfg(test)]
+use file::CAMPAIGN_FEATURE;
 pub(super) use file::MAX_FILE;
 pub(super) use inputs::{Dependencies, InputError, Inputs, Source};
 pub(super) use playback::{Playback, Seek};
@@ -73,6 +75,23 @@ pub(super) enum Origin {
     Exact,
     Recovered,
     Unverified,
+    /// Diagnostic read-only replay captured from a disputed or unconfirmed
+    /// co-op campaign run (`#631` R2 P2.3 / R6 P1.1). Never loadable, hostable,
+    /// or upgraded/downgraded by verification or playback failure.
+    Disputed,
+}
+
+impl Origin {
+    /// Positive loadability check: only `Exact` and `Recovered` may be loaded
+    /// or continued into live play (`#631` R6 P1.1).
+    pub(in crate::game) fn is_loadable(self) -> bool {
+        matches!(self, Self::Exact | Self::Recovered)
+    }
+
+    /// Whether this recording carries disputed co-op campaign provenance.
+    pub(in crate::game) fn is_disputed(self) -> bool {
+        self == Self::Disputed
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -225,6 +244,10 @@ pub(super) struct Core {
     pub journal: Replay,
     #[serde(flatten, skip_serializing, deserialize_with = "file::extra_metadata")]
     skipped_metadata: bool,
+    /// Decoder-owned marker set strictly by `file::legacy` for raw `.replay`
+    /// binary inputs (`#631` R2). Never deserialized from JSON.
+    #[serde(skip)]
+    pub raw_source: bool,
 }
 
 pub(super) fn period_ms(setup: &glasnost_sim::world::GameSetup) -> i64 {
@@ -242,6 +265,11 @@ impl Core {
                 .roster
                 .as_ref()
                 .is_some_and(|r| r.option_source.is_some())
+    }
+
+    /// Whether this match file is bound to a scripted campaign mission (`#631`).
+    pub fn requires_campaign(&self) -> bool {
+        self.journal.mission.is_some()
     }
 
     /// The public setup and the replay must agree before reading any ZIPs.
@@ -276,6 +304,7 @@ impl Core {
     /// don't say if the Lua strategy was bundled or supplied by the user.
     pub fn legacy_lua(&self) -> bool {
         self.formats.is_none()
+            && !self.requires_campaign()
             && self.origin == Origin::Unverified
             && !self.journal.setup.skirmish.network
             && (self.journal.rules_hash.contains(":lua:")
@@ -298,6 +327,9 @@ impl Core {
     pub fn check_start(&self, g: &Game) -> Result<(), String> {
         self.check_roster_options()?;
         let r = g.replay();
+        if self.journal.mission != r.mission {
+            return Err("The opening campaign mission differs from this recording.".into());
+        }
         if self.journal.mod_options != r.mod_options {
             return Err("The opening mod options differ from this recording.".into());
         }
@@ -327,14 +359,14 @@ impl Core {
             || g.replay() != &self.journal
             || self.journal.setup.skirmish.network && g.world.game_speed != self.speed
         {
-            return Origin::Unverified;
+            return self.origin.max(Origin::Unverified);
         }
         if !self.hash.is_empty() && g.state_hash() == self.hash {
             self.origin
         } else if !self.current_layout() && self.receipt_v1.is_some_and(|id| id == receipt_v1(g)) {
             self.origin.max(Origin::Recovered)
         } else {
-            Origin::Unverified
+            self.origin.max(Origin::Unverified)
         }
     }
 }
@@ -462,6 +494,7 @@ impl MatchFile {
             receipt_v1: Some(receipt_v1(game)),
             journal: game.replay().clone(),
             skipped_metadata: false,
+            raw_source: false,
         };
         Self {
             core,
@@ -476,10 +509,35 @@ impl MatchFile {
         }
     }
 
+    /// Build a diagnostic read-only replay from a disputed or unconfirmed co-op
+    /// campaign run (`#631` R2 P2.3). Forces `Kind::Replay`, `Origin::Disputed`,
+    /// and no resumable snapshot or host/upgrade path.
+    pub fn capture_disputed_replay(
+        game: &Game,
+        ring: &capture::Ring,
+        inputs: &Inputs,
+        view: View,
+        speed: u8,
+    ) -> Result<Self, String> {
+        if game.mission_key().is_none() {
+            return Err("Disputed diagnostic replays are only valid for campaign missions.".into());
+        }
+        let mut disputed = inputs.clone();
+        disputed.origin = Origin::Disputed;
+        Ok(Self::capture(
+            game,
+            ring,
+            &disputed,
+            Kind::Replay,
+            view,
+            speed,
+        ))
+    }
+
     /// Fail over to the independent journal when a same-layout save is
     /// unreadable. The caller owns the original session until verification.
     pub fn restore(&self, like: &Game) -> Option<Game> {
-        if !self.core.current_layout() {
+        if !self.core.current_layout() || self.core.raw_source || self.core.origin.is_disputed() {
             return None;
         }
         let game = like.restore_snapshot(self.snapshot.as_deref()?).ok()?;
@@ -489,7 +547,7 @@ impl MatchFile {
         let usable = match self.core.verify(&game) {
             Origin::Exact => true,
             Origin::Recovered => !self.core.journal.setup.skirmish.network,
-            Origin::Unverified => false,
+            Origin::Unverified | Origin::Disputed => false,
         };
         (usable && game.outcome().is_none()).then_some(game)
     }

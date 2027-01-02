@@ -76,8 +76,10 @@ pub const MAGIC: [u8; 2] = *b"GN";
 /// Version 19 adds typed lobby options and binds the generated map source.
 /// Version 20 adds mod-defined actions with optional sources and typed targets.
 /// Version 21 (#634) adds `ModTarget::Choice { offer_id }` for scripted HUD choice cards.
+/// Version 22 (#631) adds campaign mission room offers, co-op terminal agreement,
+/// and ordered mission readmission control.
 // nocite: our own netcode
-pub const WIRE_VERSION: u8 = 21;
+pub const WIRE_VERSION: u8 = 22;
 
 /// The sender byte of the relay's own messages. No slot table has this many
 /// slots (a game has at most eight players), so no peer has this slot.

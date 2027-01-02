@@ -13,6 +13,8 @@ use crate::setup::{Lobby, MapEntry, Setup, SetupHit, SetupRules};
 pub enum Screen {
     /// The main menu.
     Menu,
+    /// The campaign browser and mission briefing screen.
+    Campaigns,
     /// The skirmish setup.
     Setup,
     /// The multiplayer screen: name, relay address, room code.
@@ -85,6 +87,10 @@ impl Shell {
                     None => self.setup = Some(Setup::new(rules)),
                 }
                 self.screen = Screen::Setup;
+                None
+            }
+            MenuHit::Campaigns => {
+                self.screen = Screen::Campaigns;
                 None
             }
             MenuHit::Multiplayer => {
@@ -315,6 +321,7 @@ mod tests {
             draw: false,
             units: 1,
             rows: Vec::new(),
+            campaign: None,
         });
         assert!(matches!(s.screen, Screen::End(_)));
         s.end_done();
@@ -326,6 +333,8 @@ mod tests {
         assert_eq!(s.screen, Screen::Menu);
         assert_eq!(s.menu(MenuHit::Multiplayer, &r), None);
         assert_eq!(s.screen, Screen::Multiplayer);
+        assert_eq!(s.menu(MenuHit::Campaigns, &r), None);
+        assert_eq!(s.screen, Screen::Campaigns);
         assert_eq!(s.menu(MenuHit::Quit, &r), Some(Event::Quit));
         assert_eq!(s.menu(MenuHit::Install, &r), Some(Event::PickInstall));
     }

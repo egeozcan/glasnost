@@ -3729,4 +3729,5 @@ fn gameplay_hud_manifest_option_infers_v2_and_blocks_v1_and_client_only() {
     assert!(why.contains("cannot be combined with gameplay"), "{why}");
 }
 
+mod campaigns;
 pub(crate) mod libraries;

@@ -49,7 +49,7 @@ pub mod stand;
 pub mod web;
 
 pub use events::{Audio, UiCue};
-pub use mixer::{View, Where};
+pub use mixer::{CueBus, View, Where};
 pub use names::{Announcement, SoundNames};
 pub use preview::{Player, wav_bytes};
 pub use stand::Stand;

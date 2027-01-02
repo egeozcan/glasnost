@@ -175,10 +175,36 @@ impl Client {
                     } else {
                         p.line("Save to continue later, or export the match so far to watch it.");
                     }
+                    let disputed = self.is_mission_disputed();
+                    let raw_campaign_viewer = f
+                        .viewer
+                        .as_ref()
+                        .is_some_and(|v| v.file.core.raw_source && v.file.core.requires_campaign());
                     if !replay && !finished {
-                        p.button(Hit::Save, "Save game");
+                        if disputed {
+                            p.note(
+                                "Saving is disabled for a disputed or unconfirmed co-op campaign run. Export a diagnostic replay instead.",
+                                colour::BAD,
+                            );
+                        } else {
+                            p.button(Hit::Save, "Save game");
+                        }
                     }
-                    p.button(Hit::Export, "Export replay");
+                    if raw_campaign_viewer {
+                        p.note(
+                            "Raw campaign mission replays are read-only and cannot be re-exported.",
+                            colour::ACCENT,
+                        );
+                    } else {
+                        p.button(
+                            Hit::Export,
+                            if disputed && !replay {
+                                "Export diagnostic replay"
+                            } else {
+                                "Export replay"
+                            },
+                        );
+                    }
                     if leave {
                         p.button(
                             Hit::Leave,
@@ -242,6 +268,10 @@ impl Client {
                         Origin::Unverified => p.note(
                             "Unverified replay. Exporting keeps this warning.",
                             colour::ACCENT,
+                        ),
+                        Origin::Disputed => p.note(
+                            "Disputed co-op campaign replay. Diagnostic read-only copy.",
+                            colour::BAD,
                         ),
                         Origin::Exact => {}
                     }
@@ -373,18 +403,74 @@ impl Client {
                 for warning in &file.warnings {
                     p.note(warning, colour::ACCENT);
                 }
-                if c.origin != Origin::Exact {
-                    p.note(
-                        if c.origin == Origin::Recovered {
-                            "Recovered local copy. Multiplayer unavailable."
-                        } else {
-                            "Unverified recording. Check the map before playback. Viewing only."
-                        },
+                match c.origin {
+                    Origin::Exact => {}
+                    Origin::Recovered => p.note(
+                        "Recovered local copy. Multiplayer unavailable.",
                         colour::ACCENT,
-                    );
+                    ),
+                    Origin::Unverified => p.note(
+                        "Unverified recording. Check the map before playback. Viewing only.",
+                        colour::ACCENT,
+                    ),
+                    Origin::Disputed => p.note(
+                        "Disputed co-op campaign replay. Read-only diagnostic copy; cannot load or host.",
+                        colour::BAD,
+                    ),
                 }
+                let raw_campaign = c.raw_source && c.requires_campaign();
                 let trial = !review.deps.exact();
                 let mut missing = false;
+                if raw_campaign {
+                    if let Some(key) = c.journal.mission.as_ref() {
+                        p.note(
+                            format!(
+                                "Raw campaign replay   /   {} v{}   /   mission {}",
+                                key.owner_id, key.owner_version, key.mission_id
+                            ),
+                            colour::ACCENT,
+                        );
+                    }
+                    for (i, pkg) in review.deps.raw_candidates.iter().enumerate() {
+                        rows.describe(&mut p, i, &pkg.info(), "Staged", true);
+                    }
+                    match review.deps.raw_mission_status() {
+                        Some(Ok(())) => p.note(
+                            "Staged campaign ZIPs match the recorded mission digest.",
+                            colour::GOOD,
+                        ),
+                        Some(Err(why)) => p.note(why, colour::ACCENT),
+                        None => {}
+                    }
+                    if review.deps.raw_candidates.is_empty()
+                        && self
+                            .package
+                            .as_ref()
+                            .is_some_and(|p| p.packages.iter().any(|m| m.is_shared_eligible()))
+                    {
+                        p.button(Hit::Enabled, "Use enabled mods");
+                    }
+                    p.button(Hit::Add, "Add mod ZIP");
+                    if !review.deps.raw_candidates.is_empty() {
+                        p.button(Hit::Undo, "Remove last ZIP");
+                    }
+                    if review.deps.exact() {
+                        p.button(Hit::Watch, "Watch replay");
+                    }
+                    return {
+                        if !f.note.is_empty() {
+                            p.lines.insert(
+                                0,
+                                (
+                                    f.note.clone(),
+                                    if f.error { colour::BAD } else { colour::GOOD },
+                                ),
+                            );
+                        }
+                        p.button(Hit::Back, "Back");
+                        p
+                    };
+                }
                 for (i, (m, source)) in c.mods.iter().zip(&review.deps.rows).enumerate() {
                     let name = match source {
                         Source::Included => "Included",
@@ -473,10 +559,13 @@ impl Client {
                 if c.legacy_lua() && !c.loose_ai {
                     p.note("Lua strategy. For a custom opponent, supply its mod or start with the original --lua-ai.", colour::ACCENT);
                 }
-                if save && !net && c.origin != Origin::Unverified {
+                // design: #631 R6 P1.1: positive loadability check enforces read-only Origin::Disputed.
+                let campaign_ready = !c.requires_campaign() || !trial;
+                if save && !net && c.origin.is_loadable() && campaign_ready {
                     p.button(Hit::Load, if trial { "Try load" } else { "Load game" });
                 }
-                if save && net && c.roster.is_some() && c.origin == Origin::Exact {
+                if save && net && c.roster.is_some() && c.origin == Origin::Exact && campaign_ready
+                {
                     if self.session.is_none() {
                         p.button(Hit::Host, if trial { "Try host" } else { "Host from save" });
                     } else {
@@ -486,11 +575,15 @@ impl Client {
                         );
                     }
                 }
-                p.button(
-                    Hit::Watch,
-                    if trial { "Try replay" } else { "Watch replay" },
-                );
-                p.button(Hit::Add, "Add mod ZIP");
+                if campaign_ready {
+                    p.button(
+                        Hit::Watch,
+                        if trial { "Try replay" } else { "Watch replay" },
+                    );
+                }
+                if !c.requires_campaign() {
+                    p.button(Hit::Add, "Add mod ZIP");
+                }
                 if review.deps.has_skipped_picks() {
                     p.line("Forget skipped frees space used by ZIPs you picked and then skipped. Your library stays unchanged.");
                     p.button(Hit::ForgetSkipped, "Forget skipped");

@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use super::MemberId;
 use super::content::{Chunk, ContentId, Offer};
 use crate::start::{Field, Params, Slot, StartInfo};
-use crate::wire::WIRE_VERSION;
+use crate::wire::{Hash, WIRE_VERSION};
 use glasnost_sim::mod_options::{self, Constraints};
 use glasnost_sim::world::{AiSeat, GameSetup};
 
@@ -292,6 +292,9 @@ pub enum ToRelay {
         build: String,
         /// Its `sim_rules_hash`.
         rules_hash: String,
+        /// Mission interruption generation and retained veto, for campaign
+        /// rooms (`#631`). Checked only after ticket auth and acceptance.
+        mission: Option<MissionRejoin>,
     },
     /// One part of the game for a rejoining peer, from the peer the relay
     /// asked ([`crate::wire::Body::Serve`]); parts go in order, from 0,
@@ -319,6 +322,174 @@ pub enum ToRelay {
         /// The client's clock, in milliseconds (wrapping).
         stamp: u32,
     },
+    /// Fixed-size terminal outcome report from an original human slot in a
+    /// co-op campaign mission (`#631` R5).
+    MissionResult(MissionReport),
+    /// Latches a permanent disagreement/veto on the current co-op mission run
+    /// (`#631` R5).
+    MissionAbort {
+        /// Hub-generated game instance ID.
+        instance: [u8; 16],
+        /// Agreed room content ID.
+        content: ContentId,
+        /// Authoritative game seed.
+        seed: u32,
+        /// Bounded reason for the abort/veto.
+        reason: String,
+    },
+    /// Reliable answer from the serving donor that no live readmission marker
+    /// can be emitted for `(slot, serve)` (`#631` R4 P1).
+    MissionNoMarker {
+        /// Hub-generated game instance ID.
+        instance: [u8; 16],
+        /// Dropped human slot whose readmission was asked.
+        slot: u8,
+        /// Serve attempt ID matching [`FromRelay::MissionReadmitAsk`].
+        serve: u32,
+        /// Whether the cutoff was horizon (`frame >= S`) or donor terminal.
+        kind: NoMarkerKind,
+        /// The donor's `next_frame` index `m` when the ask was resolved.
+        frame: u32,
+    },
+}
+
+/// Mission-specific immutable match identity and per-slot interruption
+/// generation delivered on [`Begin`] and [`FromRelay::Rejoined`] (`#631`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionBegin {
+    /// Fresh 16-byte Hub-generated game instance identifier.
+    pub instance: [u8; 16],
+    /// Hub-issued per-slot interruption generation for the current attachment.
+    pub interruption_gen: u64,
+    /// Whether the Hub has already latched failure/abort on this run
+    /// (propagated on `Rejoined` so reconnecting peers enforce disputed-save veto).
+    pub prior_abort: bool,
+}
+
+/// Mission interruption metadata carried on [`ToRelay::Rejoin`] (`#631`).
+/// Validated by Hub only after ticket authentication and acceptance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionRejoin {
+    /// The Hub-issued `interruption_gen` from the client's previous attachment,
+    /// if an independent interruption record was preserved.
+    pub prior_gen: Option<u64>,
+    /// Whether the client latched a local veto/disagreement that must be
+    /// delivered to Hub even if an earlier abort was lost.
+    pub veto: bool,
+}
+
+/// Canonical terminal outcome classification for a co-op mission (`#631` R5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MissionResultKind {
+    /// Every original human won, none surrendered or was defeated, no AI won,
+    /// and the mission controller did not fault.
+    Success,
+    /// Match ended in a draw / all-loss outcome.
+    Draw,
+    /// Match ended without meeting the mission success predicate.
+    Failure,
+}
+
+impl From<glasnost_ai::game::MissionOutcome> for MissionResultKind {
+    fn from(outcome: glasnost_ai::game::MissionOutcome) -> Self {
+        match outcome {
+            glasnost_ai::game::MissionOutcome::Success => Self::Success,
+            glasnost_ai::game::MissionOutcome::Draw => Self::Draw,
+            glasnost_ai::game::MissionOutcome::Failure => Self::Failure,
+        }
+    }
+}
+
+/// Fixed-size terminal report submitted by each original human slot upon
+/// reaching final live outcome in a co-op campaign mission (`#631` R5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionReport {
+    /// Hub-generated game instance ID from [`MissionBegin::instance`].
+    pub instance: [u8; 16],
+    /// Agreed room content ID.
+    pub content: ContentId,
+    /// Authoritative game seed.
+    pub seed: u32,
+    /// Common match digest (`StartInfo::mission_match_digest`).
+    pub match_digest: [u8; 32],
+    /// Completed global simulation ticks (`saved_base + ran`).
+    pub completed_ticks: i32,
+    /// Completed session frames from frame zero of this session.
+    pub ran: u32,
+    /// Final rolling 32-byte periodic checkpoint chain digest.
+    pub chain: [u8; 32],
+    /// Exact finalized `Game::state_hash` at the terminal boundary.
+    pub state_hash: Hash,
+    /// Canonical mission outcome classification.
+    pub result: MissionResultKind,
+}
+
+/// The unanimously agreed terminal tuple in [`MissionDecision`] (`#631` R5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionAgreed {
+    /// Completed global simulation ticks.
+    pub completed_ticks: i32,
+    /// Completed session frames.
+    pub ran: u32,
+    /// Final rolling periodic checkpoint chain digest.
+    pub chain: [u8; 32],
+    /// Exact finalized `Game::state_hash`.
+    pub state_hash: Hash,
+    /// Unanimous mission outcome classification.
+    pub result: MissionResultKind,
+}
+
+impl MissionAgreed {
+    /// Extract the agreed terminal tuple from a [`MissionReport`].
+    pub fn from_report(report: &MissionReport) -> Self {
+        Self {
+            completed_ticks: report.completed_ticks,
+            ran: report.ran,
+            chain: report.chain,
+            state_hash: report.state_hash,
+            result: report.result,
+        }
+    }
+}
+
+/// Final co-op mission terminal rendezvous decision sent by Hub (`#631` R5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionDecision {
+    /// Hub-generated game instance ID.
+    pub instance: [u8; 16],
+    /// Agreed room content ID.
+    pub content: ContentId,
+    /// Authoritative game seed.
+    pub seed: u32,
+    /// Common match digest (zeros when failed prior to any report).
+    pub match_digest: [u8; 32],
+    /// Exact agreed tuple when all original human slots agreed unanimously;
+    /// `None` on mismatch, abort, veto, or timeout.
+    pub agreed: Option<MissionAgreed>,
+    /// Optional human-readable failure reason when `agreed` is `None`.
+    pub reason: Option<String>,
+}
+
+impl MissionDecision {
+    /// Whether this decision is a unanimous agreement matching `report` exactly.
+    pub fn matches_report(&self, report: &MissionReport) -> bool {
+        self.instance == report.instance
+            && self.content == report.content
+            && self.seed == report.seed
+            && self.match_digest == report.match_digest
+            && self.agreed == Some(MissionAgreed::from_report(report))
+    }
+}
+
+/// Why the serving donor cannot emit a live readmission marker for a dropped
+/// mission slot (`#631` R2/R3/R4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NoMarkerKind {
+    /// The donor's next frame horizon `m` has reached or passed the drop's
+    /// frozen surrender tick `S` (`m >= S`).
+    Horizon,
+    /// The donor reached terminal outcome without emitting a marker.
+    Terminal,
 }
 
 /// A WebRTC signal (N7): the session description of an offer or an answer,
@@ -629,6 +800,9 @@ pub struct Begin {
     /// The receiving member's ticket for a rejoin of its slot (N5); only
     /// that member is sent it.
     pub ticket: Ticket,
+    /// Mission-specific game instance, interruption generation, and prior-abort
+    /// latch; present iff this room is a pinned co-op campaign mission (`#631`).
+    pub mission: Option<MissionBegin>,
 }
 
 impl Begin {
@@ -648,6 +822,15 @@ impl Begin {
         }
         if self.map != room.map {
             return Err(Field::MapHash);
+        }
+        if self.mission.is_some()
+            && (room.idle.iter().any(|&idle| idle)
+                || self
+                    .slots
+                    .iter()
+                    .any(|s| s.kind == crate::start::SlotKind::Idle))
+        {
+            return Err(Field::Slots);
         }
         let mut setup = room.setup.clone();
         setup.resolve_colours(self.seed);
@@ -693,10 +876,19 @@ impl Begin {
     }
 
     /// Idle is a network-only role. It can replace an original human slot
-    /// only when both sides agreed on a saved game.
+    /// only when both sides agreed on a saved game (never in a campaign
+    /// mission room).
     pub fn check_saved_setup(&self, game: &GameSetup, saved: bool) -> Result<(), Field> {
         let mut slots = crate::start::slots_of(game);
-        if saved {
+        if self.mission.is_some() {
+            if self
+                .slots
+                .iter()
+                .any(|s| s.kind == crate::start::SlotKind::Idle)
+            {
+                return Err(Field::Slots);
+            }
+        } else if saved {
             for (slot, wire) in slots.iter_mut().zip(&self.slots) {
                 if slot.kind == crate::start::SlotKind::Human
                     && wire.kind == crate::start::SlotKind::Idle
@@ -720,6 +912,7 @@ impl Begin {
     /// requires the loaded programs and rules in [`StartInfo::for_game`].
     pub fn start_info(&self, game: &GameSetup) -> Result<StartInfo, Field> {
         if self.content.is_some()
+            || self.mission.is_some()
             || !self.setup.mod_options.is_empty()
             || self.setup.option_layout_selected
         {
@@ -795,6 +988,20 @@ pub enum FromRelay {
         slot: u8,
         /// The ask's number.
         serve: u32,
+    },
+    /// Final co-op mission terminal rendezvous decision (`#631` R5).
+    MissionDecision(MissionDecision),
+    /// Ordered mission-room live readmission ask sent to the serving donor in
+    /// place of bare [`crate::wire::Body::Resume`] (`#631` R4 P1).
+    MissionReadmitAsk {
+        /// Hub-generated game instance ID.
+        instance: [u8; 16],
+        /// Dropped human slot requesting live readmission.
+        slot: u8,
+        /// Serve attempt ID for this rejoin.
+        serve: u32,
+        /// Frozen surrender tick `S = kept + grace_ticks` for this drop.
+        surrender_at: u32,
     },
 }
 

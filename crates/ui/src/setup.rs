@@ -586,6 +586,86 @@ impl Setup {
         })
     }
 
+    /// Construct a canonical pinned campaign mission setup (`#631`): map `0`,
+    /// zero global credits and unit count, `short_game = false`, `crates = false`,
+    /// standard shared defaults for other flags and speed, `fixes = FIXES_BY_DEFAULT`,
+    /// and `option_layout_selected = false`.
+    // nocite: design #631 canonical pinned campaign Setup constructor
+    pub fn mission_pinned(
+        rules: &SetupRules,
+        slots: [Slot; MAX_SLOTS],
+        mod_options: ModOptions,
+    ) -> Self {
+        let mut flags = rules.flags;
+        flags[Flag::ShortGame as usize] = false;
+        flags[Flag::Crates as usize] = false;
+        Self {
+            map: 0,
+            slots,
+            credits: 0,
+            units: 0,
+            flags,
+            speed: 6 - rules.game_speed.min(6),
+            fixes: FIXES_BY_DEFAULT,
+            mod_options,
+            option_layout_selected: false,
+        }
+    }
+
+    /// Whether `script` is a built-in AI script or an active named mod AI
+    /// within `0..mod_ai_count.min(MAX_MOD_AIS)`.
+    // nocite: design #631 strict named-AI script check without fallback
+    pub fn is_known_ai_script(script: u8, mod_ai_count: usize) -> bool {
+        let capped = mod_ai_count.min(scripts::MAX_MOD_AIS);
+        scripts::entry(script).is_some()
+            || scripts::mod_ai_index(script).is_some_and(|i| i < capped)
+    }
+
+    /// Reject any occupied AI slot whose script ID is unknown or out of range
+    /// for `rules.mod_ais` instead of silently clamping to the default AI.
+    // nocite: design #631 strict AI script validation for mission setups
+    pub fn check_strict_ai_scripts(&self, rules: &SetupRules) -> Result<(), String> {
+        let mod_ai_count = rules.mod_ais.len();
+        for (i, slot) in self.players() {
+            if slot.kind == SlotKind::Ai && !Self::is_known_ai_script(slot.ai.script, mod_ai_count)
+            {
+                return Err(format!(
+                    "unknown or unavailable AI script id {} on slot {}",
+                    slot.ai.script,
+                    i + 1
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Strict variant of [`Setup::lobby`] that rejects any unknown or
+    /// out-of-range AI script ID instead of silently falling back to default.
+    // nocite: design #631 strict lobby builder rejecting unknown AI indices
+    pub fn lobby_strict(&self, rules: &SetupRules, maps: &[MapEntry]) -> Result<Lobby, String> {
+        self.check_strict_ai_scripts(rules)?;
+        self.lobby(rules, maps).map_err(|p| p.to_string())
+    }
+
+    /// Build a pinned campaign mission [`Lobby`] (`#631`): enforces strict AI
+    /// script resolution, rejects generated option layouts, and pins
+    /// `bases = false`, `unit_count = 0`, `credits = Some(0)`,
+    /// `short_game = Some(false)`, `crates = Some(false)`, and `dummy = false`.
+    // nocite: design #631 pinned campaign mission Lobby builder
+    pub fn mission_lobby(&self, rules: &SetupRules, maps: &[MapEntry]) -> Result<Lobby, String> {
+        if self.option_layout_selected {
+            return Err("campaign mission cannot use a generated option layout".into());
+        }
+        let mut lobby = self.lobby_strict(rules, maps)?;
+        lobby.bases = false;
+        lobby.unit_count = 0;
+        lobby.settings.credits = Some(0);
+        lobby.settings.short_game = Some(false);
+        lobby.settings.crates = Some(false);
+        lobby.dummy = false;
+        Ok(lobby)
+    }
+
     /// Reset any seat whose AI script is no longer offered (for example after
     /// disabling or replacing a mod) back to the default script.
     pub fn sanitize_scripts(&mut self, rules: &SetupRules) {
@@ -2971,6 +3051,7 @@ mod tests {
                         original: [None; MAX_SLOTS],
                         idle: [false; MAX_SLOTS],
                         selected: None,
+                        locked_mission_seats: false,
                     };
                     check(seats.view(size, safe, None, 0).1);
                 }
@@ -3003,6 +3084,7 @@ mod tests {
             original: [Some(&old); MAX_SLOTS],
             idle: [false; MAX_SLOTS],
             selected: None,
+            locked_mission_seats: false,
         };
         for width in [320, 490, 1024] {
             let (screen, ..) = seats.view((width, 460), SafeArea::default(), None, 0);
@@ -3061,6 +3143,7 @@ mod tests {
                     original: [Some("Player"); MAX_SLOTS],
                     idle: [false; MAX_SLOTS],
                     selected,
+                    locked_mission_seats: false,
                 }
                 .view(size, safe, None, scroll)
             };
@@ -3372,5 +3455,106 @@ mod tests {
 
         s.sanitize_scripts(&plain);
         assert_eq!(s.slots[1].ai.script, AiSeat::DEFAULT_SCRIPT);
+    }
+
+    #[test]
+    fn lobby_strict_and_mission_lobby_reject_unknown_ai_and_pin_mission_defaults() {
+        let mut r = rules();
+        r.mod_ais = vec!["Sentinel".into()];
+        let m = vec![MapEntry {
+            label: "Harbor".into(),
+            starts: 2,
+        }];
+        let mut slots = [Slot::closed(); MAX_SLOTS];
+        slots[0] = Slot {
+            kind: SlotKind::Human,
+            country: Some(0),
+            colour: Some(0),
+            team: Some(1),
+            start: Some(0),
+            ai: AiSeat::DEFAULT,
+        };
+        slots[1] = Slot {
+            kind: SlotKind::Ai,
+            country: Some(0),
+            colour: Some(1),
+            team: Some(2),
+            start: Some(1),
+            ai: AiSeat {
+                script: scripts::MOD_ID_BASE,
+                difficulty: AiDifficulty::Normal,
+            },
+        };
+        let mut pinned = Setup::mission_pinned(&r, slots, ModOptions::default());
+        let lobby = pinned.mission_lobby(&r, &m).expect("valid named mod AI");
+        assert!(!lobby.bases);
+        assert_eq!(lobby.unit_count, 0);
+        assert_eq!(lobby.settings.credits, Some(0));
+        assert_eq!(lobby.settings.short_game, Some(false));
+        assert_eq!(lobby.settings.crates, Some(false));
+        assert_eq!(lobby.ai[1].script, scripts::MOD_ID_BASE);
+
+        // Out-of-range mod AI index fails instead of silently falling back.
+        pinned.slots[1].ai.script = scripts::MOD_ID_BASE + 1;
+        assert!(pinned.lobby_strict(&r, &m).is_err());
+        assert!(pinned.mission_lobby(&r, &m).is_err());
+
+        // Unknown script id fails too.
+        pinned.slots[1].ai.script = 250;
+        assert!(pinned.lobby_strict(&r, &m).is_err());
+
+        // Generated option layout is refused for mission lobbies.
+        pinned.slots[1].ai.script = scripts::MOD_ID_BASE;
+        pinned.option_layout_selected = true;
+        assert!(pinned.mission_lobby(&r, &m).is_err());
+    }
+
+    #[test]
+    fn saved_seats_locks_move_swap_claim_and_idle_for_mission_saves() {
+        let r = rules();
+        let mut s = Setup::new(&r);
+        s.slots[0].kind = SlotKind::Human;
+        s.slots[1].kind = SlotKind::Human;
+        s.slots[2].kind = SlotKind::Ai;
+        let mut f = RoomFrame {
+            host: true,
+            host_row: Some(0),
+            mine: Some(0),
+            invite: true,
+            go: "Resume".into(),
+            go_enabled: true,
+            ..Default::default()
+        };
+        f.names[0] = Some("Alice".into());
+        let seats = resume::SavedSeats {
+            room: &f,
+            setup: &s,
+            rules: &r,
+            map: "Harbor",
+            tick: 120,
+            original: [
+                Some("Alice"),
+                Some("Bob"),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+            idle: [false; MAX_SLOTS],
+            selected: None,
+            locked_mission_seats: true,
+        };
+        let (draw, targets, ..) = seats.view((800, 600), SafeArea::ZERO, None, 0);
+        let texts = draw.texts().join(" ");
+        assert!(texts.contains("Mission seats are fixed"));
+        assert!(!targets.list.iter().any(|(_, h)| matches!(
+            h,
+            SetupHit::Assign(_) | SetupHit::Seat(_, _) | SetupHit::Idle(_, _)
+        )));
+        assert!(targets.rect_of(&SetupHit::Back).is_some());
+        assert!(targets.rect_of(&SetupHit::Invite).is_some());
+        assert!(targets.rect_of(&SetupHit::Start_).is_some());
     }
 }

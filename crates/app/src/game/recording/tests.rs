@@ -1163,3 +1163,346 @@ fn legacy_room_json_omits_option_fields_and_rejects_an_invalid_source() {
     invalid["option_source"] = serde_json::Value::Null;
     assert!(serde_json::from_value::<Roster>(invalid).is_err());
 }
+
+fn mission_fixture_parts(
+    mod_options: ModOptions,
+) -> (
+    Game,
+    glasnost_sim::mission::MissionKey,
+    glasnost_sim::mission::MissionOpening,
+    glasnost_ai::gameplay::Program,
+    ModInfo,
+) {
+    use glasnost_ai::gameplay::{Program as GameplayProgram, ProgramOptions};
+    use glasnost_map::CellXY;
+    use glasnost_net::lobby::content::{FileInfo, ModInfo, Scripts};
+    use glasnost_sim::econ::setup::{HouseValues, Player, Settings, skirmish};
+    use glasnost_sim::mission::{
+        MissionForce, MissionForceKind, MissionForceOwner, MissionHouse, MissionHouseRole,
+        MissionKey, MissionOpening, MissionRuntimeMeta, shared_inputs_digest,
+    };
+
+    let owner_zip = FileInfo::of(b"synthetic-campaign-owner-zip");
+    let owner_info = ModInfo {
+        name: "Story Campaign".into(),
+        zip: owner_zip,
+        scripts: Scripts {
+            ai: false,
+            gameplay: 1,
+            generators: false,
+        },
+    };
+    let key = MissionKey {
+        owner_id: "story".into(),
+        owner_version: "1.0.0".into(),
+        owner_zip_sha256: owner_zip.digest,
+        mission_id: "bay".into(),
+        map_name: "Harbor".into(),
+        map_sha256: [0x5A; 32],
+        shared_inputs_digest: shared_inputs_digest(&[owner_zip.digest]),
+    };
+    let opening = MissionOpening {
+        houses: vec![
+            MissionHouse {
+                id: "crew".into(),
+                role: MissionHouseRole::Human,
+                country: "Alphaland".into(),
+                team: 1,
+                start: 0,
+                credits: 500,
+            },
+            MissionHouse {
+                id: "guard".into(),
+                role: MissionHouseRole::Ai,
+                country: "Betaland".into(),
+                team: 2,
+                start: 1,
+                credits: 300,
+            },
+        ],
+        forces: vec![
+            MissionForce {
+                kind: MissionForceKind::Unit,
+                rule_id: "WALKER".into(),
+                owner: MissionForceOwner::House(0),
+                cell: CellXY::new(fixture::SIZE - 4, fixture::SIZE),
+                facing: 0,
+            },
+            MissionForce {
+                kind: MissionForceKind::Unit,
+                rule_id: "WALKER".into(),
+                owner: MissionForceOwner::House(1),
+                cell: CellXY::new(fixture::SIZE + 4, fixture::SIZE),
+                facing: 0,
+            },
+        ],
+        waypoints: Vec::new(),
+        zones: Vec::new(),
+    };
+    let meta = MissionRuntimeMeta::from_opening(
+        key.clone(),
+        &opening,
+        vec!["rescue".into()],
+        vec!["intro".into()],
+    )
+    .unwrap();
+    let controller = GameplayProgram::compile_with(
+        "memory.n = (memory.n or 0) + 1",
+        &["start"],
+        None,
+        false,
+        ProgramOptions {
+            api_version: Some(2),
+            hud: true,
+            ..ProgramOptions::default()
+        },
+    )
+    .unwrap()
+    .bind_mission(&meta)
+    .unwrap();
+    let rules = fixture::rules();
+    let players = [
+        Player {
+            name: "crew".into(),
+            country: "Alphaland".into(),
+            start: Some(0),
+            ai: false,
+            values: HouseValues {
+                team: Some(1),
+                colour: Some(0),
+                ..Default::default()
+            },
+        },
+        Player {
+            name: "guard".into(),
+            country: "Betaland".into(),
+            start: Some(1),
+            ai: true,
+            values: HouseValues {
+                team: Some(2),
+                colour: Some(1),
+                ..Default::default()
+            },
+        },
+    ];
+    let mut setup = skirmish(
+        &rules,
+        &players,
+        Settings {
+            credits: Some(0),
+            short_game: Some(false),
+            crates: Some(false),
+            ..Default::default()
+        },
+        0,
+        7,
+    );
+    setup.bases = false;
+    let game = Game::new_mission(
+        rules,
+        &fixture::map(),
+        "map-0123456789abcdef",
+        fixture::catalogue(),
+        setup,
+        key.clone(),
+        &opening,
+        mod_options,
+        None,
+        &[],
+        &controller,
+    )
+    .unwrap();
+    (game, key, opening, controller, owner_info)
+}
+
+fn mission_match_file(
+    g: &Game,
+    ring: &capture::Ring,
+    owner_info: ModInfo,
+    kind: Kind,
+) -> MatchFile {
+    let mut file = MatchFile::capture(
+        g,
+        ring,
+        &inputs(g),
+        kind,
+        View::default(),
+        g.world.game_speed,
+    );
+    file.core.mods = vec![owner_info];
+    file.zips = vec![None];
+    file
+}
+
+#[test]
+fn disputed_origin_is_monotonic_and_rejected_on_saves_and_non_campaigns() {
+    assert!(Origin::Exact < Origin::Recovered);
+    assert!(Origin::Recovered < Origin::Unverified);
+    assert!(Origin::Unverified < Origin::Disputed);
+    assert!(Origin::Exact.is_loadable());
+    assert!(Origin::Recovered.is_loadable());
+    assert!(!Origin::Unverified.is_loadable());
+    assert!(!Origin::Disputed.is_loadable());
+    assert!(Origin::Disputed.is_disputed());
+    assert!(!Origin::Unverified.is_disputed());
+
+    let (mut g, _key, _opening, _ctrl, owner_info) = mission_fixture_parts(ModOptions::default());
+    let (mut start_g, _, _, _, _) = mission_fixture_parts(ModOptions::default());
+    let mut ring = capture::Ring::new(&g);
+    for _ in 0..5 {
+        g.step();
+    }
+    ring.after_tick(&g);
+
+    // Zero-prefix mission pathing bundle materializes a full save (not GMCP).
+    let bundle = capture::Ring::new(&start_g)
+        .bundle(&start_g, false, capture::Look::default())
+        .expect("mission bundle");
+    assert!(!bundle.snapshot.starts_with(b"GMCP"));
+
+    let mut disputed = MatchFile::capture_disputed_replay(
+        &g,
+        &ring,
+        &inputs(&g),
+        View::default(),
+        g.world.game_speed,
+    )
+    .unwrap();
+    disputed.core.mods = vec![owner_info.clone()];
+    disputed.zips = vec![None];
+    assert_eq!(disputed.core.kind, Kind::Replay);
+    assert_eq!(disputed.core.origin, Origin::Disputed);
+    assert!(disputed.snapshot.is_none());
+    assert!(disputed.restore(&start_g).is_none());
+
+    // Round-trip framed encoding keeps Origin::Disputed.
+    let encoded = disputed.encode(false, false).unwrap();
+    let rt = MatchFile::decode(encoded.into()).unwrap();
+    assert_eq!(rt.core.origin, Origin::Disputed);
+    assert!(!rt.core.raw_source);
+
+    // Core::verify never upgrades Disputed to Exact/Recovered nor downgrades to Unverified.
+    assert_eq!(rt.core.verify(&g), Origin::Disputed);
+    assert_eq!(rt.core.verify(&start_g), Origin::Disputed);
+    let mut older_layout = rt.clone();
+    older_layout.core.formats = Some((1, 1));
+    older_layout.core.hash = "0".repeat(64);
+    assert_eq!(older_layout.core.verify(&g), Origin::Disputed);
+
+    // MatchFile::read_with_layout with stripped hash + receipt_v1 preserves Origin::Disputed.
+    let mut stripped = rt.clone();
+    stripped.core.hash.clear();
+    stripped.core.receipt_v1 = None;
+    let stripped_bytes = stripped.encode(false, false).unwrap();
+    let stripped_rt = MatchFile::decode(stripped_bytes.into()).unwrap();
+    assert_eq!(stripped_rt.core.origin, Origin::Disputed);
+
+    // Playback::failed preserves Origin::Disputed (never downgrades to Unverified).
+    let mut player = Playback::new(rt.clone(), &mut start_g).unwrap();
+    assert_eq!(player.verification(), "Disputed (read-only)");
+    player.failed("simulated failure".into());
+    assert_eq!(player.file.core.origin, Origin::Disputed);
+
+    // Reject Origin::Disputed on Kind::Save (even for a campaign mission).
+    let mut bad_save = mission_match_file(&g, &ring, owner_info, Kind::Save);
+    bad_save.core.origin = Origin::Disputed;
+    assert!(bad_save.encode(false, false).is_err());
+    let bad_save_header = serde_json::json!({
+        "version": 2,
+        "min_reader": 1,
+        "required": ["journal-v1", CAMPAIGN_FEATURE],
+        "core": bad_save.core,
+    });
+    assert!(MatchFile::decode(wrap(&serde_json::to_vec(&bad_save_header).unwrap(), &[])).is_err());
+
+    // Reject Origin::Disputed on non-campaign Kind::Replay and Kind::Save.
+    let plain = opening();
+    for kind in [Kind::Replay, Kind::Save] {
+        let mut non_campaign = capture(&plain, &capture::Ring::new(&plain), kind);
+        non_campaign.core.origin = Origin::Disputed;
+        assert!(non_campaign.encode(false, false).is_err());
+        let header = serde_json::json!({
+            "version": 2,
+            "min_reader": 1,
+            "required": ["journal-v1"],
+            "core": non_campaign.core,
+        });
+        assert!(MatchFile::decode(wrap(&serde_json::to_vec(&header).unwrap(), &[])).is_err());
+    }
+}
+
+#[test]
+fn campaign_feature_count_and_raw_source_marker_are_strictly_enforced() {
+    let mods = option_set();
+    let opts = mods.option_defaults();
+    let (g_plain, _, _, _, owner_plain) = mission_fixture_parts(ModOptions::default());
+    let (g_opts, _, _, _, owner_opts) = mission_fixture_parts(opts);
+
+    // 1. Exact "campaign-v1" feature count (without and with "mod-options-v1").
+    let f_plain = mission_match_file(
+        &g_plain,
+        &capture::Ring::new(&g_plain),
+        owner_plain,
+        Kind::Replay,
+    );
+    let bytes_plain = f_plain.encode(false, false).unwrap();
+    let mut m_plain: serde_json::Value = serde_json::from_slice(&bytes_plain[44..]).unwrap();
+    assert_eq!(
+        m_plain["required"],
+        serde_json::json!(["journal-v1", CAMPAIGN_FEATURE])
+    );
+
+    // Missing campaign-v1 on a campaign file -> rejected.
+    m_plain["required"] = serde_json::json!(["journal-v1"]);
+    assert!(MatchFile::decode(wrap(&serde_json::to_vec(&m_plain).unwrap(), &[])).is_err());
+
+    // Duplicate campaign-v1 -> rejected.
+    m_plain["required"] = serde_json::json!(["journal-v1", CAMPAIGN_FEATURE, CAMPAIGN_FEATURE]);
+    assert!(MatchFile::decode(wrap(&serde_json::to_vec(&m_plain).unwrap(), &[])).is_err());
+
+    // JSON-smuggled "raw_source": true on a framed file is ignored (decoder-owned flag stays false).
+    m_plain["required"] = serde_json::json!(["journal-v1", CAMPAIGN_FEATURE]);
+    m_plain["core"]["raw_source"] = serde_json::json!(true);
+    let smuggled = MatchFile::decode(wrap(&serde_json::to_vec(&m_plain).unwrap(), &[])).unwrap();
+    assert!(!smuggled.core.raw_source);
+
+    // Spurious campaign-v1 on a non-campaign file -> rejected.
+    let plain = opening();
+    let plain_bytes = capture(&plain, &capture::Ring::new(&plain), Kind::Replay)
+        .encode(false, false)
+        .unwrap();
+    let mut m_non_campaign: serde_json::Value = serde_json::from_slice(&plain_bytes[44..]).unwrap();
+    m_non_campaign["required"] = serde_json::json!(["journal-v1", CAMPAIGN_FEATURE]);
+    assert!(MatchFile::decode(wrap(&serde_json::to_vec(&m_non_campaign).unwrap(), &[])).is_err());
+
+    // Composes with "mod-options-v1".
+    let f_opts = mission_match_file(
+        &g_opts,
+        &capture::Ring::new(&g_opts),
+        owner_opts,
+        Kind::Replay,
+    );
+    let bytes_opts = f_opts.encode(false, false).unwrap();
+    let m_opts: serde_json::Value = serde_json::from_slice(&bytes_opts[44..]).unwrap();
+    assert_eq!(
+        m_opts["required"],
+        serde_json::json!(["journal-v1", "mod-options-v1", CAMPAIGN_FEATURE])
+    );
+    let rt_opts = MatchFile::decode(bytes_opts.into()).unwrap();
+    assert!(rt_opts.core.requires_campaign());
+    assert!(!rt_opts.core.raw_source);
+
+    // 2. Raw binary mission replay (with MISSION_BIT and OPTIONS_BIT) sets raw_source = true
+    //    and blocks raw -> framed re-export.
+    for g in [&g_plain, &g_opts] {
+        let raw_bytes = g.replay().to_bytes();
+        let raw = MatchFile::decode(raw_bytes.into()).unwrap();
+        assert!(raw.core.raw_source);
+        assert!(raw.core.requires_campaign());
+        assert_eq!(raw.core.origin, Origin::Unverified);
+        assert_eq!(raw.core.layers, Layers::PLAY_FIXES);
+        assert!(raw.core.mods.is_empty());
+        assert!(raw.core.roster.is_none());
+        assert!(raw.encode(false, false).is_err());
+    }
+}

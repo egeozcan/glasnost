@@ -1902,6 +1902,7 @@ fn mobile_screens_render_cleanly() {
                 score: 6200,
             },
         ],
+        campaign: None,
     });
     let _ = gc.frame();
     all_in_bounds(&gc.end_targets, gc.ui_size(), "portrait-end");

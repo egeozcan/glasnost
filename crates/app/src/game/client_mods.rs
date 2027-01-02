@@ -65,7 +65,7 @@ enum Source {
         cosmetic_only: bool,
         lifetime: Weak<()>,
     },
-    Room(Offer, Bytes, Work),
+    Room(Box<Offer>, Bytes, Work),
 }
 
 pub(super) struct FilesRead {
@@ -86,7 +86,11 @@ impl Import {
     pub(super) fn room(offer: Offer, bytes: Vec<u8>, lifetime: Weak<()>, ticket: Arc<()>) -> Self {
         Self {
             ticket,
-            source: Source::Room(offer, bytes.into(), Work::until_cancelled(lifetime)),
+            source: Source::Room(
+                Box::new(offer),
+                bytes.into(),
+                Work::until_cancelled(lifetime),
+            ),
         }
     }
 
@@ -144,7 +148,7 @@ impl Import {
                         })
                     })
             }
-            Source::Room(offer, bytes, work) => Box::pin(Self::receive(offer, bytes, work)).await,
+            Source::Room(offer, bytes, work) => Box::pin(Self::receive(*offer, bytes, work)).await,
         };
         Imported {
             ticket: self.ticket,
@@ -312,11 +316,12 @@ impl ModChoice {
             .as_ref()
             .map(|p| p.rules.clone())
             .unwrap_or_default();
-        let subscribed = package.as_ref().is_some_and(|p| {
-            p.scripts
-                .iter()
-                .any(glasnost_ai::gameplay::Program::subscribes_mod_action)
-        });
+        // design: #631 R7 P1.1: Apply-time listener check admits ordinary scripts
+        // or any campaign `mission: true` controller; per-launch validation still
+        // enforces exact resolved `LaunchPrograms` via `Game::validate_action_scripts`.
+        let subscribed = package
+            .as_ref()
+            .is_some_and(|p| p.has_any_action_listener());
         let menu = match work.check() {
             Ok(()) => Box::pin(install::prepare_with_listener(
                 &mut vfs,
@@ -857,7 +862,7 @@ impl Client {
             .unwrap_or_default();
         let mut blind = i.setup.clone();
         blind.colours = install::colour_blind_swatches();
-        self.blind_rules = Some(blind);
+        self.blind_rules = Some(Box::new(blind));
         self.install = Some(i);
         if self.shell.screen == Screen::Setup {
             self.refilter_maps();

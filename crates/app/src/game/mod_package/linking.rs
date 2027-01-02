@@ -474,6 +474,7 @@ pub(super) struct Programs {
     pub(super) ai: Option<Program>,
     pub(super) ais: Vec<Arc<NamedAi>>,
     pub(super) scripts: Vec<gameplay::Program>,
+    pub(super) mission_script_index: Option<usize>,
     pub(super) generators: Vec<Arc<Design>>,
     pending: Vec<Pending>,
     // Included in raw-package usage. Replaced with the complete cost on activation.
@@ -510,13 +511,16 @@ impl Programs {
         let (index, label) = match &entry {
             Entry::Ai => (0, "AI".to_owned()),
             Entry::Named(name) => (self.ais.len(), format!("AI {name}")),
-            Entry::Gameplay(_) => (
-                self.scripts.len(),
-                format!(
-                    "Script {} {file}",
-                    self.scripts.len() + self.holes(&entry) + 1
-                ),
-            ),
+            Entry::Gameplay(script) => {
+                let decl_index = self.scripts.len() + self.holes(&entry);
+                if script.mission {
+                    self.mission_script_index = Some(decl_index);
+                }
+                (
+                    self.scripts.len(),
+                    format!("Script {} {file}", decl_index + 1),
+                )
+            }
             Entry::Generator(name) => (self.generators.len(), name.clone()),
         };
         let source = text(files, file, ".lua").map_err(|why| format!("{label}: {why}"))?;

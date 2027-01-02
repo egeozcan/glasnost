@@ -550,6 +550,39 @@ impl Remote {
     }
 }
 
+/// Outbound reliable lobby control message queued by [`Session`] when an
+/// ordered mission readmission ask cannot emit a timely marker (`#631` R4 P1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MissionNoMarkerReply {
+    /// Hub-generated game instance ID.
+    pub instance: [u8; 16],
+    /// Dropped human slot whose readmission was asked.
+    pub slot: u8,
+    /// Serve attempt ID matching [`crate::lobby::FromRelay::MissionReadmitAsk`].
+    pub serve: u32,
+    /// Whether the cutoff was horizon (`frame >= S`) or donor terminal.
+    pub kind: crate::lobby::wire::NoMarkerKind,
+    /// Donor `next_frame` index `m` when the ask was cancelled.
+    pub frame: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MissionReadmitAsk {
+    instance: [u8; 16],
+    slot: u8,
+    serve: u32,
+    surrender_at: u32,
+}
+
+#[derive(Clone, Debug)]
+struct MissionCheckpoints {
+    match_digest: [u8; 32],
+    count: u32,
+    chain: [u8; 32],
+    prefix: [u8; 32],
+    tail: VecDeque<Hash>,
+}
+
 /// The lockstep session of one peer.
 #[derive(Clone, Debug)]
 pub struct Session {
@@ -602,6 +635,22 @@ pub struct Session {
     sent_top: u32,
     /// The caller's clock at its latest call.
     clock: u64,
+    /// Rolling periodic checkpoint chain & 4096-hash ring for co-op mission
+    /// sessions (`#631` R5 / R2 P1).
+    mission_checkpoints: Option<MissionCheckpoints>,
+    /// Sticky veto latched directly inside `Session` on desync, conflicting
+    /// frames, or remote desync report so evidence survives disconnect before
+    /// `take_events` drains (`#631` R2 P1).
+    mission_veto: Option<String>,
+    /// Active ordered mission readmission ask (`#631` R4 P1).
+    mission_readmit: Option<MissionReadmitAsk>,
+    /// Whether this mission session has reached terminal outcome.
+    mission_terminal: bool,
+    /// Reliable `ToRelay::MissionNoMarker` replies queued for the caller.
+    mission_no_markers: VecDeque<MissionNoMarkerReply>,
+    /// Serve IDs already handled by `set_mission_readmit_ask` (prevents
+    /// duplicate control messages from re-arming an ask).
+    seen_mission_serves: BTreeSet<u32>,
 }
 
 impl Session {
@@ -652,9 +701,206 @@ impl Session {
             answers: Vec::new(),
             sent_top: 0,
             clock: now_ms,
+            mission_checkpoints: None,
+            mission_veto: None,
+            mission_readmit: None,
+            mission_terminal: false,
+            mission_no_markers: VecDeque::new(),
+            seen_mission_serves: BTreeSet::new(),
         };
         s.maybe_start(now_ms);
         Ok(s)
+    }
+
+    /// A co-op campaign mission session seeded with rolling periodic
+    /// checkpoint tracking from `match_digest` (`#631` R5 / R2 P1).
+    pub fn new_mission(
+        cfg: Config,
+        info: StartInfo,
+        me: u8,
+        now_ms: u64,
+        match_digest: [u8; 32],
+    ) -> Result<Self, Field> {
+        let mut s = Self::new(cfg, info, me, now_ms)?;
+        let seed = crate::rejoin::mission_chain_seed(match_digest);
+        s.mission_checkpoints = Some(MissionCheckpoints {
+            match_digest,
+            count: 0,
+            chain: seed,
+            prefix: seed,
+            tail: VecDeque::new(),
+        });
+        Ok(s)
+    }
+
+    /// Rejoin a co-op campaign mission session, validating and restoring the
+    /// transferred [`crate::rejoin::MissionCheckpointHistory`] before any
+    /// catch-up or live ticks execute (`#631` R5 / R2 P1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rejoin_with_mission_history(
+        cfg: Config,
+        info: StartInfo,
+        me: u8,
+        catch: &Catchup,
+        history: &crate::rejoin::MissionCheckpointHistory,
+        expected_match_digest: [u8; 32],
+        save_hash: Hash,
+        now_ms: u64,
+    ) -> Result<Self, crate::rejoin::RejoinError> {
+        let params = info.params.sane();
+        history.validate(
+            params.hash_every,
+            expected_match_digest,
+            save_hash,
+            catch.ran,
+        )?;
+        let mut s = Self::rejoin(cfg, info, me, catch, now_ms)
+            .map_err(|f| crate::rejoin::RejoinError::Format(format!("invalid catch-up {f}")))?;
+        s.mission_checkpoints = Some(MissionCheckpoints {
+            match_digest: history.match_digest,
+            count: history.count,
+            chain: history.chain,
+            prefix: history.prefix,
+            tail: history.tail.iter().copied().collect(),
+        });
+        Ok(s)
+    }
+
+    /// Whether rolling mission checkpoint history tracking is active.
+    pub fn has_mission_history(&self) -> bool {
+        self.mission_checkpoints.is_some()
+    }
+
+    /// Current `(checkpoint_count, chain_digest)` for a mission session.
+    pub fn mission_chain(&self) -> Option<(u32, [u8; 32])> {
+        self.mission_checkpoints
+            .as_ref()
+            .map(|mc| (mc.count, mc.chain))
+    }
+
+    /// Snapshot of the rolling mission checkpoint history (with zeroed
+    /// `integrity`; bind `save_hash` via [`crate::rejoin::MissionCheckpointHistory::with_integrity`]
+    /// or [`Self::mission_checkpoint_history_for`] before wire transfer).
+    pub fn mission_checkpoint_history(&self) -> Option<crate::rejoin::MissionCheckpointHistory> {
+        let mc = self.mission_checkpoints.as_ref()?;
+        Some(crate::rejoin::MissionCheckpointHistory {
+            match_digest: mc.match_digest,
+            count: mc.count,
+            chain: mc.chain,
+            prefix: mc.prefix,
+            tail: mc.tail.iter().copied().collect(),
+            integrity: [0; 32],
+        })
+    }
+
+    /// Snapshot of the rolling mission checkpoint history bound to
+    /// `(save_hash, self.ran)` via its integrity digest.
+    pub fn mission_checkpoint_history_for(
+        &self,
+        save_hash: Hash,
+    ) -> Option<crate::rejoin::MissionCheckpointHistory> {
+        self.mission_checkpoint_history()
+            .map(|h| h.with_integrity(save_hash, self.ran))
+    }
+
+    /// Sticky mission veto latched directly inside `Session` on desync,
+    /// conflicting frames, or remote desync evidence (`#631` R2 P1).
+    pub fn mission_veto(&self) -> Option<&str> {
+        self.mission_veto.as_deref()
+    }
+
+    /// Latch a sticky mission veto reason if none is recorded yet.
+    pub fn latch_mission_veto(&mut self, reason: impl Into<String>) {
+        if self.mission_veto.is_none() {
+            self.mission_veto = Some(reason.into());
+        }
+    }
+
+    /// Deliver an ordered [`crate::lobby::FromRelay::MissionReadmitAsk`] from
+    /// Hub to this donor session (`#631` R4 P1).
+    ///
+    /// Checks `next_frame` immediately against `surrender_at` and terminal
+    /// state: if `next_frame >= surrender_at` or already terminal, cancels
+    /// irreversibly and queues a [`MissionNoMarkerReply`] without ever
+    /// creating a late marker.
+    pub fn set_mission_readmit_ask(
+        &mut self,
+        instance: [u8; 16],
+        slot: u8,
+        serve: u32,
+        surrender_at: u32,
+    ) {
+        let Some(r) = self.remotes.get(&slot) else {
+            self.bad(format!(
+                "a mission readmission ask for slot {slot}, not another person's slot"
+            ));
+            return;
+        };
+        if r.live() || r.life.surrendered {
+            return;
+        }
+        if !self.seen_mission_serves.insert(serve) {
+            return;
+        }
+        if self.mission_readmit.is_some() {
+            return;
+        }
+        if self.next_frame >= surrender_at {
+            self.mission_no_markers.push_back(MissionNoMarkerReply {
+                instance,
+                slot,
+                serve,
+                kind: crate::lobby::wire::NoMarkerKind::Horizon,
+                frame: self.next_frame,
+            });
+            return;
+        }
+        if self.mission_terminal {
+            self.mission_no_markers.push_back(MissionNoMarkerReply {
+                instance,
+                slot,
+                serve,
+                kind: crate::lobby::wire::NoMarkerKind::Terminal,
+                frame: self.next_frame,
+            });
+            return;
+        }
+        self.mission_readmit = Some(MissionReadmitAsk {
+            instance,
+            slot,
+            serve,
+            surrender_at,
+        });
+    }
+
+    /// Mark this donor session as having reached its final terminal outcome
+    /// (`#631` R4 P1).
+    ///
+    /// Any pending mission readmission ask that did not already emit a marker
+    /// into a frame (including unflushed frames) is cancelled irreversibly and
+    /// queued as a [`MissionNoMarkerReply`]. Already-emitted legitimate
+    /// markers remain queued and continue flushing via [`Session::poll`].
+    pub fn mark_mission_terminal(&mut self) {
+        self.mission_terminal = true;
+        if let Some(ask) = self.mission_readmit.take() {
+            let kind = if self.next_frame >= ask.surrender_at {
+                crate::lobby::wire::NoMarkerKind::Horizon
+            } else {
+                crate::lobby::wire::NoMarkerKind::Terminal
+            };
+            self.mission_no_markers.push_back(MissionNoMarkerReply {
+                instance: ask.instance,
+                slot: ask.slot,
+                serve: ask.serve,
+                kind,
+                frame: self.next_frame,
+            });
+        }
+    }
+
+    /// Drain queued reliable `ToRelay::MissionNoMarker` replies, oldest first.
+    pub fn take_mission_no_markers(&mut self) -> Vec<MissionNoMarkerReply> {
+        self.mission_no_markers.drain(..).collect()
     }
 
     /// The session of a rejoining peer of slot `me` (N5), from what a live
@@ -942,6 +1188,7 @@ impl Session {
     pub fn set_report(&mut self, tick: u32, digest: Hash) {
         self.report = Some(Report { tick, digest });
         self.dirty = true;
+        self.latch_mission_veto(format!("local desync report at tick {tick}"));
     }
 
     /// Changes the caller's paced tick period, after a speed order was
@@ -1181,6 +1428,12 @@ impl Session {
 
     /// Reports frames whose two copies differed, each once.
     fn conflicts(&mut self, slot: u8, frames: Vec<u32>) {
+        if !frames.is_empty() {
+            let first = frames[0];
+            self.latch_mission_veto(format!(
+                "conflicting frames from slot {slot} at frame {first}"
+            ));
+        }
         let Some(r) = self.remotes.get_mut(&slot) else {
             return;
         };
@@ -1205,6 +1458,9 @@ impl Session {
         };
         if !on {
             r.served = false;
+            if self.mission_readmit.is_some_and(|a| a.slot == slot) {
+                self.mission_readmit = None;
+            }
             return;
         }
         if r.live() || r.life.surrendered {
@@ -1423,6 +1679,10 @@ impl Session {
                 tick: rep.tick,
                 digest: rep.digest,
             });
+            self.latch_mission_veto(format!(
+                "remote desync report from slot {from} at tick {}",
+                rep.tick
+            ));
         }
         self.conflicts(from, conflicts);
         self.compare(from);
@@ -1451,14 +1711,20 @@ impl Session {
                     r.agreed = c + 1;
                 }
             } else {
+                let tick = (c + 1) * k - 1;
                 self.events.push_back(Event::Desync {
-                    tick: (c + 1) * k - 1,
+                    tick,
                     mine: SlotHash {
                         slot: me,
                         hash: mine,
                     },
                     theirs: SlotHash { slot, hash: theirs },
                 });
+                if self.mission_veto.is_none() {
+                    self.mission_veto = Some(format!(
+                        "state hash mismatch with slot {slot} at tick {tick}"
+                    ));
+                }
             }
         }
     }
@@ -1525,13 +1791,18 @@ impl Session {
         self.answers.retain(|&(s, _)| s != slot);
         self.events.push_back(Event::Dropped { slot, kept: until });
         if ran > until {
-            self.bad(format!(
+            let reason = format!(
                 "slot {slot} dropped after frame {until}, but tick {} already ran with its frames",
                 ran - 1
-            ));
+            );
+            self.latch_mission_veto(reason.clone());
+            self.bad(reason);
         }
         if self.pending_resume == Some(slot) {
             self.pending_resume = None;
+        }
+        if self.mission_readmit.is_some_and(|a| a.slot == slot) {
+            self.mission_readmit = None;
         }
         let now = self.clock;
         self.maybe_start(now);
@@ -1609,6 +1880,9 @@ impl Session {
             r.last_heard = Some(now_ms);
             r.silent = false;
             r.served = false;
+        }
+        if self.mission_readmit.is_some_and(|a| a.slot == slot) {
+            self.mission_readmit = None;
         }
         self.events.push_back(Event::Resumed { slot, from });
         if let Some(kept) = again {
@@ -1736,6 +2010,9 @@ impl Session {
             if self.pending_resume == Some(s) {
                 self.pending_resume = None;
             }
+            if self.mission_readmit.is_some_and(|a| a.slot == s) {
+                self.mission_readmit = None;
+            }
             self.events.push_back(Event::Surrendered { slot: s, tick });
         }
         for s in resumes {
@@ -1765,6 +2042,23 @@ impl Session {
             };
             self.my_hashes.insert(self.hashes_made, h);
             self.hashes_made += 1;
+            if let Some(mc) = self.mission_checkpoints.as_mut() {
+                let frame = self.ran;
+                mc.chain = crate::rejoin::fold_checkpoint(mc.chain, frame, h);
+                mc.count = mc
+                    .count
+                    .checked_add(1)
+                    .expect("mission checkpoint count fits in u32");
+                if mc.tail.len() == crate::rejoin::MAX_CHECKPOINT_TAIL {
+                    let evicted = mc.tail.pop_front().expect("full checkpoint ring");
+                    let evicted_idx = mc.count - (crate::rejoin::MAX_CHECKPOINT_TAIL as u32);
+                    let evicted_frame = evicted_idx
+                        .checked_mul(self.params.hash_every)
+                        .expect("evicted checkpoint frame fits in u32");
+                    mc.prefix = crate::rejoin::fold_checkpoint(mc.prefix, evicted_frame, evicted);
+                }
+                mc.tail.push_back(h);
+            }
             let slots: Vec<u8> = self.remotes.keys().copied().collect();
             for s in slots {
                 self.compare(s);
@@ -1797,6 +2091,30 @@ impl Session {
     /// peer makes none until it is readmitted; the first frame made after
     /// the relay asked carries its readmission marker.
     fn extend(&mut self) {
+        if let Some(ask) = self.mission_readmit {
+            if self.next_frame >= ask.surrender_at {
+                self.mission_readmit = None;
+                self.mission_no_markers.push_back(MissionNoMarkerReply {
+                    instance: ask.instance,
+                    slot: ask.slot,
+                    serve: ask.serve,
+                    kind: crate::lobby::wire::NoMarkerKind::Horizon,
+                    frame: self.next_frame,
+                });
+            } else if self.mission_terminal {
+                self.mission_readmit = None;
+                self.mission_no_markers.push_back(MissionNoMarkerReply {
+                    instance: ask.instance,
+                    slot: ask.slot,
+                    serve: ask.serve,
+                    kind: crate::lobby::wire::NoMarkerKind::Terminal,
+                    frame: self.next_frame,
+                });
+            }
+        }
+        if self.mission_terminal {
+            return;
+        }
         let target = self.ran + u32::from(self.delay);
         if self.next_frame >= target || !self.my_life.live() {
             return;
@@ -1814,12 +2132,29 @@ impl Session {
             // longer one is unreadable to every peer and the relay); the
             // rest wait, in order, for the next frames (#459).
             let n = self.queued.len().min(wire::MAX_FRAME_ORDERS);
+            let resume = if let Some(ask) = self.mission_readmit {
+                self.mission_readmit = None;
+                if self.next_frame < ask.surrender_at {
+                    Some(ask.slot)
+                } else {
+                    self.mission_no_markers.push_back(MissionNoMarkerReply {
+                        instance: ask.instance,
+                        slot: ask.slot,
+                        serve: ask.serve,
+                        kind: crate::lobby::wire::NoMarkerKind::Horizon,
+                        frame: self.next_frame,
+                    });
+                    None
+                }
+            } else {
+                self.pending_resume.take()
+            };
             self.mine.insert(
                 self.next_frame,
                 OwnFrame::new(Frame {
                     delay: proposal,
                     orders: self.queued.drain(..n).collect(),
-                    resume: self.pending_resume.take(),
+                    resume,
                 }),
             );
             self.next_frame += 1;

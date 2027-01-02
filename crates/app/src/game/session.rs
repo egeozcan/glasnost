@@ -501,6 +501,9 @@ pub struct Session {
     upgrade_press: Option<UpgradeAction>,
     actions: mod_actions::Actions,
     mod_hud: mod_hud::ModHud,
+    /// Verified campaign mission localization table for HUD projection (`#631`).
+    /// Purely presentation-only; updated cleanly on in-game locale changes.
+    mission_hud: Option<glasnost_ui::mod_hud::MissionHudLookup>,
     /// The keyboard focus on the options menu.
     pause_focus: Focus<PauseHit>,
     /// The keyboard's placement or aiming cell, while the keyboard aims.
@@ -874,9 +877,33 @@ pub enum SessionEvent {
 /// Where the match's selected map came from (used for recording & biome resolution).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MapOrigin {
-    Installed { row: usize },
-    Packaged { index: usize },
+    Installed {
+        row: usize,
+    },
+    Packaged {
+        index: usize,
+    },
+    /// Packaged mission map resolved directly from its owning campaign ZIP
+    /// (`ModSet::packages[owner_index].maps[map_index]`) without consulting
+    /// merged `ModSet::maps` or installed maps (`#631`).
+    MissionPackaged {
+        owner_index: usize,
+        map_index: usize,
+    },
     Generated,
+}
+
+/// Verified deterministic campaign mission launch inputs for
+/// [`Session::start_mission_with_content`] (`#631`).
+pub(crate) struct MissionLaunch<'a> {
+    pub opening: &'a glasnost_sim::mission::MissionOpening,
+    pub key: glasnost_sim::mission::MissionKey,
+    pub meta: &'a glasnost_sim::mission::MissionRuntimeMeta,
+    pub programs: &'a crate::game::mod_package::LaunchPrograms,
+    pub mod_options: glasnost_sim::mod_options::ModOptions,
+    pub default_ai: Option<&'a glasnost_ai::lua::Program>,
+    pub named_ais: &'a [glasnost_ai::lua::Program],
+    pub hud_lookup: Option<glasnost_ui::mod_hud::MissionHudLookup>,
 }
 /// The exact map selected at setup, including a room's verified layouts.
 pub enum MapSource {
@@ -994,6 +1021,91 @@ impl Session {
         layers: Layers,
         content: crate::game::mod_package::Content<'_>,
     ) -> Result<Self, String> {
+        Self::start_with_content_inner(
+            vfs,
+            file,
+            make,
+            local,
+            cursor,
+            palettes,
+            colour_blind,
+            xbrz_upscale,
+            watch,
+            layers,
+            content,
+            None,
+        )
+        .await
+    }
+
+    /// Start a deterministic scripted campaign mission session (`#631`).
+    ///
+    /// Loads the mission world via [`load::load_mission_with_content`], binds
+    /// the sole mission controller and verified options/AIs via
+    /// [`Game::from_mission_start`], attaches [`Play::script_sources`] and
+    /// [`glasnost_ui::mod_hud::MissionHudLookup`], and refreshes capture after
+    /// the full mission opening is in place.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn start_mission_with_content(
+        vfs: &mut Vfs,
+        file: MapSource,
+        make: live::MakeSetup<'_>,
+        local: Option<HouseId>,
+        cursor: &CursorPaletteKeep,
+        palettes: Option<glasnost_render::palette::PaletteState>,
+        colour_blind: bool,
+        xbrz_upscale: bool,
+        watch: bool,
+        layers: Layers,
+        content: crate::game::mod_package::Content<'_>,
+        mission: MissionLaunch<'_>,
+    ) -> Result<Self, String> {
+        let resolved = mission
+            .programs
+            .mission
+            .as_ref()
+            .ok_or_else(|| "mission launch requires mission-bound LaunchPrograms".to_owned())?;
+        if resolved.key != mission.key || mission.meta.key != mission.key {
+            return Err("mission launch key disagrees with runtime metadata or programs".into());
+        }
+        let [controller] = mission.programs.scripts.as_slice() else {
+            return Err("mission launch requires exactly one mission-bound controller".into());
+        };
+        if controller.mission_meta() != Some(mission.meta) {
+            return Err("mission controller metadata disagrees with launch metadata".into());
+        }
+        Self::start_with_content_inner(
+            vfs,
+            file,
+            make,
+            local,
+            cursor,
+            palettes,
+            colour_blind,
+            xbrz_upscale,
+            watch,
+            layers,
+            content,
+            Some((&mission, controller)),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_with_content_inner(
+        vfs: &mut Vfs,
+        file: MapSource,
+        make: live::MakeSetup<'_>,
+        local: Option<HouseId>,
+        cursor: &CursorPaletteKeep,
+        palettes: Option<glasnost_render::palette::PaletteState>,
+        colour_blind: bool,
+        xbrz_upscale: bool,
+        watch: bool,
+        layers: Layers,
+        content: crate::game::mod_package::Content<'_>,
+        mission: Option<(&MissionLaunch<'_>, &glasnost_ai::gameplay::Program)>,
+    ) -> Result<Self, String> {
         let presentation_strings = content.presentation.and_then(|p| p.strings.clone());
         let presentation_audio = content.presentation.and_then(|p| p.audio.clone());
         let presentation_art_summary = content.presentation.and_then(|p| p.art_summary.clone());
@@ -1011,21 +1123,40 @@ impl Session {
             }),
             ..Options::default()
         };
-        let mut loaded = Box::new(
-            Box::pin(load::load_with_content(
-                vfs,
-                bytes,
-                map_id.clone(),
-                &options,
-                true,
-                glasnost_render::voxel::VoxelCanvas::new(),
-                palettes,
-                Some(make),
-                layers,
-                content,
-            ))
-            .await,
-        );
+        let mut loaded = Box::new(match mission {
+            Some((launch, controller)) => {
+                Box::pin(load::load_mission_with_content(
+                    vfs,
+                    bytes,
+                    map_id.clone(),
+                    &options,
+                    true,
+                    glasnost_render::voxel::VoxelCanvas::new(),
+                    palettes,
+                    make,
+                    layers,
+                    content,
+                    launch.opening,
+                    controller.override_victory(),
+                ))
+                .await
+            }
+            None => {
+                Box::pin(load::load_with_content(
+                    vfs,
+                    bytes,
+                    map_id.clone(),
+                    &options,
+                    true,
+                    glasnost_render::voxel::VoxelCanvas::new(),
+                    palettes,
+                    Some(make),
+                    layers,
+                    content,
+                ))
+                .await
+            }
+        });
         // spec: S-0111 claim 19a (one cursor palette for the cursor images, the wrench and the bomb icon: the session's kept copy with quirks.art_cache_never_invalidated on, this game's read with it off)
         let palette = cursor.for_game(vfs).await;
         loaded.assets.set(CURSOR_PALETTE, palette.clone());
@@ -1036,13 +1167,14 @@ impl Session {
         let hd_base_icons = read_hd_base_icons(vfs, &loaded).await;
         let cursor_art = read_cursor(vfs, palette.as_deref()).await.map(Box::new);
         let status_font = status_font::read(vfs).await;
-        let mut s = Self::assemble(
+        let mut s = Self::assemble_inner(
             *loaded,
             map_id,
             (icons, alt_icons, cursor_art),
             status_font,
             local,
             watch,
+            mission,
         )?;
         s.presentation_strings = presentation_strings;
         s.presentation_audio = presentation_audio;
@@ -1052,6 +1184,11 @@ impl Session {
         }
         s.hd_base_icons = hd_base_icons;
         s.play.capture.layers = layers;
+        if let Some((launch, _)) = mission {
+            s.play.script_sources = launch.programs.script_sources.clone();
+            s.mission_hud = launch.hud_lookup.clone();
+            s.play.capture.refresh_start(&s.play.game);
+        }
         // spec: S-0411 claim 19 (the button images resolved with the local player's side group mounted, S-0005 claims 13 and 13a)
         if let Some(side) = s.local_side(watch) {
             let theater = glasnost_convert::map::to_vfs_theater(s.loaded.map.theater);
@@ -1060,6 +1197,24 @@ impl Session {
         s.command_lists = sidebar_art::command_lists(vfs).await;
         s.set_sidebar_art(sidebar_art::read(vfs).await);
         Ok(s)
+    }
+
+    /// Replace or clear the verified campaign mission HUD localization table
+    /// (for example when changing campaign language in-game). Presentation-only:
+    /// never mutates simulation state or hashes (`#631`).
+    pub fn set_mission_hud_lookup(
+        &mut self,
+        lookup: Option<glasnost_ui::mod_hud::MissionHudLookup>,
+    ) {
+        if self.mission_hud != lookup {
+            self.mission_hud = lookup;
+            self.mod_hud.changed();
+        }
+    }
+
+    /// Current verified campaign mission HUD localization table, if any (`#631`).
+    pub fn mission_hud_lookup(&self) -> Option<&glasnost_ui::mod_hud::MissionHudLookup> {
+        self.mission_hud.as_ref()
     }
 
     /// The side index whose group the game mounts for the local player
@@ -1113,12 +1268,24 @@ impl Session {
 
     /// The game of a loaded map with its art.
     fn assemble(
+        loaded: Loaded,
+        map_id: String,
+        art: Art,
+        status_font: Result<status_font::StatusFont, String>,
+        local: Option<HouseId>,
+        watch: bool,
+    ) -> Result<Self, String> {
+        Self::assemble_inner(loaded, map_id, art, status_font, local, watch, None)
+    }
+
+    fn assemble_inner(
         mut loaded: Loaded,
         map_id: String,
         art: Art,
         status_font: Result<status_font::StatusFont, String>,
         local: Option<HouseId>,
         watch: bool,
+        mission: Option<(&MissionLaunch<'_>, &glasnost_ai::gameplay::Program)>,
     ) -> Result<Self, String> {
         let (icons, alt_icons, cursor_art) = art;
         // spec: S-0103 claim 13 (the dedicated icon palette file, claim 1's conversion)
@@ -1158,7 +1325,21 @@ impl Session {
         // all its draws (S-0009, S-0202). Hand that start to the AI once.
         let empty = placeholder(&live.world);
         let world = std::mem::replace(&mut live.world, empty);
-        let game = Game::from_start(world, &loaded.map, &map_id, setup.clone());
+        let game = match mission {
+            Some((launch, controller)) => Game::from_mission_start(
+                world,
+                &loaded.map,
+                &map_id,
+                setup.clone(),
+                launch.key.clone(),
+                launch.mod_options.clone(),
+                launch.default_ai,
+                launch.named_ais,
+                controller,
+            )
+            .map_err(|e| e.to_string())?,
+            None => Game::from_start(world, &loaded.map, &map_id, setup.clone()),
+        };
         // The same choice the loader made for the walls' colour (#94).
         let local = live::local_of(
             &setup,
@@ -1334,6 +1515,7 @@ impl Session {
             upgrade_press: None,
             actions: Default::default(),
             mod_hud: Default::default(),
+            mission_hud: None,
             pause_focus: Focus::new(),
             aim: None,
             compact: hud::CompactHud::default(),
@@ -1600,6 +1782,7 @@ impl Session {
     pub fn replace_game(&mut self, game: Game) {
         self.reset_actions();
         let old = self.play.game.replace(game);
+        self.suppress_transmission_backfill();
         // The radar saw every tick of the game replaced.
         let whole = self.radar_seen == Some(glasnost_sim::tick::ticks_run(&old.world));
         let arrivals = self.radar.as_ref().map(|r| r.arrivals().clone());
@@ -1655,6 +1838,7 @@ impl Session {
     pub fn catch_up(&mut self) {
         // The pathing report's ring starts again from the game as it is,
         // with the game's layers (M8 step C7).
+        self.suppress_transmission_backfill();
         self.play.capture.restart(&self.play.game, true);
         self.refresh_world();
     }
@@ -1668,6 +1852,7 @@ impl Session {
     ) {
         self.reset_actions();
         self.play.game.replace(game);
+        self.suppress_transmission_backfill();
         self.play.capture.index = index;
         self.play.capture.restart(&self.play.game, true);
         self.speed = speed;
@@ -1700,6 +1885,7 @@ impl Session {
     /// No local army and no outgoing lockstep queue belong to this client.
     pub(super) fn watch_replay(&mut self) {
         self.reset_actions();
+        self.suppress_transmission_backfill();
         self.play.local = None;
         self.play.replaying = true;
         self.play.outbox = None;
@@ -1718,6 +1904,7 @@ impl Session {
         self.clear_inspection();
         self.reset_mod_hud();
         self.play.game.replace(game);
+        self.suppress_transmission_backfill();
         self.play.failed = None;
         self.play.effects.clear();
         self.play.cues.clear();

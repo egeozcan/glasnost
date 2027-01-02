@@ -21,7 +21,10 @@ use std::sync::Arc;
 use glasnost_map::Map;
 use glasnost_map::terrain::TileCatalogue;
 use glasnost_sim::econ::victory;
-use glasnost_sim::load::{LoadError, new_game};
+use glasnost_sim::load::{LoadError, new_game, new_mission_game};
+use glasnost_sim::mission::{
+    MissionKey, MissionOpening, MissionRuntimeMeta, MissionSurrenderTracker,
+};
 use glasnost_sim::mod_options::ModOptions;
 use glasnost_sim::orders::{self, Order};
 use glasnost_sim::probe::{Phase, Probe};
@@ -69,8 +72,37 @@ const SCRIPTED_FORMAT: u32 = GAME_FORMAT_VERSION | (1 << 31);
 const SCRIPTED_EXT_FORMAT: u32 = SCRIPTED_FORMAT | (1 << 30);
 // nocite: design: #629, independent of both script bits and the inner World
 const OPTIONS_BIT: u32 = 1 << 28;
+// nocite: design #631 bit 27 requires Replay::mission and sole mission-bound controller
+const MISSION_BIT: u32 = 1 << 27;
 // nocite: design: #629, before the gameplay tag, even for an options-only mod
 const OPTIONS_TAG: &str = ":mod-options-v1:";
+/// Mission identity tag placed between mod options and gameplay tags in `Replay::rules_hash` (`#631`).
+// nocite: design #631 mission replay identity tag
+pub const MISSION_TAG: &str = ":mission-v1:";
+
+// nocite: design #631 private compact mission checkpoint envelope magic (rejected by full-save readers)
+const MISSION_CHECKPOINT_MAGIC: [u8; 4] = *b"GMCP";
+// nocite: design #631 compact mission checkpoint format version
+const MISSION_CHECKPOINT_VERSION: u8 = 1;
+// nocite: design #631 fixed compact checkpoint header (4 magic + 1 ver + 8 prefix + 32 hash + 4 len)
+const MISSION_CHECKPOINT_HEADER_LEN: usize = 49;
+// nocite: design #631 bounded compact mission checkpoint body size
+const MAX_MISSION_CHECKPOINT_BODY_BYTES: usize = 64 * 1024 * 1024;
+// nocite: design #631 bounded journal prefix count in compact mission checkpoints
+const MAX_MISSION_CHECKPOINT_PREFIX: u64 = 16_000_000;
+
+/// Canonical mission outcome classification (`#631`), shared across live UI,
+/// co-op terminal agreement, and headless replay/path tools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissionOutcome {
+    /// Every original human won, none was defeated or surrendered, no AI won,
+    /// and the mission controller did not fault.
+    Success,
+    /// Match finished with no winners (draw, controller fault, or all lost).
+    Draw,
+    /// Match finished without meeting the mission success predicate.
+    Failure,
+}
 
 /// Bytes reserved beyond the world's save for the rest of a game save: a
 /// first guess at the brains and the replay, not a limit.
@@ -91,6 +123,9 @@ pub struct Game {
     options_locked: bool,
     /// Only for a selected gameplay mod. Kept apart from AI seats.
     gameplay: Option<Box<Scripts>>,
+    /// Derived mission human-surrender mask and ordered digest (`#631`).
+    /// Never serialized into `World` or `SavedGame`; rebuilt from verified prefix.
+    mission_surrender: Option<MissionSurrenderTracker>,
 }
 
 /// The saved form of the AI's part.
@@ -106,6 +141,11 @@ impl<'a> SavedGame<'a> {
     /// Check both headers before interpreting the tail as script state.
     /// Borrow the world so tools inspecting a save don't copy it.
     fn decode(bytes: &'a [u8]) -> Result<(Self, &'a [u8]), SaveError> {
+        if bytes.starts_with(&MISSION_CHECKPOINT_MAGIC) {
+            return Err(SaveError::Format(
+                "compact mission checkpoint cannot be loaded as a full save".into(),
+            ));
+        }
         let (mut saved, tail): (Self, _) =
             postcard::take_from_bytes(bytes).map_err(|e| SaveError::Format(e.to_string()))?;
         if (saved.version & OPTIONS_BIT == 0) != saved.replay.mod_options.is_empty() {
@@ -113,7 +153,19 @@ impl<'a> SavedGame<'a> {
                 "game and replay mod option markers disagree".into(),
             ));
         }
-        saved.version &= !OPTIONS_BIT;
+        if (saved.version & MISSION_BIT == 0) != saved.replay.mission.is_none() {
+            return Err(SaveError::Format(
+                "game and replay mission markers disagree".into(),
+            ));
+        }
+        saved.version &= !(OPTIONS_BIT | MISSION_BIT);
+        if saved.replay.mission.is_some()
+            && !matches!(saved.version, SCRIPTED_FORMAT | SCRIPTED_EXT_FORMAT)
+        {
+            return Err(SaveError::Format(
+                "mission save requires scripted controller state".into(),
+            ));
+        }
         match saved.version {
             GAME_FORMAT_VERSION if tail.is_empty() => {}
             SCRIPTED_FORMAT | SCRIPTED_EXT_FORMAT if !tail.is_empty() => {}
@@ -126,6 +178,36 @@ impl<'a> SavedGame<'a> {
         }
         Ok((saved, tail))
     }
+}
+
+/// Private body encoding inside a compact mission checkpoint (`GMCP`).
+/// Contains no standalone `SavedGame` header and no journal `orders` vector.
+#[derive(Serialize)]
+struct MissionCheckpointBodyRef<'a> {
+    world: Bytes<'a>,
+    seats: &'a [Seat],
+    replay_version: u32,
+    rules_hash: &'a str,
+    map: &'a str,
+    setup: &'a GameSetup,
+    ticks: i32,
+    mod_options: &'a ModOptions,
+    mission: &'a MissionKey,
+    has_ext: bool,
+}
+
+#[derive(Deserialize)]
+struct MissionCheckpointBody<'a> {
+    world: &'a [u8],
+    seats: Vec<Seat>,
+    replay_version: u32,
+    rules_hash: String,
+    map: String,
+    setup: GameSetup,
+    ticks: i32,
+    mod_options: ModOptions,
+    mission: MissionKey,
+    has_ext: bool,
 }
 
 /// [`SavedGame`] written from borrows: the same fields in the same order,
@@ -226,9 +308,254 @@ impl Game {
             replay,
             options_locked: false,
             gameplay: None,
+            mission_surrender: None,
         };
         game.refresh_replay_identity();
         game
+    }
+
+    /// Construct and launch a deterministic campaign mission from rules, map,
+    /// validated [`MissionOpening`], [`MissionKey`], canonical [`ModOptions`],
+    /// AI strategies, and the sole mission-bound controller (`#631`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_mission(
+        rules: Arc<SimRules>,
+        map: &Map,
+        map_name: &str,
+        catalogue: Arc<TileCatalogue>,
+        setup: GameSetup,
+        key: MissionKey,
+        opening: &MissionOpening,
+        mod_options: ModOptions,
+        default_ai: Option<&Program>,
+        named_ais: &[Program],
+        controller: &gameplay::Program,
+    ) -> Result<Self, SaveError> {
+        let world = new_mission_game(
+            rules,
+            map,
+            catalogue,
+            &setup,
+            opening,
+            controller.override_victory(),
+        )
+        .map_err(SaveError::Load)?;
+        Self::from_mission_start(
+            world,
+            map,
+            map_name,
+            setup,
+            key,
+            mod_options,
+            default_ai,
+            named_ais,
+            controller,
+        )
+    }
+
+    /// One-shot verified mission opening attaching seats, options, named AI,
+    /// and the sole matching mission controller to a fresh world returned by
+    /// [`new_mission_game`] (`#631`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_mission_start(
+        mut world: World,
+        map: &Map,
+        map_name: &str,
+        setup: GameSetup,
+        key: MissionKey,
+        mod_options: ModOptions,
+        default_ai: Option<&Program>,
+        named_ais: &[Program],
+        controller: &gameplay::Program,
+    ) -> Result<Self, SaveError> {
+        key.validate().map_err(SaveError::Format)?;
+        let Some(meta) = controller.mission_meta() else {
+            return Err(SaveError::Format(
+                "mission launch requires a mission-bound gameplay controller".into(),
+            ));
+        };
+        if meta.key != key {
+            return Err(SaveError::Format(
+                "mission controller key disagrees with launch mission key".into(),
+            ));
+        }
+        if tick::ticks_run(&world) != 0 {
+            return Err(SaveError::Format(
+                "mission launch requires a fresh tick-zero world".into(),
+            ));
+        }
+        if !world.object_cap_active() {
+            return Err(SaveError::Format(
+                "mission launch world is missing opening object cap".into(),
+            ));
+        }
+        Self::validate_mission_roster(&world, &setup, meta)?;
+        for (h, choice) in active_ai_seats(&world, &setup) {
+            if crate::scripts::known(choice) != choice {
+                return Err(SaveError::Format(format!(
+                    "unknown AI script id {} on mission house {}",
+                    choice.script, h.0
+                )));
+            }
+        }
+        world.v2_id_reserve = false;
+        let seats = active_ai_seats(&world, &setup)
+            .map(|(h, choice)| Seat::start(choice, &world, map, h))
+            .collect();
+        let mut replay = Replay::new(world.rules(), map_name, setup);
+        replay.mod_options = mod_options;
+        replay.mission = Some(key.clone());
+        let tracker = MissionSurrenderTracker::new(&key);
+        let mut game = Self {
+            world,
+            seats,
+            replay,
+            options_locked: true,
+            gameplay: None,
+            mission_surrender: Some(tracker),
+        };
+        let network = game.replay.setup.skirmish.network;
+        game.check_regular(network)?;
+        game.apply_strategies(default_ai, named_ais)?;
+        game.bind_gameplay_scripts(std::slice::from_ref(controller))?;
+        game.refresh_replay_identity();
+        if !game.inputs_match() {
+            return Err(SaveError::Format(
+                "mission opening inputs do not match".into(),
+            ));
+        }
+        Ok(game)
+    }
+
+    fn validate_mission_roster(
+        world: &World,
+        setup: &GameSetup,
+        meta: &MissionRuntimeMeta,
+    ) -> Result<(), SaveError> {
+        let total = meta.houses.len();
+        let humans = usize::from(meta.human_count);
+        if setup.bases
+            || setup.unit_count != 0
+            || setup.sandbox
+            || setup.dummy
+            || setup.skirmish.mode != glasnost_sim::deathmatch::Mode::Standard
+        {
+            return Err(SaveError::Format(
+                "mission setup violates fixed campaign mode constraints".into(),
+            ));
+        }
+        if setup.houses.len() < total || world.houses.len() != setup.houses.len() {
+            return Err(SaveError::Format(
+                "mission setup house count disagrees with runtime metadata".into(),
+            ));
+        }
+        for i in 0..total {
+            let sh = &setup.houses[i];
+            let wh = &world.houses[i];
+            let want_ai = i >= humans;
+            if sh.role != HouseRole::Player
+                || !sh.human
+                || sh.ai != want_ai
+                || wh.role != HouseRole::Player
+                || wh.removed
+                || wh.econ.setup.observer
+                || wh.econ.setup.ai != want_ai
+                || wh.econ.setup.person_played == want_ai
+            {
+                return Err(SaveError::Format(format!(
+                    "mission player house #{i} disagrees with mission metadata"
+                )));
+            }
+        }
+        for i in total..setup.houses.len() {
+            if setup.houses[i].role == HouseRole::Player
+                || world.houses[i].role == HouseRole::Player
+            {
+                return Err(SaveError::Format(format!(
+                    "unexpected extra player house at index {i} in mission game"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Authoritative mission identity when this game is a campaign mission (`#631`).
+    pub fn mission_key(&self) -> Option<&MissionKey> {
+        self.replay.mission.as_ref()
+    }
+
+    /// Bound mission runtime metadata when this game is a campaign mission (`#631`).
+    pub fn mission_meta(&self) -> Option<&MissionRuntimeMeta> {
+        self.gameplay.as_deref().and_then(Scripts::mission_meta)
+    }
+
+    /// Derived human-surrender eligibility mask for a mission game (`#631`).
+    pub fn mission_surrender_mask(&self) -> Option<u8> {
+        self.mission_surrender
+            .as_ref()
+            .map(MissionSurrenderTracker::mask)
+    }
+
+    /// Derived ordered human-surrender SHA-256 history digest for a mission game (`#631`).
+    // nocite: design #631 SHA-256 digest width
+    pub fn mission_surrender_digest(&self) -> Option<[u8; 32]> {
+        self.mission_surrender
+            .as_ref()
+            .map(MissionSurrenderTracker::digest)
+    }
+
+    /// Whether the mission controller has recorded a fault (`#631`).
+    pub fn mission_controller_faulted(&self) -> bool {
+        self.gameplay
+            .as_deref()
+            .is_some_and(Scripts::controller_faulted)
+    }
+
+    /// Mission completion predicate (`#631`): `Some(true)` iff the match has
+    /// finished (`outcome().is_some()`), every original human house has
+    /// `Verdict::Win`, no original human house is defeated or recorded in
+    /// `mission_surrender`, no AI house has `Verdict::Win`, and the mission
+    /// controller has not faulted. Returns `None` while unfinished or for
+    /// non-mission games.
+    pub fn mission_succeeded(&self) -> Option<bool> {
+        let _outcome = self.outcome()?;
+        let meta = self.mission_meta()?;
+        let tracker = self.mission_surrender?;
+        let total = meta.houses.len();
+        let humans = usize::from(meta.human_count);
+        let all_humans_won = (0..humans).all(|i| {
+            victory::verdict(&self.world, HouseId(i as u8)) == Some(victory::Verdict::Win)
+        });
+        let any_human_defeated =
+            (0..humans).any(|i| victory::defeated(&self.world, HouseId(i as u8)));
+        let any_ai_won = (humans..total).any(|i| {
+            victory::verdict(&self.world, HouseId(i as u8)) == Some(victory::Verdict::Win)
+        });
+        Some(
+            !self.mission_controller_faulted()
+                && all_humans_won
+                && !any_human_defeated
+                && !tracker.any_surrendered()
+                && !any_ai_won,
+        )
+    }
+
+    /// Canonical mission outcome classification (`Success`, `Draw`, or `Failure`)
+    /// once finished (`#631`). Returns `None` while unfinished or non-mission.
+    pub fn mission_outcome_summary(&self) -> Option<MissionOutcome> {
+        let outcome = self.outcome()?;
+        let succeeded = self.mission_succeeded()?;
+        if succeeded {
+            Some(MissionOutcome::Success)
+        } else if outcome
+            .results
+            .iter()
+            .all(|&(_, v)| v == victory::Verdict::Loss)
+        {
+            Some(MissionOutcome::Draw)
+        } else {
+            Some(MissionOutcome::Failure)
+        }
     }
 
     /// Bind the match's resolved mod values once, before installing scripts
@@ -282,7 +609,7 @@ impl Game {
         }
     }
 
-    // Keep the existing AI tag and bind mod values and programs independently.
+    // Keep the existing AI tag and bind mod values, mission identity, and programs independently.
     fn replay_identity(&self) -> String {
         let mut id = self
             .lua_ai_tag()
@@ -290,6 +617,10 @@ impl Game {
         if !self.replay.mod_options.is_empty() {
             id.push_str(OPTIONS_TAG);
             id.push_str(&hex(&self.replay.mod_options.digest()));
+        }
+        if let Some(key) = &self.replay.mission {
+            id.push_str(MISSION_TAG);
+            id.push_str(&hex(&key.digest()));
         }
         if let Some(scripts) = &self.gameplay {
             id.push_str(gameplay::REPLAY_TAG);
@@ -315,10 +646,18 @@ impl Game {
         if self.replay_identity() != self.replay.rules_hash {
             return false;
         }
-        // Gameplay programs and options apply with any opponent. The roster must
-        // agree with what Seat::start would create from the replay. Retain
+        // Gameplay programs, options, and missions apply with any opponent. The roster
+        // must agree with what Seat::start would create from the replay. Retain
         // the legacy format's check of just the Lua players otherwise.
-        let full_roster = self.gameplay.is_some() || !self.replay.mod_options.is_empty();
+        let full_roster = self.gameplay.is_some()
+            || !self.replay.mod_options.is_empty()
+            || self.replay.mission.is_some();
+        if self.replay.mission.is_some()
+            && active_ai_seats(&self.world, &self.replay.setup)
+                .any(|(_, choice)| crate::scripts::known(choice) != choice)
+        {
+            return false;
+        }
         if full_roster {
             let setup = &self.replay.setup.houses;
             // spec: S-0009 claim 28 and S-0412 claim 12. A computer slot
@@ -382,6 +721,11 @@ impl Game {
         default_program: Option<&Program>,
         named: &[Program],
     ) -> Result<(), SaveError> {
+        if self.replay.mission.is_some() {
+            return Err(SaveError::Format(
+                "mission Lua strategies are fixed at mission start".into(),
+            ));
+        }
         self.check_regular(false)?;
         if tick::ticks_run(&self.world) != 0 {
             return Err(SaveError::Format(
@@ -444,6 +788,11 @@ impl Game {
         named_ais: &[Program],
         programs: &[gameplay::Program],
     ) -> Result<(), SaveError> {
+        if self.replay.mission.is_some() {
+            return Err(SaveError::Format(
+                "mission scripts are fixed at mission start".into(),
+            ));
+        }
         self.check_regular(true)?;
         if tick::ticks_run(&self.world) != 0 || self.gameplay.is_some() {
             return Err(SaveError::Format("room scripts changed after setup".into()));
@@ -485,6 +834,11 @@ impl Game {
         &mut self,
         programs: &[gameplay::Program],
     ) -> Result<(), SaveError> {
+        if self.replay.mission.is_some() {
+            return Err(SaveError::Format(
+                "mission controller is fixed at mission start".into(),
+            ));
+        }
         self.check_regular(false)?;
         if tick::ticks_run(&self.world) != 0 {
             return Err(SaveError::Format(
@@ -498,6 +852,15 @@ impl Game {
 
     fn bind_gameplay_scripts(&mut self, programs: &[gameplay::Program]) -> Result<(), SaveError> {
         let scripts = Box::new(Scripts::new(programs)?);
+        match (&self.replay.mission, scripts.mission_meta()) {
+            (Some(key), Some(meta)) if meta.key == *key => {}
+            (None, None) => {}
+            _ => {
+                return Err(SaveError::Format(
+                    "mission controller requires matching mission game opening".into(),
+                ));
+            }
+        }
         check_action_listener(
             glasnost_sim::mod_actions::definitions(&self.world),
             scripts.subscribes_mod_action(),
@@ -616,7 +979,25 @@ impl Game {
         }
         let taken = orders::issue(&mut self.world, house, order.clone());
         if taken {
-            self.replay.record(self.world.tick, house, order);
+            let tick = self.world.tick;
+            if let (Some(tracker), Some(meta)) = (
+                &mut self.mission_surrender,
+                self.gameplay.as_deref().and_then(Scripts::mission_meta),
+            ) {
+                let order_index = self.replay.orders.len() as u64;
+                debug_assert_eq!(
+                    self.replay.orders.partition_point(|o| o.0 <= tick),
+                    self.replay.orders.len()
+                );
+                tracker.record_if_human_surrender(
+                    order_index,
+                    tick,
+                    house,
+                    &order,
+                    meta.human_count,
+                );
+            }
+            self.replay.record(tick, house, order);
         }
         taken
     }
@@ -642,6 +1023,25 @@ impl Game {
         self.step_inner(&mut (), observe);
     }
 
+    fn mission_guard_after_dispatch(&mut self) {
+        let Some(meta) = self.gameplay.as_deref().and_then(Scripts::mission_meta) else {
+            return;
+        };
+        if self.world.econ.end.committed || self.world.econ.end.finished {
+            return;
+        }
+        let faulted = self
+            .gameplay
+            .as_deref()
+            .is_some_and(Scripts::controller_faulted);
+        let all_humans_lost_under_override = self.world.override_victory()
+            && (0..meta.human_count).all(|i| !victory::contender(&self.world, HouseId(i)));
+        if faulted || all_humans_lost_under_override {
+            // nocite: design #631 deterministic draw/loss end when controller faults or all humans lose under override
+            victory::declare_outcome(&mut self.world, &[]);
+        }
+    }
+
     fn step_inner<P: Probe>(&mut self, p: &mut P, observe: impl FnOnce(&World)) {
         // design: own AI (#51): the simulation runs its final tick again when
         // stepped after it (the tick number stays), and the AI would think
@@ -654,6 +1054,7 @@ impl Game {
         if let Some(scripts) = &mut self.gameplay {
             scripts.before_tick(&mut self.world, seed, &self.replay.mod_options);
         }
+        self.mission_guard_after_dispatch();
         let on = p.on();
         // design: own AI (AP1's seam): one pass over the objects builds a
         // shared per-tick roster when the first seat thinks; the seats'
@@ -734,7 +1135,16 @@ impl Game {
             // Commands can remove or transform an ability source between ticks.
             glasnost_sim::mod_actions::maintain(&mut self.world);
         }
+        self.mission_guard_after_dispatch();
         self.replay.ticks = tick::ticks_run(&self.world);
+        if self.replay.mission.is_some()
+            && self.world.econ.end.finished
+            && let Some(outcome) = victory::outcome(&self.world)
+        {
+            let listed: Vec<HouseId> = outcome.results.iter().map(|&(h, _)| h).collect();
+            // spec: S-0414 claim 23 (idempotent terminal score finalization in house order)
+            glasnost_sim::econ::stats::finish(&mut self.world, &listed);
+        }
     }
 
     /// The game's result once it is over (S-0414).
@@ -849,8 +1259,9 @@ impl Game {
         self.hash_with(&save::state_hash(&self.world))
     }
 
-    /// The game's state hash from the world's.
-    fn hash_with(&self, world_hash: &str) -> String {
+    /// The game's raw 32-byte state hash from the world's hex hash.
+    // nocite: design #631 SHA-256 state hash digest
+    fn hash_bytes_with(&self, world_hash: &str) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(world_hash.as_bytes());
         h.update(self.ai_state_bytes());
@@ -860,6 +1271,16 @@ impl Game {
                 postcard::to_allocvec(&self.replay.mod_options).expect("mod options serialize"),
             );
         }
+        if let Some(key) = &self.replay.mission {
+            let tracker = self
+                .mission_surrender
+                .expect("mission game always tracks human surrender");
+            // nocite: design #631 mission key + derived surrender mask and history digest
+            h.update(b"\0mission-v1\0");
+            h.update(key.digest());
+            h.update([tracker.mask()]);
+            h.update(tracker.digest());
+        }
         if let Some(scripts) = &self.gameplay {
             h.update(b"\0gameplay\0");
             h.update(scripts.encode(Vec::new()));
@@ -868,20 +1289,27 @@ impl Game {
                 h.update(self.replay.setup.seed.to_le_bytes());
             }
         }
-        hex(&h.finalize())
+        h.finalize().into()
+    }
+
+    /// The game's state hash from the world's.
+    fn hash_with(&self, world_hash: &str) -> String {
+        hex(&self.hash_bytes_with(world_hash))
     }
 
     fn format_version(&self) -> u32 {
-        let version = match &self.gameplay {
+        let mut version = match &self.gameplay {
             Some(scripts) if scripts.has_ext_state() => SCRIPTED_EXT_FORMAT,
             Some(_) => SCRIPTED_FORMAT,
             None => GAME_FORMAT_VERSION,
         };
-        if self.replay.mod_options.is_empty() {
-            version
-        } else {
-            version | OPTIONS_BIT
+        if !self.replay.mod_options.is_empty() {
+            version |= OPTIONS_BIT;
         }
+        if self.replay.mission.is_some() {
+            version |= MISSION_BIT;
+        }
+        version
     }
 
     fn finish_save(&self, bytes: Vec<u8>) -> Vec<u8> {
@@ -1049,11 +1477,57 @@ impl Game {
     }
 
     /// A replay seek point. The caller retains the journal once, separately,
-    /// and records its exact length here (possibly mid-tick). The bytes have
-    /// the ordinary save layout with an empty order list. Never distribute
-    /// one as a standalone save.
+    /// and records its exact length here (possibly mid-tick).
+    ///
+    /// For ordinary games, the bytes have the ordinary save layout with an
+    /// empty order list. For mission games (`#631` R5 P2), emits a private
+    /// versioned `GMCP` envelope carrying the exact prefix count and expected
+    /// state hash with no standalone `SavedGame` header or `orders` vector;
+    /// full-save decoders reject `GMCP` even at zero orders. Never distribute
+    /// a checkpoint as a standalone save.
+    // nocite: design #631 GMCP compact mission checkpoint writer
     pub fn checkpoint(&self) -> Vec<u8> {
         let r = &self.replay;
+        if let Some(mission) = &r.mission {
+            // Serialize the world once and hash its state slice directly.
+            let head = postcard::to_allocvec(&(
+                save::format_version(&self.world),
+                self.world.rules().hash.as_str(),
+            ))
+            .expect("the save head serializes");
+            let head_len = head.len();
+            let world_bytes =
+                postcard::to_extend(&save::state(&self.world), head).expect("the world serializes");
+            let world_hash = hex(&Sha256::digest(&world_bytes[head_len..]));
+            let expected_hash = self.hash_bytes_with(&world_hash);
+            let scripts = self
+                .gameplay
+                .as_deref()
+                .expect("mission game always carries its mission controller");
+            let body_prefix = postcard::to_allocvec(&MissionCheckpointBodyRef {
+                world: Bytes(&world_bytes),
+                seats: &self.seats,
+                replay_version: r.version,
+                rules_hash: &r.rules_hash,
+                map: &r.map,
+                setup: &r.setup,
+                ticks: r.ticks,
+                mod_options: &r.mod_options,
+                mission,
+                has_ext: scripts.has_ext_state(),
+            })
+            .expect("mission checkpoint body serializes");
+            let body = scripts.encode(body_prefix);
+            let body_len = u32::try_from(body.len()).expect("mission checkpoint body fits u32");
+            let mut out = Vec::with_capacity(MISSION_CHECKPOINT_HEADER_LEN + body.len());
+            out.extend_from_slice(&MISSION_CHECKPOINT_MAGIC);
+            out.push(MISSION_CHECKPOINT_VERSION);
+            out.extend_from_slice(&(r.orders.len() as u64).to_le_bytes());
+            out.extend_from_slice(&expected_hash);
+            out.extend_from_slice(&body_len.to_le_bytes());
+            out.extend_from_slice(&body);
+            return out;
+        }
         let header = Replay {
             version: r.version,
             rules_hash: r.rules_hash.clone(),
@@ -1062,6 +1536,7 @@ impl Game {
             orders: Vec::new(),
             ticks: r.ticks,
             mod_options: r.mod_options.clone(),
+            mission: None,
         };
         self.save_with(&save::save(&self.world), &header)
     }
@@ -1215,6 +1690,24 @@ impl Game {
                 "pending orders and action game journal differ".into(),
             ));
         }
+        if self.replay.mission.is_some() {
+            if !self.replay.pending_matches(&self.world) {
+                return Err(SaveError::Format(
+                    "pending orders and mission journal differ".into(),
+                ));
+            }
+            if self.replay.orders.iter().any(|(_, h, _)| {
+                !self
+                    .world
+                    .houses
+                    .get(usize::from(h.0))
+                    .is_some_and(|house| house.role == HouseRole::Player)
+            }) {
+                return Err(SaveError::Format(
+                    "mission journal contains order for non-player house".into(),
+                ));
+            }
+        }
         Ok(self)
     }
 
@@ -1251,16 +1744,22 @@ impl Game {
 
     /// Attach exactly the recorded prefix to a compact checkpoint. Orders
     /// accepted before a save can already be pending on the restored tick.
+    // nocite: design #631 GMCP envelope decoding offsets and bounds
     pub fn restore_checkpoint(
         &self,
         bytes: &[u8],
         journal: &Replay,
         count: usize,
     ) -> Result<Self, SaveError> {
+        if self.replay.mission.is_some() {
+            return self.restore_mission_checkpoint(bytes, journal, count);
+        }
         let mut game = self.restore_before_journal(bytes)?;
         let r = &mut game.replay;
         let t = r.ticks;
         if !r.orders.is_empty()
+            || r.mission.is_some()
+            || journal.mission.is_some()
             || r.version != journal.version
             || r.setup != journal.setup
             || r.mod_options != journal.mod_options
@@ -1276,6 +1775,145 @@ impl Game {
         }
         r.orders.extend_from_slice(&journal.orders[..count]);
         game.check_pending()
+    }
+
+    // nocite: design #631 R5 P2 private GMCP checkpoint restore with prefix reattachment and hash check
+    fn restore_mission_checkpoint(
+        &self,
+        bytes: &[u8],
+        journal: &Replay,
+        count: usize,
+    ) -> Result<Self, SaveError> {
+        if self.has_unbound_named_ai() {
+            return Err(SaveError::Format(
+                "named mod AI seat has no program bound".into(),
+            ));
+        }
+        let catalogue = self
+            .world
+            .catalogue
+            .clone()
+            .ok_or_else(|| SaveError::Format("missing map catalogue".into()))?;
+        let network = self.replay.setup.skirmish.network;
+        if network {
+            self.check_regular(true)?;
+        }
+        if bytes.len() < MISSION_CHECKPOINT_HEADER_LEN || bytes[..4] != MISSION_CHECKPOINT_MAGIC {
+            return Err(SaveError::Format(
+                "invalid compact mission checkpoint header".into(),
+            ));
+        }
+        if bytes[4] != MISSION_CHECKPOINT_VERSION {
+            return Err(SaveError::Format(format!(
+                "unsupported compact mission checkpoint version {}",
+                bytes[4]
+            )));
+        }
+        let prefix_count =
+            u64::from_le_bytes(bytes[5..13].try_into().expect("fixed 8-byte prefix count"));
+        if prefix_count > MAX_MISSION_CHECKPOINT_PREFIX
+            || u64::try_from(count).ok() != Some(prefix_count)
+        {
+            return Err(SaveError::Format(
+                "compact mission checkpoint prefix count mismatch".into(),
+            ));
+        }
+        let expected_hash: [u8; 32] = bytes[13..45].try_into().expect("fixed 32-byte state hash");
+        let body_len =
+            u32::from_le_bytes(bytes[45..49].try_into().expect("fixed 4-byte body length"))
+                as usize;
+        if body_len > MAX_MISSION_CHECKPOINT_BODY_BYTES
+            || bytes.len() != MISSION_CHECKPOINT_HEADER_LEN.saturating_add(body_len)
+        {
+            return Err(SaveError::Format(
+                "compact mission checkpoint length mismatch".into(),
+            ));
+        }
+        let body = &bytes[MISSION_CHECKPOINT_HEADER_LEN..];
+        let (cp, script_tail): (MissionCheckpointBody<'_>, _) =
+            postcard::take_from_bytes(body).map_err(|e| SaveError::Format(e.to_string()))?;
+        if script_tail.is_empty() {
+            return Err(SaveError::Format(
+                "compact mission checkpoint missing controller state".into(),
+            ));
+        }
+        cp.mission.validate().map_err(SaveError::Format)?;
+
+        let t = cp.ticks;
+        if cp.replay_version != self.replay.version
+            || cp.replay_version != journal.version
+            || cp.setup != self.replay.setup
+            || cp.setup != journal.setup
+            || cp.mod_options != self.replay.mod_options
+            || cp.mod_options != journal.mod_options
+            || Some(&cp.mission) != self.replay.mission.as_ref()
+            || Some(&cp.mission) != journal.mission.as_ref()
+            || cp.map != self.replay.map
+            || cp.map != journal.map
+            || cp.rules_hash != self.replay.rules_hash
+            || cp.rules_hash != journal.rules_hash
+            || t < 0
+            || t > journal.ticks
+            || count > journal.orders.len()
+            || count > 0 && journal.orders[count - 1].0 > t
+            || journal.orders.get(count).is_some_and(|o| o.0 < t)
+            || !journal.orders[..count].is_sorted_by_key(|o| o.0)
+            || journal.orders[..count].first().is_some_and(|o| o.0 < 0)
+        {
+            return Err(SaveError::Format(
+                "compact mission checkpoint and journal differ".into(),
+            ));
+        }
+
+        let replay = Replay {
+            version: cp.replay_version,
+            rules_hash: cp.rules_hash,
+            map: cp.map,
+            setup: cp.setup,
+            orders: journal.orders[..count].to_vec(),
+            ticks: cp.ticks,
+            mod_options: cp.mod_options,
+            mission: Some(cp.mission),
+        };
+        let saved = SavedGame {
+            version: if cp.has_ext {
+                SCRIPTED_EXT_FORMAT
+            } else {
+                SCRIPTED_FORMAT
+            },
+            world: cp.world,
+            seats: cp.seats,
+            replay,
+        };
+        let scripts = self.gameplay.as_ref().map_or(&[][..], |s| s.programs());
+        let game = Self::load_selected(
+            (saved, script_tail),
+            self.world.rules_arc(),
+            catalogue,
+            LuaSupply::FromSeats(&self.seats),
+            scripts,
+            network,
+        )?;
+        let roster = |seat: &Seat| (seat.house(), seat.choice());
+        if game.replay.ticks != tick::ticks_run(&game.world)
+            || game
+                .seats
+                .iter()
+                .map(roster)
+                .ne(self.seats.iter().map(roster))
+        {
+            return Err(SaveError::Format(
+                "compact mission checkpoint inputs differ".into(),
+            ));
+        }
+        let game = game.check_pending()?;
+        let actual_hash = game.hash_bytes_with(&save::state_hash(&game.world));
+        if actual_hash != expected_hash {
+            return Err(SaveError::Format(
+                "compact mission checkpoint state hash mismatch after prefix attachment".into(),
+            ));
+        }
+        Ok(game)
     }
 
     fn restore_matching(
@@ -1303,6 +1941,7 @@ impl Game {
             || game.replay.ticks != tick::ticks_run(&game.world)
             || game.replay.setup != self.replay.setup
             || game.replay.mod_options != self.replay.mod_options
+            || game.replay.mission != self.replay.mission
             || game.replay.map != self.replay.map
             || game.replay.rules_hash != self.replay.rules_hash
             || game
@@ -1357,7 +1996,71 @@ impl Game {
                 .as_deref()
                 .is_some_and(Scripts::subscribes_mod_action),
         )?;
+        // Validate mission binding against gameplay scripts before checking world extensions.
+        let mission_meta = match (&s.replay.mission, &gameplay) {
+            (Some(key), Some(scripts)) => {
+                key.validate().map_err(SaveError::Format)?;
+                let Some(meta) = scripts.mission_meta() else {
+                    return Err(SaveError::Format(
+                        "mission save requires a mission-bound controller".into(),
+                    ));
+                };
+                if meta.key != *key {
+                    return Err(SaveError::Format(
+                        "mission save key disagrees with bound controller".into(),
+                    ));
+                }
+                Some(meta.clone())
+            }
+            (Some(_), None) => {
+                return Err(SaveError::Format(
+                    "mission save requires its mission-bound controller".into(),
+                ));
+            }
+            (None, Some(scripts)) if scripts.mission_meta().is_some() => {
+                return Err(SaveError::Format(
+                    "non-mission save cannot load with a mission-bound controller".into(),
+                ));
+            }
+            (None, _) => None,
+        };
+        if let Some(ref meta) = mission_meta {
+            Self::validate_mission_roster(&world, &s.replay.setup, meta)?;
+            if active_ai_seats(&world, &s.replay.setup)
+                .any(|(_, choice)| crate::scripts::known(choice) != choice)
+            {
+                return Err(SaveError::Format(
+                    "mission save contains unknown AI script id".into(),
+                ));
+            }
+            if world.econ.end.finished {
+                let Some(outcome) = victory::outcome(&world) else {
+                    return Err(SaveError::Format(
+                        "finished mission save lacks outcome".into(),
+                    ));
+                };
+                if outcome
+                    .results
+                    .iter()
+                    .any(|&(h, _)| glasnost_sim::econ::stats::of(&world, h).shown.is_none())
+                {
+                    return Err(SaveError::Format(
+                        "finished mission save lacks finalized scores".into(),
+                    ));
+                }
+            } else if (0..world.houses.len()).any(|i| {
+                world.houses[i].role == HouseRole::Player
+                    && glasnost_sim::econ::stats::of(&world, HouseId(i as u8))
+                        .shown
+                        .is_some()
+            }) {
+                return Err(SaveError::Format(
+                    "non-terminal mission save cannot hold finalized scores".into(),
+                ));
+            }
+        }
         // Validate the saved extension and restore the program-derived ID reservation.
+        let is_mission = mission_meta.is_some();
         match &gameplay {
             None => {
                 if world.gameplay_ext.as_ref().is_some_and(|g| !g.is_empty()) {
@@ -1385,7 +2088,7 @@ impl Game {
                 }
                 if !scripts.any_v2_could_commit(s.replay.ticks)
                     && world.gameplay_ext.as_ref().is_some_and(|g| {
-                        g.object_cap
+                        (!is_mission && g.object_cap)
                             || !g.power_offsets.is_empty()
                             || !g.tags.is_empty()
                             || !g.defeated_locked.is_empty()
@@ -1393,6 +2096,11 @@ impl Game {
                 {
                     return Err(SaveError::Format(
                         "unexpected gameplay world state before any v2 script could commit".into(),
+                    ));
+                }
+                if is_mission && !world.gameplay_ext.as_ref().is_some_and(|g| g.object_cap) {
+                    return Err(SaveError::Format(
+                        "mission save is missing opening object cap".into(),
                     ));
                 }
                 if scripts.has_hud() != world.mod_hud.is_some() {
@@ -1435,6 +2143,15 @@ impl Game {
                         }
                     }
                 }
+                if let Some(ref meta) = mission_meta {
+                    let hud_rules = meta.hud_rules();
+                    glasnost_sim::mod_hud::validate_mission_rules(&world, &hud_rules)
+                        .map_err(SaveError::Format)?;
+                } else if glasnost_sim::mod_hud::has_transmission(&world) {
+                    return Err(SaveError::Format(
+                        "unexpected mission transmission in non-mission save".into(),
+                    ));
+                }
             }
         }
         // Start and the timer phase follow the simulation's completed ticks.
@@ -1475,12 +2192,16 @@ impl Game {
                 )));
             }
         }
+        let mission_surrender = mission_meta.as_ref().map(|meta| {
+            MissionSurrenderTracker::rebuild(&meta.key, meta.human_count, &s.replay.orders)
+        });
         let mut game = Self {
             world,
             seats: s.seats,
             replay: s.replay,
             options_locked: true,
             gameplay,
+            mission_surrender,
         };
         for seat in &mut game.seats {
             seat.reset_unbound_named();
@@ -1614,6 +2335,7 @@ impl Game {
             .rules_hash
             .rsplit_once(gameplay::REPLAY_TAG)
             .map_or(replay.rules_hash.as_str(), |(id, _)| id);
+        let base = base.rsplit_once(MISSION_TAG).map_or(base, |(id, _)| id);
         let base = base.rsplit_once(OPTIONS_TAG).map_or(base, |(id, _)| id);
         let base_matches = replay.rules_hash == rules.hash
             || base == rules.hash
@@ -1628,6 +2350,11 @@ impl Game {
                 saved: replay.rules_hash.clone(),
                 given: rules.hash.clone(),
             });
+        }
+        if replay.mission.is_some() {
+            return Err(SaveError::Format(
+                "mission replay requires Game::run_mission_replay with verified opening".into(),
+            ));
         }
         let mut g = Self::new(rules, map, &replay.map, catalogue, replay.setup.clone())
             .map_err(SaveError::Load)?;
@@ -1671,6 +2398,161 @@ impl Game {
             && g.world.tick == replay.ticks
         {
             g.issue_recorded(replay);
+        }
+        Ok(g)
+    }
+
+    /// Strictly replay a campaign mission from its verified opening, key,
+    /// AI strategies, and mission-bound controller (`#631` R2).
+    ///
+    /// Rejects skipped, refused, or extra orders, early terminal outcomes,
+    /// non-advancing ticks, and any mismatch against the recorded journal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_mission_replay(
+        replay: &Replay,
+        rules: Arc<SimRules>,
+        map: &Map,
+        catalogue: Arc<TileCatalogue>,
+        key: MissionKey,
+        opening: &MissionOpening,
+        default_ai: Option<&Program>,
+        named_ais: &[Program],
+        controller: &gameplay::Program,
+        mut each: impl FnMut(&Game),
+    ) -> Result<Self, SaveError> {
+        if replay.version != save::FORMAT_VERSION {
+            return Err(SaveError::Format(format!(
+                "replay format version {}",
+                replay.version
+            )));
+        }
+        let base = replay
+            .rules_hash
+            .rsplit_once(gameplay::REPLAY_TAG)
+            .map_or(replay.rules_hash.as_str(), |(id, _)| id);
+        let base = base.rsplit_once(MISSION_TAG).map_or(base, |(id, _)| id);
+        let base = base.rsplit_once(OPTIONS_TAG).map_or(base, |(id, _)| id);
+        let base_matches = replay.rules_hash == rules.hash
+            || base == rules.hash
+            || base
+                .rsplit_once(":lua:")
+                .is_some_and(|(base, _)| base == rules.hash)
+            || base
+                .rsplit_once(":luas:")
+                .is_some_and(|(base, _)| base == rules.hash);
+        if !base_matches {
+            return Err(SaveError::RulesMismatch {
+                saved: replay.rules_hash.clone(),
+                given: rules.hash.clone(),
+            });
+        }
+        if replay.mission.as_ref() != Some(&key) {
+            return Err(SaveError::Format(
+                "replay mission key disagrees with verified launch mission".into(),
+            ));
+        }
+        if replay.ticks < 0
+            || replay.orders.first().is_some_and(|o| o.0 < 0)
+            || replay.orders.last().is_some_and(|o| o.0 > replay.ticks)
+            || !replay.orders.is_sorted_by_key(|o| o.0)
+            || replay
+                .orders
+                .iter()
+                .any(|(_, _, order)| matches!(order, Order::Routed(_)))
+        {
+            return Err(SaveError::Format(
+                "mission replay order timeline is malformed".into(),
+            ));
+        }
+        let mut g = Self::new_mission(
+            rules,
+            map,
+            &replay.map,
+            catalogue,
+            replay.setup.clone(),
+            key,
+            opening,
+            replay.mod_options.clone(),
+            default_ai,
+            named_ais,
+            controller,
+        )?;
+        if g.replay.mod_options != replay.mod_options
+            || g.replay.mission != replay.mission
+            || g.replay.rules_hash != replay.rules_hash
+        {
+            return Err(SaveError::Format(
+                "mission replay identity disagrees with verified inputs".into(),
+            ));
+        }
+        if replay.orders.iter().any(|(_, h, _)| {
+            !g.world
+                .houses
+                .get(usize::from(h.0))
+                .is_some_and(|house| house.role == HouseRole::Player)
+        }) {
+            return Err(SaveError::Format(
+                "mission replay contains order for non-player house".into(),
+            ));
+        }
+
+        let mut next_order: usize = 0;
+        while tick::ticks_run(&g.world) < replay.ticks {
+            if g.outcome().is_some() {
+                return Err(SaveError::Format(
+                    "mission replay ended before recorded tick count".into(),
+                ));
+            }
+            let tick = g.world.tick;
+            let before = tick::ticks_run(&g.world);
+            while let Some((t, h, order)) = replay.orders.get(next_order) {
+                if *t < tick {
+                    return Err(SaveError::Format(
+                        "mission replay skipped a recorded order".into(),
+                    ));
+                }
+                if *t > tick {
+                    break;
+                }
+                if !g.issue(*h, order.clone()) {
+                    return Err(SaveError::Format(format!(
+                        "mission replay order #{next_order} at tick {tick} was refused"
+                    )));
+                }
+                next_order += 1;
+            }
+            g.step();
+            if tick::ticks_run(&g.world) <= before {
+                return Err(SaveError::Format(
+                    "mission replay failed to advance simulation tick".into(),
+                ));
+            }
+            each(&g);
+            g.world.effects.clear();
+        }
+        if !g.world.econ.end.finished && g.world.tick == replay.ticks {
+            while let Some((t, h, order)) = replay.orders.get(next_order) {
+                if *t != g.world.tick {
+                    break;
+                }
+                if !g.issue(*h, order.clone()) {
+                    return Err(SaveError::Format(format!(
+                        "mission replay boundary order #{next_order} at tick {} was refused",
+                        g.world.tick
+                    )));
+                }
+                next_order += 1;
+            }
+        }
+        if next_order != replay.orders.len() {
+            return Err(SaveError::Format(
+                "mission replay has unconsumed trailing orders".into(),
+            ));
+        }
+        if g.replay != *replay {
+            return Err(SaveError::Format(
+                "replayed mission journal differs from recorded replay".into(),
+            ));
         }
         Ok(g)
     }

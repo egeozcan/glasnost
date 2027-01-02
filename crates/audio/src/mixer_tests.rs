@@ -1099,6 +1099,234 @@ fn clear_sounds_drops_instances_and_speech_but_keeps_music() {
     assert!(m.music.is_none(), "full clear drops music");
 }
 
+fn wav_const(frames: usize, v: i16) -> Arc<Vec<u8>> {
+    Arc::new(
+        glasnost_fmt::pcm::Pcm {
+            sample_rate: RATE,
+            channels: 1,
+            samples: vec![v; frames],
+        }
+        .to_wav(),
+    )
+}
+
+fn music_voice_from(samples: Vec<i16>) -> crate::music::MusicVoice {
+    let wav = Arc::new(
+        glasnost_fmt::pcm::Pcm {
+            sample_rate: RATE,
+            channels: 1,
+            samples,
+        }
+        .to_wav(),
+    );
+    let info = glasnost_fmt::wav::WavInfo::parse(&wav).expect("valid wav");
+    crate::music::MusicVoice::new(info, wav, RATE)
+}
+
+// nocite: design #631
+#[test]
+fn cue_play_replace_stop_and_complete_on_both_buses() {
+    let mut m = mixer();
+    assert!(!m.has_cue());
+    assert!(!m.has_music_cue());
+
+    // Invalid WAV is rejected without setting a cue.
+    assert!(
+        m.play_cue(Arc::new(b"bad".to_vec()), CueBus::Voice)
+            .is_err()
+    );
+    assert!(!m.has_cue());
+
+    // Voice cue plays and scales with voice_option (full by default).
+    m.play_cue(wav_const(40, 2000), CueBus::Voice).unwrap();
+    assert!(m.has_cue());
+    assert!(!m.has_music_cue());
+    let b = render(&mut m, 10);
+    assert!(b.iter().all(|&s| s == 2000));
+
+    // Invalid replacement leaves the existing cue untouched.
+    assert!(
+        m.play_cue(Arc::new(b"bad".to_vec()), CueBus::Music)
+            .is_err()
+    );
+    assert!(m.has_cue());
+    assert!(!m.has_music_cue());
+
+    // Valid replacement swaps immediately and finishes at EOF.
+    m.play_cue(wav_const(20, 4000), CueBus::Voice).unwrap();
+    let b = render(&mut m, 10);
+    assert!(b.iter().all(|&s| s == 4000));
+    assert!(m.has_cue());
+    let b = render(&mut m, 10);
+    assert!(b.iter().all(|&s| s == 4000));
+    assert!(!m.has_cue());
+
+    // Music cue plays at music_option and stop_cue drops it immediately.
+    m.set_music_volume(FULL);
+    m.play_cue(wav_const(30, 3000), CueBus::Music).unwrap();
+    assert!(m.has_cue());
+    assert!(m.has_music_cue());
+    let b = render(&mut m, 10);
+    assert!(b.iter().all(|&s| s == 3000));
+    m.stop_cue();
+    assert!(!m.has_cue());
+    assert!(!m.has_music_cue());
+    assert!(render(&mut m, 10).iter().all(|&s| s == 0));
+}
+
+// nocite: design #631
+#[test]
+fn music_cue_holds_playlist_and_resumes_seamlessly() {
+    let mut m = mixer();
+    m.set_music_volume(FULL);
+    let ramp: Vec<i16> = (1000..1200).collect();
+    m.set_music(Some(music_voice_from(ramp)));
+
+    // Advance playlist 20 frames -> 1000..1020.
+    let pre = render(&mut m, 20);
+    for f in 0..20 {
+        assert_eq!(pre[2 * f], 1000 + f as i16);
+    }
+
+    // Start a 30-frame music cue; playlist must stay paused at 1020.
+    m.play_cue(wav_const(30, 7000), CueBus::Music).unwrap();
+    let first = render(&mut m, 15);
+    assert!(first.iter().all(|&s| s == 7000));
+    assert!(m.has_music_cue());
+    assert!(m.has_music());
+
+    // Render 25 frames spanning cue EOF (15 frames left) -> seamless resume at 1020..1030.
+    let span = render(&mut m, 25);
+    assert!(span[..30].iter().all(|&s| s == 7000));
+    for f in 0..10 {
+        assert_eq!(span[30 + 2 * f], 1020 + f as i16);
+        assert_eq!(span[30 + 2 * f + 1], 1020 + f as i16);
+    }
+    assert!(!m.has_cue());
+    assert!(!m.has_music_cue());
+    assert!(m.has_music());
+
+    // Stopping a music cue early also resumes playlist from its exact paused frame (1030).
+    m.play_cue(wav_const(50, 9000), CueBus::Music).unwrap();
+    assert!(render(&mut m, 10).iter().all(|&s| s == 9000));
+    m.stop_cue();
+    let after_stop = render(&mut m, 10);
+    for f in 0..10 {
+        assert_eq!(after_stop[2 * f], 1030 + f as i16);
+    }
+
+    // Even at volume 0, an active music cue holds the playlist and finishes deterministically.
+    m.set_music_volume(0);
+    m.play_cue(wav_const(20, 6000), CueBus::Music).unwrap();
+    assert!(render(&mut m, 20).iter().all(|&s| s == 0));
+    assert!(!m.has_cue());
+    m.set_music_volume(FULL);
+    let after_zero = render(&mut m, 5);
+    for f in 0..5 {
+        assert_eq!(after_zero[2 * f], 1040 + f as i16);
+    }
+}
+
+// nocite: design #631
+#[test]
+fn voice_cue_mixes_alongside_speech_and_music_and_respects_hold() {
+    let mut m = mixer();
+    m.set_music_volume(FULL);
+    m.set_music(Some(music_voice_from(vec![500; 80])));
+    m.speak(clip(40, 1000));
+    m.play_cue(wav_const(30, 2000), CueBus::Voice).unwrap();
+
+    // Voice cue mixes with speech and does not silence playlist music.
+    let b0 = render(&mut m, 10);
+    assert!(b0.iter().all(|&s| s == 3500));
+    assert!(m.speaking() && m.has_cue() && m.has_music());
+
+    // Half voice volume scales both speech and voice cue while music stays full.
+    m.set_voice_volume(FULL / 2);
+    let b1 = render(&mut m, 10);
+    assert!(b1.iter().all(|&s| s == 2000));
+
+    // Holding sounds pauses speech and voice cue while music keeps playing.
+    m.hold_sounds(true);
+    let b2 = render(&mut m, 10);
+    assert!(b2.iter().all(|&s| s == 500));
+    assert!(m.speaking() && m.has_cue());
+
+    // Zero voice volume still advances voice cue to EOF once unheld.
+    m.hold_sounds(false);
+    m.set_voice_volume(0);
+    let b3 = render(&mut m, 10);
+    assert!(b3.iter().all(|&s| s == 500));
+    assert!(!m.has_cue(), "voice cue finished at volume 0");
+    assert!(m.speaking(), "speech still has 10 frames remaining");
+}
+
+// nocite: design #631
+#[test]
+fn mixer_is_idle_respects_campaign_cues_held_and_zero_volume() {
+    let mut m = mixer();
+    assert!(m.is_idle());
+
+    // Voice cue: non-idle while unheld (even at voice volume 0), idle when sounds_held.
+    m.play_cue(wav_const(15, 2000), CueBus::Voice).unwrap();
+    assert!(!m.is_idle());
+    m.hold_sounds(true);
+    assert!(m.is_idle());
+    m.hold_sounds(false);
+    m.set_voice_volume(0);
+    assert!(
+        !m.is_idle(),
+        "unheld voice cue at volume 0 must not be idle"
+    );
+    render(&mut m, 20);
+    assert!(!m.has_cue());
+    assert!(m.is_idle());
+
+    // Music cue: non-idle while unheld (even with sounds_held or music volume 0), idle when music_held.
+    m.set_music_volume(0);
+    m.play_cue(wav_const(15, 2000), CueBus::Music).unwrap();
+    assert!(
+        !m.is_idle(),
+        "unheld music cue at volume 0 must not be idle"
+    );
+    m.hold_sounds(true);
+    assert!(
+        !m.is_idle(),
+        "music cue stays non-idle when only sounds are held (Stand::Menu)"
+    );
+    m.hold_music(true);
+    assert!(m.is_idle());
+    m.hold_music(false);
+    assert!(!m.is_idle());
+    render(&mut m, 20);
+    assert!(!m.has_cue());
+    assert!(!m.has_music_cue());
+    assert!(m.is_idle());
+}
+
+// nocite: design #631
+#[test]
+fn clear_drops_cue_while_clear_sounds_preserves_cue() {
+    for bus in [CueBus::Voice, CueBus::Music] {
+        let mut m = mixer();
+        let id = m.request(prep(0, entry(), 1), Where::Screen, FULL).unwrap();
+        assert!(m.service(0));
+        assert!(m.is_playing(id));
+        m.speak(clip(100, 1000));
+        m.play_cue(wav_const(64, 2500), bus).unwrap();
+
+        m.clear_sounds();
+        assert_eq!(m.alive(), 0);
+        assert!(!m.speaking());
+        assert!(m.has_cue(), "clear_sounds must preserve {bus:?} cue");
+        assert_eq!(m.has_music_cue(), bus == CueBus::Music);
+
+        m.clear();
+        assert!(!m.has_cue(), "clear must drop {bus:?} cue");
+        assert!(!m.has_music_cue());
+    }
+}
+
 /// Benchmarks `Mixer::render` with 16 active channels (mono + stereo, resampled,
 /// panned, looping), announcement speech, and stereo music at 48 kHz.
 #[test]

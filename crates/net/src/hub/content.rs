@@ -63,6 +63,7 @@ impl Hub {
                     return Err(Refusal::Surrendered);
                 }
                 if game.conns[usize::from(slot)].is_some()
+                    || game.has_terminal_conn(slot)
                     || game.rejoin.as_ref().is_some_and(|r| r.slot == slot)
                 {
                     return Err(Refusal::Rejoining);
@@ -175,6 +176,7 @@ impl Hub {
             (Some(game), Some(slot)) => {
                 game.human(slot)
                     && game.conns[usize::from(slot)].is_none()
+                    && !game.has_terminal_conn(slot)
                     && !game.surrendered(slot)
                     && game.rejoin.as_ref().is_none_or(|r| r.slot != slot)
             }
