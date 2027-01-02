@@ -86,8 +86,12 @@ pub fn house_combat(
     }
 }
 
-/// The reload delay of S-0301 F3 for ammunition `a`.
+/// The original 32-bit reload delay of S-0301 F3 for ammunition `a`.
 pub fn reload_delay(tc: &crate::combat::data::TypeCombat, a: i32) -> i32 {
+    reload_delay_for(tc, a, false)
+}
+
+pub(super) fn reload_delay_for(tc: &crate::combat::data::TypeCombat, a: i32, capped: bool) -> i32 {
     // spec: S-0301 F3 (E when a = 0 and E ≠ −1)
     if a == 0 && tc.empty_reload != -1 {
         return tc.empty_reload;
@@ -98,8 +102,31 @@ pub fn reload_delay(tc: &crate::combat::data::TypeCombat, a: i32) -> i32 {
     } else {
         glasnost_num::int::div(a, tc.pip_wrap)
     };
-    tc.reload
-        .wrapping_add(tc.reload_increment.wrapping_mul(q.wrapping_mul(q)))
+    if capped {
+        // The increment times the squared quotient can exceed even i64.
+        // Clamp once, after adding the base delay, so opposite signs cancel.
+        let q = i128::from(q);
+        let delay = i128::from(tc.reload) + i128::from(tc.reload_increment) * q * q;
+        delay.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
+    } else {
+        tc.reload
+            .wrapping_add(tc.reload_increment.wrapping_mul(q.wrapping_mul(q)))
+    }
+}
+
+/// In capped worlds an expired countdown stays expired, even after a load.
+fn countdown_step(left: i32, capped: bool) -> i32 {
+    if capped {
+        left.saturating_sub(1)
+    } else {
+        left.wrapping_sub(1)
+    }
+}
+
+/// S-0301 claim 14 and S-0518 claims 6 and 7 count the current tick first.
+pub(crate) fn delayed_fire_due(w: &World, delay: i32) -> i32 {
+    let wait = countdown_step(delay, w.object_cap_active()).max(0);
+    w.tick.wrapping_add(wait)
 }
 
 /// Makes a shot with the weapon in `slot` at `target` (S-0301 claims 1 to
@@ -132,10 +159,28 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
     else {
         return false;
     };
+    let target_cell = match target {
+        Target::Cell(c) => c,
+        Target::Object(tid) => w.obj(tid).map_or(pos.cell(), |o| o.pos.cell()),
+    };
     // spec: S-0608 claim 16 (Q-1442: a weapon that is both suicide and draining makes the suicide hit instead of the drain attempt: no attachment, no drain-specific target clearing, no ordinary shot)
     if rules.combat.weapon(weapon).suicide {
         // spec: S-0519 claim 11 (a suicide shot creates no projectile, plays no report, starts no rearm countdown and uses no ammunition: the firer takes one hit of its type's strength instead)
         crate::bomb::suicide(w, firer);
+        if w.gameplay_events.is_some() {
+            crate::gameplay::weapon_fired(
+                w,
+                firer,
+                crate::econ::TypeRef {
+                    kind,
+                    index: type_index,
+                },
+                owner,
+                pos,
+                weapon,
+                (target, target_cell),
+            );
+        }
         return true;
     }
     if rules.combat.weapon(weapon).drain {
@@ -154,6 +199,20 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
             ob.combat.rearm_until = t;
         }
         // A firing pass that reaches the attempt still makes a round pending (S-0501 claim 15), even if the drop was refused: the shot counts as made.
+        if w.gameplay_events.is_some() {
+            crate::gameplay::weapon_fired(
+                w,
+                firer,
+                crate::econ::TypeRef {
+                    kind,
+                    index: type_index,
+                },
+                owner,
+                pos,
+                weapon,
+                (target, target_cell),
+            );
+        }
         return true;
     }
     let wr = rules.combat.weapon(weapon);
@@ -191,7 +250,9 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
         None
     } else if wr.disk_laser {
         // spec: S-0615 claim 12 (a disc-laser weapon's shot makes a disc laser instead of a projectile, holding D_s)
-        crate::disc::shot(w, firer, weapon, shot_target, damage);
+        if !crate::disc::shot(w, firer, weapon, shot_target, damage) {
+            return false;
+        }
         None
     } else {
         crate::combat::projectile::launch(w, firer, weapon, shot_target, fp, damage)
@@ -271,13 +332,19 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
             });
         }
     }
-    let sync_frames = kind == Kind::Vehicle
-        && rules
-            .unit(kind, type_index)
-            .is_some_and(|u| u.vehicle.firing_frames > 0);
-    let firing_frames = rules
+    // spec: S-0301 claim 13 (a non-sync vehicle shot starts the counter at 2F − 1)
+    let firing_frame = rules
         .unit(kind, type_index)
-        .map_or(0, |u| u.vehicle.firing_frames);
+        .map(|u| u.vehicle.firing_frames)
+        .filter(|&frames| kind == Kind::Vehicle && !was_sync && frames > 0)
+        .map(|frames| {
+            if w.object_cap_active() {
+                // nocite: design: keep the counter representable for extreme modded frame counts
+                (2 * i64::from(frames) - 1).clamp(0, i64::from(i32::MAX)) as i32
+            } else {
+                frames.wrapping_mul(2).wrapping_sub(1) // spec: S-0205 claim 1
+            }
+        });
     let expected = match target {
         Target::Object(x)
             if !rules
@@ -293,6 +360,7 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
         _ => None,
     };
     let flyer = crate::air::is_aircraft(w, firer);
+    let capped = w.object_cap_active();
     let Some(ob) = w.obj_mut(firer) else {
         return false;
     };
@@ -317,11 +385,10 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
         && !tc.manual_reload
         && ob.combat.ammo < tc.ammo
     {
-        ob.combat.reload_left = Some(reload_delay(tc, ob.combat.ammo));
+        ob.combat.reload_left = Some(reload_delay_for(tc, ob.combat.ammo, capped));
     }
-    // spec: S-0301 claim 13 (a shot that is not a sync shot runs the firing-frame counter at 2F − 1)
-    if sync_frames && !was_sync {
-        ob.combat.firing_frame = Some(2 * firing_frames - 1);
+    if let Some(frame) = firing_frame {
+        ob.combat.firing_frame = Some(frame);
     }
     let _ = mode;
     // spec: S-0615 claim 12 (a disc laser shot plays no report at the shot; claim 16: the report comes with the damage)
@@ -353,6 +420,24 @@ pub fn shot(w: &mut World, firer: ObjectId, slot: usize, target: Target) -> bool
         && crate::parasite::latching(w, weapon)
     {
         crate::parasite::fired(w, firer, carrier, target);
+    }
+    if w.gameplay_events.is_some() {
+        let shot_cell = match shot_target {
+            Target::Cell(c) => c,
+            Target::Object(_) => target_cell,
+        };
+        crate::gameplay::weapon_fired(
+            w,
+            firer,
+            crate::econ::TypeRef {
+                kind,
+                index: type_index,
+            },
+            owner,
+            pos,
+            weapon,
+            (shot_target, shot_cell),
+        );
     }
     true
 }
@@ -503,18 +588,19 @@ pub fn reload_turn(w: &mut World, id: ObjectId) {
         return;
     }
     let moving = crate::occupancy::in_progress(w, id);
+    let capped = w.object_cap_active();
     let Some(ob) = w.obj_mut(id) else { return };
     // spec: S-0301 claim 11 (while a vehicle without the mobile-fire flag is moved, its reload countdown does not advance)
     if let Some(left) = ob.combat.reload_left.as_mut()
         && (tc.mobile_fire || !moving)
     {
-        *left -= 1;
+        *left = countdown_step(*left, capped);
     }
     let over = ob.combat.reload_left.is_none_or(|l| l <= 0);
     // spec: S-0301 claim 11 (countdown over and a < A: a grows by 1 and the countdown restarts; one round per turn at most)
     if over && ob.combat.ammo < tc.ammo {
         ob.combat.ammo += 1;
-        ob.combat.reload_left = Some(reload_delay(tc, ob.combat.ammo));
+        ob.combat.reload_left = Some(reload_delay_for(tc, ob.combat.ammo, capped));
     }
 }
 
@@ -550,13 +636,14 @@ pub fn building_refill(w: &mut World, id: ObjectId) {
 /// advances one, nothing is granted and nothing is restarted. Not the
 /// moving-vehicle freeze.
 pub fn reload_elapsed(w: &mut World, id: ObjectId) {
+    let capped = w.object_cap_active();
     let Some(ob) = w.obj_mut(id) else { return };
     if ob.kind != Kind::Vehicle {
         return;
     }
     // spec: S-0301 claim 11 (warp exclusion: elapsed time on an existing countdown still passes; a never-started countdown stays unstarted)
     if let Some(left) = ob.combat.reload_left.as_mut() {
-        *left -= 1;
+        *left = countdown_step(*left, capped);
     }
 }
 

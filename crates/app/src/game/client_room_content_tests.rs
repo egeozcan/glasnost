@@ -128,7 +128,7 @@ fn add_tide(c: &mut Client, program: &[u8]) {
         (
             "mod.json",
             br#"{"schema":1,"name":"Tide","rules":["patch.jsonc"],
-            "scripts":[{"file":"effect.lua","every":1}]}"#,
+            "scripts":[{"file":"effect.lua","api_version":2,"every":1,"units":true}]}"#,
         ),
         (
             "patch.jsonc",
@@ -279,7 +279,22 @@ fn a_new_guest_plays_the_generated_layout_with_mod_ai_and_gameplay_then_serves_a
     let (_rt, relay) = relay(310);
     let clock = Clock::new();
     let mut a = player(&relay, "Ann", Some(&example()));
-    add_tide(&mut a, b"memory.decisions = (memory.decisions or 0) + 1");
+    // The first ZIP still runs v1 scripts. The second keeps a v2 draw in
+    // both script memory and the world, including across the cold rejoin.
+    add_tide(
+        &mut a,
+        br#"
+        local cart = game.units[1]
+        if game.tick == 1 then memory.decisions = { tick = 0 } end
+        local previous = memory.decisions
+        if previous.tick ~= game.tick - 1 or unit.get_tag(cart, "draw") ~= previous.draw then
+            missing_previous_draw()
+        end
+        previous.tick = game.tick
+        previous.draw = game.rand_int(1, 1000000)
+        unit.set_tag(cart, "draw", previous.draw)
+        "#,
+    );
     let mut b = player(&relay, "Bea", None);
     let layout = generate(&mut a);
     host(&mut a, &clock, true);
@@ -369,6 +384,11 @@ fn a_new_guest_plays_the_generated_layout_with_mod_ai_and_gameplay_then_serves_a
     check_order(&a);
     let after = tick_of(&a) + 5;
     agree(&mut a, &mut b, &clock, after);
+    for c in [&a, &b] {
+        let world = &c.session.as_ref().unwrap().play.game.world;
+        let tags = &world.gameplay_ext.as_ref().expect("v2 world state").tags;
+        assert!(tags.values().any(|t| t.contains_key("draw")));
+    }
     assert!(a.active_mod().is_none());
 }
 

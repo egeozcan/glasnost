@@ -270,6 +270,11 @@ fn create_marked(
     house: Option<HouseId>,
     looped: bool,
 ) -> Option<ObjectId> {
+    if w.object_cap_active()
+        && w.pieces.len() >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
+    {
+        return None;
+    }
     let rules = w.rules_arc();
     let t = rules.pieces.types.get(ti as usize)?;
     let mode = rules.mode;
@@ -333,7 +338,7 @@ fn create_marked(
     let a3 = w.rng.ranged(-65535, 65535, half); // spec: S-0317 F5 and Constants (R(−65535, 65535))
     // spec: S-0317 F5 (spin rate = (|u| rem S_a) + A_min, kept in double precision)
     let spin = d(mag_rem(u, t.sa, ov)).add(t.amin, mode);
-    let id = w.new_id();
+    let id = w.try_new_id()?;
     // spec: S-0317 claim 21 and Constants (a piece whose placement point is exactly (0, 0, 0) is not placed: it never enters the update order, never takes a turn and is never drawn; its system and start sound are still made)
     // Our engine keeps no record of a piece that is not placed (design):
     // nothing reads it again, its system keeps it as an owner that never
@@ -936,7 +941,14 @@ fn end(w: &mut World, id: ObjectId) {
                 let a = w.rng.ranged(0, t.spawn_count, half);
                 let b = w.rng.ranged(0, t.spawn_count, half);
                 let n = a.wrapping_add(b);
-                for _ in 0..n.max(0) {
+                let mut count = n.max(0);
+                if w.object_cap_active() {
+                    count = count.min(crate::combat::death::MAX_SCRIPTED_DEBRIS);
+                }
+                for _ in 0..count {
+                    if !w.consume_scripted_secondary() {
+                        break;
+                    }
                     // spec: S-0317 claim 12 (each further piece at the flight point, with no house, created as claims 3 and 4 say, in turn)
                     create_marked(w, s, fp, None, looped);
                 }

@@ -2,7 +2,6 @@
 //! threat score, retaliation, anger and the enemy house, and the expected
 //! remaining health.
 
-use glasnost_num::geom::root_floor;
 use glasnost_num::{F64, Rounding};
 
 use crate::combat::check::{Answer, check};
@@ -40,18 +39,7 @@ pub fn player_owned(w: &World, id: ObjectId) -> bool {
 
 /// ρ₃ between the reference points of two objects (S-0309 Formulas).
 pub fn rho3(w: &World, a: ObjectId, b: ObjectId) -> i64 {
-    let (p, q) = (w.reference_point(a), w.reference_point(b));
-    let (dx, dy, dz) = (
-        i64::from(p.x - q.x),
-        i64::from(p.y - q.y),
-        i64::from(p.z - q.z),
-    );
-    let r = w.rules();
-    root_floor(
-        (dx * dx + dy * dy + dz * dz) as u64,
-        r.quirks.table_root_distance,
-        r.mode,
-    ) as i64
+    super::range::distance(w, w.reference_point(a), w.reference_point(b), true)
 }
 
 /// The anger increment of a hit and the enemy house (S-0309 claim 16, F8):
@@ -307,8 +295,13 @@ pub fn retaliate(w: &mut World, actor: ObjectId, attacker: ObjectId) -> Retaliat
                 .map_or(0, |b| b.raw.econ.sight.unwrap_or(0)),
             _ => rules.unit(o_kind, o_type_index).map_or(0, |u| u.sight),
         };
+        let limit = if w.object_cap_active() {
+            256 * i64::from(sight) + 128 // spec: S-0215 F7
+        } else {
+            i64::from(sight.wrapping_mul(256).wrapping_add(128)) // spec: S-0215 F7
+        };
         // spec: S-0208 Terms (the distance rule is not part of *may retaliate*: an actor it holds back may retaliate but does not)
-        held = !reaches && rho3(w, actor, attacker) > i64::from(256 * sight + 128);
+        held = !reaches && rho3(w, actor, attacker) > limit;
     }
     if !player
         && let Some(Target::Object(y)) = o_target
@@ -578,7 +571,13 @@ fn radius(w: &World, a: ObjectId, kind: SearchKind) -> (i32, i32) {
         // spec: S-0309 F1 (area: R = min(max(2G, 0), 4096), G = g or max(w₀, w₁))
         SearchKind::Area => {
             let gg = if g != 0 { g } else { w0.max(w1) };
-            (2 * gg).clamp(0, 4096)
+            if w.object_cap_active() {
+                // spec: S-0309 F1 (double before applying the area limit)
+                (i64::from(gg) * 2).clamp(0, 4096) as i32
+            } else {
+                // spec: S-0309 F1 (legacy signed product)
+                2i32.wrapping_mul(gg).clamp(0, 4096)
+            }
         }
         SearchKind::MapWide => 0,
     };
@@ -955,14 +954,7 @@ fn candidate(
 
 /// ρ₂ between reference points.
 fn rho2(w: &World, a: ObjectId, b: ObjectId) -> i64 {
-    let (p, q) = (w.reference_point(a), w.reference_point(b));
-    let (dx, dy) = (i64::from(p.x - q.x), i64::from(p.y - q.y));
-    let r = w.rules();
-    root_floor(
-        (dx * dx + dy * dy) as u64,
-        r.quirks.table_root_distance,
-        r.mode,
-    ) as i64
+    super::range::distance(w, w.reference_point(a), w.reference_point(b), false)
 }
 
 /// Whether T's cell lies in the connected region of A's movement zone that

@@ -63,8 +63,10 @@ impl Pos {
 
     /// The centre of a cell at height `z` (S-0204 claim 3).
     pub fn centre(c: CellXY, z: i32) -> Self {
-        // spec: S-0204 claim 3 (centre = (256x + 128, 256y + 128))
-        Self::new(256 * c.x + 128, 256 * c.y + 128, z)
+        // An airburst can target the cell beyond an extreme position.
+        // spec: S-0204 claim 3 (centre = (256x + 128, 256y + 128)) and S-0205 claim 1
+        let centre = |v: i32| v.wrapping_mul(256).wrapping_add(128);
+        Self::new(centre(c.x), centre(c.y), z)
     }
 }
 
@@ -665,6 +667,31 @@ pub struct World {
     /// extension in `save` so standard matches keep their exact bytes.
     #[serde(skip)]
     pub upgrades: Option<Box<crate::upgrades::Progress>>,
+    /// Optional gameplay-mod simulation state (power offsets, victory override,
+    /// per-entity lifetime tags). Saved and hashed via the versioned extension
+    /// in `save` so standard matches keep their exact bytes.
+    #[serde(skip)]
+    pub gameplay_ext: Option<Box<crate::gameplay::GameplayExt>>,
+    /// Derived from the installed programs, including before the first v2
+    /// mutation. Reserve the last ID without enabling other gameplay limits.
+    #[serde(skip)]
+    pub v2_id_reserve: bool,
+    /// Transient object-cap reservation active while applying gameplay actions
+    /// so synchronous secondary object creation (e.g. building survivors, crew,
+    /// mutation, free units, production restarts) obeys `gameplay::MAX_WORLD_OBJECTS`.
+    /// `Some(reserve)` reserves `reserve` extra slots (e.g. for a transform's replacement).
+    #[serde(skip)]
+    pub gameplay_object_cap: Option<usize>,
+    /// Transient per-tick cumulative counter of secondary operations (cluster
+    /// detonations, fragments, airburst children, debris animations/pieces,
+    /// missile-maker replacements and search work) in capped gameplay-scripted
+    /// matches. Reset once per game step across all gameplay dispatches.
+    #[serde(skip)]
+    pub scripted_secondary_ops: u32,
+    /// Creation work in this complete capped game step, including deferred
+    /// attempts, discarded placements and objects already removed from play.
+    #[serde(skip)]
+    pub scripted_creations: usize,
 }
 
 impl World {
@@ -742,8 +769,194 @@ impl World {
         id
     }
 
+    /// A v2 save requires a spare ID even before a script mutates the world.
+    pub(crate) fn reserves_max_id(&self) -> bool {
+        self.v2_id_reserve || self.object_cap_active()
+    }
+
+    /// Allocate without overflowing or invalidating the match's next save.
+    /// Legacy matches can advance all the way to `u32::MAX`.
+    pub(crate) fn try_new_id(&mut self) -> Option<ObjectId> {
+        // A transform can release aircraft and trigger explosions while
+        // removing its source. Leave room for the entire replacement set.
+        if !self.has_id_headroom(1, self.gameplay_object_cap.unwrap_or(0)) {
+            return None;
+        }
+        Some(self.new_id())
+    }
+
+    /// Whether a gameplay script overrides default elimination checks.
+    pub fn override_victory(&self) -> bool {
+        self.gameplay_ext
+            .as_ref()
+            .is_some_and(|g| g.override_victory)
+    }
+
+    /// Mutable access to the optional gameplay extension, allocating it if absent.
+    pub fn gameplay_ext_mut(&mut self) -> &mut crate::gameplay::GameplayExt {
+        self.gameplay_ext.get_or_insert_with(Default::default)
+    }
+
+    /// Drop `gameplay_ext` when all of its fields are back to default/empty.
+    pub fn prune_gameplay_ext(&mut self) {
+        if self.gameplay_ext.as_ref().is_some_and(|g| g.is_empty()) {
+            self.gameplay_ext = None;
+        }
+    }
+
+    /// Whether allocating `count` IDs (while reserving `reserve` additional IDs)
+    /// fits within the remaining non-overflowing ID space (`< u32::MAX` in
+    /// v2 or capped worlds, `<= u32::MAX` in legacy worlds).
+    pub(crate) fn has_id_headroom(&self, count: usize, reserve: usize) -> bool {
+        count.saturating_add(reserve) <= self.id_headroom()
+    }
+
+    fn id_headroom(&self) -> usize {
+        let limit = if self.reserves_max_id() {
+            u32::MAX - 1
+        } else {
+            u32::MAX
+        };
+        usize::try_from(limit.saturating_sub(self.next_id)).unwrap_or(usize::MAX)
+    }
+
+    /// Whether house `h` was defeated via gameplay script `defeat_house` and
+    /// therefore locked from issuing external unit/building control orders.
+    pub(crate) fn is_defeated_locked(&self, h: HouseId) -> bool {
+        self.gameplay_ext
+            .as_ref()
+            .is_some_and(|g| g.defeated_locked.contains(&h))
+    }
+
+    /// Whether object creation is currently subject to `MAX_WORLD_OBJECTS`
+    /// (during gameplay action application or for the remainder of a v2
+    /// gameplay-scripted match).
+    pub fn object_cap_active(&self) -> bool {
+        self.gameplay_object_cap.is_some()
+            || self.gameplay_ext.as_ref().is_some_and(|g| g.object_cap)
+    }
+
+    /// Commit the first v2 mutation. Apply the persistent field budgets
+    /// to effects created before this action, in their original order.
+    pub fn activate_object_cap(&mut self) {
+        if !self.gameplay_ext.as_ref().is_some_and(|g| g.object_cap) {
+            self.gameplay_ext_mut().object_cap = true;
+            crate::econ::shroud::limit_running_gaps(self);
+            crate::radiation::limit_running_fields(self);
+        }
+    }
+
+    /// Reset both independent gameplay allowances once per complete step.
+    pub fn reset_scripted_secondary(&mut self) {
+        self.scripted_secondary_ops = 0;
+        self.scripted_creations = 0;
+    }
+
+    // nocite: design: bound cumulative creation independently of live capacity
+    const MAX_SCRIPTED_CREATIONS_PER_STEP: usize = 4_096;
+
+    /// Flight preflight can stop counting as soon as any of these limits
+    /// is exceeded. Pending creations reserve IDs and live slots only.
+    pub(crate) fn flight_capacity(&self) -> usize {
+        let ids = self.id_headroom();
+        if !self.object_cap_active() {
+            return ids;
+        }
+        let live = crate::gameplay::MAX_WORLD_OBJECTS.saturating_sub(self.objects.len());
+        ids.min(live)
+            .saturating_sub(self.gameplay_object_cap.unwrap_or(0))
+            .min(Self::MAX_SCRIPTED_CREATIONS_PER_STEP.saturating_sub(self.scripted_creations))
+    }
+
+    pub(crate) fn creation_budget_fits(&self, count: usize) -> bool {
+        self.scripted_creations.saturating_add(count) <= Self::MAX_SCRIPTED_CREATIONS_PER_STEP
+    }
+
+    /// Charge an entire creation set before allocating its first member or
+    /// removing a transform source. Removal never refunds creation work.
+    pub(crate) fn reserve_scripted_creation(&mut self, count: usize) -> bool {
+        if !self.creation_budget_fits(count) {
+            return false;
+        }
+        self.scripted_creations += count;
+        true
+    }
+
+    /// Consumes one unit of the per-tick cumulative secondary-effect budget
+    /// (cluster detonations, fragments, airburst children, debris animations,
+    /// voxel pieces, missile-maker replacements, firing and approach searches)
+    /// when `object_cap_active()` is enabled. Always returns `true` for
+    /// unscripted and legacy v1 matches.
+    pub(crate) fn consume_scripted_secondary(&mut self) -> bool {
+        // nocite: design: cumulative per-tick cap on secondary detonations, projectiles, debris and animations in gameplay-scripted matches
+        const MAX_SCRIPTED_SECONDARY_PER_TICK: u32 = 2_048;
+        if !self.object_cap_active() {
+            return true;
+        }
+        if self.scripted_secondary_ops >= MAX_SCRIPTED_SECONDARY_PER_TICK {
+            return false;
+        }
+        self.scripted_secondary_ops += 1;
+        true
+    }
+
+    /// Check ID and live capacity, including a deferred FreeUnit in capped
+    /// matches. Charge the immediate set once, even outside a script action:
+    /// deferred effects such as infantry makers can discard it on every retry.
+    pub(crate) fn gameplay_can_create(&mut self, kind: Kind, type_index: u32) -> bool {
+        let capped = self.object_cap_active();
+        // Every set has a root. Skip the lookups once no root can fit.
+        if capped && !self.creation_budget_fits(1) {
+            return false;
+        }
+        let immediate = crate::objects::creation_set_size(self, kind, type_index);
+        if !capped {
+            return self.has_id_headroom(immediate, 0);
+        }
+        let reserve = self.gameplay_object_cap.unwrap_or(0);
+        let mut cost = immediate;
+        // spec: S-0402 claim 18 (grand opening checks the vehicle's own set again)
+        if kind == Kind::Building
+            && let Some(free) = crate::econ::production::free_unit(self, type_index)
+        {
+            cost = cost.saturating_add(crate::objects::creation_set_size(
+                self, free.kind, free.index,
+            ));
+        }
+        if !self.has_id_headroom(cost, reserve) {
+            return false;
+        }
+        self.objects
+            .len()
+            .saturating_add(cost)
+            .saturating_add(reserve)
+            <= crate::gameplay::MAX_WORLD_OBJECTS
+            && self.reserve_scripted_creation(immediate)
+    }
+
+    /// Remove any gameplay tags attached to `id` and drop empty extension state.
+    pub fn prune_gameplay_tags(&mut self, id: ObjectId) {
+        if let Some(ext) = self.gameplay_ext.as_deref_mut()
+            && ext.tags.remove(&id).is_some()
+        {
+            self.prune_gameplay_ext();
+        }
+    }
+
+    /// Remove per-object gameplay metadata (tags) when `id` leaves the world
+    /// and drop empty extension state.
+    pub fn prune_gameplay_object(&mut self, id: ObjectId) {
+        self.prune_gameplay_tags(id);
+    }
+
+    /// Maximum retained diagnostic messages in a capped gameplay match.
+    pub const MAX_SCRIPTED_NOTES: usize = 256; // nocite: design: bound storage and duplicate scans
+
     /// Records a note (a provisional rule met or a request that applies).
     pub fn note(&mut self, text: impl Into<String>) {
+        if self.notes.len() >= Self::MAX_SCRIPTED_NOTES && self.object_cap_active() {
+            return;
+        }
         let t = text.into();
         if !self.notes.contains(&t) {
             self.notes.push(t);

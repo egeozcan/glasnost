@@ -28,6 +28,15 @@ pub fn step(w: &mut World) {
 /// [`step`], telling `p` where the tick is (the tools' benchmark,
 /// `crate::probe`); `p` reads nothing and changes nothing.
 pub fn step_with<P: Probe>(w: &mut World, p: &mut P) {
+    w.reset_scripted_secondary();
+    step_with_continued_budget(w, p);
+}
+
+/// [`step_with`] without resetting [`World::scripted_secondary_ops`], for
+/// callers (such as `glasnost_ai::Game::step`) that reset the cumulative
+/// secondary budget once per complete game step across start, simulation and
+/// post-tick gameplay script phases.
+pub fn step_with_continued_budget<P: Probe>(w: &mut World, p: &mut P) {
     let on = p.on();
     let mark = |p: &mut P, phase| {
         if on {

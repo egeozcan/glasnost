@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::LazyLock;
 
-const FUEL: u64 = 200_000; // nocite: design: shared Lua host, work per invocation
+pub(crate) const FUEL: u64 = 200_000; // nocite: design: shared Lua host, work per invocation
 const FIELDS: usize = 64; // nocite: design: shared Lua host, persistent state bound
 const TEXT: usize = 128; // nocite: design: shared Lua host, byte limit per key or value
 /// Maximum developer log entries captured per Lua invocation.
@@ -36,7 +36,7 @@ end
 "#;
 
 // nocite: design: shared Lua host, cached immutable dev log helper bytecode
-static LOG_PRELUDE: LazyLock<CompiledChunk> =
+pub(crate) static LOG_PRELUDE: LazyLock<CompiledChunk> =
     LazyLock::new(|| glasnost_lua::compile(LOG_API, b"=log").expect("checked log API"));
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,7 +224,7 @@ fn read_memory(rt: &mut Runtime, state: &Table) -> Result<Memory, VmFault> {
     Ok(memory)
 }
 
-fn read_logs(rt: &mut Runtime, logs: &Table) -> Vec<String> {
+pub(crate) fn read_logs(rt: &mut Runtime, logs: &Table) -> Vec<String> {
     let mut out = Vec::new();
     for i in 1..=MAX_LOGS {
         let Ok(value) = logs.raw_get::<_, Value>(rt, i as i64) else {

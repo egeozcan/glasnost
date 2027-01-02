@@ -910,6 +910,15 @@ fn start_next(w: &mut World, li: usize, exclude: Option<ObjectId>) {
             Some(b.id) != exclude && tech::could_start(w, b, head)
         });
         if !can.is_empty() {
+            if !w.gameplay_can_create(head.kind, head.index) {
+                if w.gameplay_events.is_some() {
+                    crate::gameplay::production_cancelled(w, house, head, 0);
+                }
+                if w.rules().quirks.unstartable_queue_head_stalls {
+                    return;
+                }
+                continue;
+            }
             // spec: S-0404 claim 10 (started even when every factory that could make it is switched off or has no free dock)
             let ready = can.iter().any(|&b| {
                 w.obj(b).is_some_and(switched_on)
@@ -919,6 +928,9 @@ fn start_next(w: &mut World, li: usize, exclude: Option<ObjectId>) {
             return;
         }
         // spec: S-0404 Edge cases (quirks.unstartable_queue_head_stalls: the head that cannot start leaves the queue, nothing starts)
+        if w.gameplay_events.is_some() {
+            crate::gameplay::production_cancelled(w, house, head, 0);
+        }
         if w.rules().quirks.unstartable_queue_head_stalls {
             return;
         }
@@ -951,6 +963,9 @@ fn cancel_item(w: &mut World, li: usize) {
     let h = &mut w.houses[usize::from(house.0)];
     // spec: S-0404 claim 6 (the refund is added with no upper or lower limit, wrapping as S-0205 claim 1 states)
     h.credits = h.credits.wrapping_add(refund);
+    if w.gameplay_events.is_some() {
+        crate::gameplay::production_cancelled(w, house, item.t, refund);
+    }
     delete_item_object(w, item.object);
 }
 
@@ -1039,6 +1054,7 @@ pub fn part(w: &mut World) {
             item.waiting = false;
             item.owed -= x;
             item.progress = k;
+            let item_type = item.t;
             let done = item.done();
             if done {
                 // spec: S-0404 claim 7 (at step 54 the item is done)
@@ -1046,6 +1062,9 @@ pub fn part(w: &mut World) {
             }
             pay(w, house, x);
             if done {
+                if w.gameplay_events.is_some() {
+                    crate::gameplay::production_completed(w, house, item_type);
+                }
                 break;
             }
         }
@@ -1066,6 +1085,9 @@ pub fn build(w: &mut World, house: HouseId, t: TypeRef) {
         return;
     }
     let Some(li) = find_line(w, house, lk) else {
+        if !w.gameplay_can_create(t.kind, t.index) {
+            return;
+        }
         // spec: S-0404 claim 3 (idle line: the item starts at once) and claim 1 (a line created again counts as new)
         w.econ.lines.lines.push(Line {
             house,
@@ -1075,6 +1097,9 @@ pub fn build(w: &mut World, house: HouseId, t: TypeRef) {
         });
         let li = w.econ.lines.lines.len() - 1;
         start_item(w, li, t, false);
+        if w.gameplay_events.is_some() {
+            crate::gameplay::production_queued(w, house, t, false);
+        }
         return;
     };
     let line = &w.econ.lines.lines[li];
@@ -1107,6 +1132,9 @@ pub fn build(w: &mut World, house: HouseId, t: TypeRef) {
         return;
     }
     w.econ.lines.lines[li].queue.push(t);
+    if w.gameplay_events.is_some() {
+        crate::gameplay::production_queued(w, house, t, true);
+    }
 }
 
 /// The cue of a queue request refused as it is applied (S-0404 claim 3):
@@ -1148,7 +1176,13 @@ pub fn cancel(w: &mut World, house: HouseId, t: TypeRef, all: bool) {
     let item_is = line.item.as_ref().is_some_and(|i| i.t == t);
     if all {
         // spec: S-0404 claim 6 (cancel-all: every queued copy removed, an item of the type cancelled)
+        let removed = line.queue.iter().filter(|&&q| q == t).count();
         line.queue.retain(|&q| q != t);
+        for _ in 0..removed {
+            if w.gameplay_events.is_some() {
+                crate::gameplay::production_cancelled(w, house, t, 0);
+            }
+        }
         if item_is {
             cancel_item(w, li);
             start_next(w, li, None);
@@ -1156,6 +1190,9 @@ pub fn cancel(w: &mut World, house: HouseId, t: TypeRef, all: bool) {
     } else if let Some(p) = line.queue.iter().position(|&q| q == t) {
         // spec: S-0404 claim 6 (a queued copy: the first one removed, nothing else)
         line.queue.remove(p);
+        if w.gameplay_events.is_some() {
+            crate::gameplay::production_cancelled(w, house, t, 0);
+        }
     } else if item_is {
         // spec: S-0404 claim 6 (the item cancelled with the refund; the first queued type starts)
         cancel_item(w, li);
@@ -1304,7 +1341,14 @@ pub fn check_line(w: &mut World, house: HouseId, lk: LineKind, exclude: Option<O
     };
     // spec: S-0404 claim 8 (queue: no queued type that no factory building could make)
     let queue = w.econ.lines.lines[li].queue.clone();
-    let kept: Vec<TypeRef> = queue.into_iter().filter(|&t| can(w, t, false)).collect();
+    let mut kept = Vec::with_capacity(queue.len());
+    for t in queue {
+        if can(w, t, false) {
+            kept.push(t);
+        } else if w.gameplay_events.is_some() {
+            crate::gameplay::production_cancelled(w, house, t, 0);
+        }
+    }
     w.econ.lines.lines[li].queue = kept;
     let Some(item) = w.econ.lines.lines[li].item.clone() else {
         cleanup(w);

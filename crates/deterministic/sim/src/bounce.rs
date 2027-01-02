@@ -505,7 +505,14 @@ pub(crate) fn land(
             // spec: S-0319 claim 9 and F4 (n = R(0, c) + R(0, c), both draws before the first creation, a signed 32-bit sum that wraps; n ≤ 0 makes none)
             let first = w.rng.ranged(0, b.spawn_count, half);
             let n = first.wrapping_add(w.rng.ranged(0, b.spawn_count, half));
-            for _ in 0..n.max(0) {
+            let mut count = n.max(0);
+            if w.object_cap_active() {
+                count = count.min(crate::combat::death::MAX_SCRIPTED_DEBRIS);
+            }
+            for _ in 0..count {
+                if !w.consume_scripted_secondary() {
+                    break;
+                }
                 // spec: S-0319 claim 9 (each at the landing point with no loop delay, repeat factor 1, no reverse request, its own creation draws in turn)
                 crate::combat::effects::anim_marked(w, &name, at, looped);
             }
@@ -535,16 +542,23 @@ pub(crate) fn land(
     }
 }
 
+/// Maximum resource-spread radius accepted in capped gameplay-scripted matches.
+const MAX_SCRIPTED_SPREAD_RADIUS: i64 = 32; // nocite: design: bounded bouncing resource spread radius in capped scripted matches
+
 /// Claim 10 and F5: new resource around the landing cell `c`.
 fn resources(w: &mut World, b: &BounceType, c: CellXY) {
     // spec: S-0319 claim 10 (a type with the resource flag and no spawn overlay type makes no resource and takes no draws)
     let Some(spawn) = b.spawn_overlay else {
         return;
     };
-    let r = i64::from(b.spread);
+    let capped = w.object_cap_active();
+    let mut r = i64::from(b.spread);
     // spec: S-0319 F5 (pairs with −R ≤ i, j ≤ R; none when R < 0)
     if r < 0 {
         return;
+    }
+    if capped {
+        r = r.min(MAX_SCRIPTED_SPREAD_RADIUS);
     }
     // spec: S-0319 F5 (a pair is used when trunc(√(i² + j²)) ≤ R, so exactly when i² + j² < (R + 1)²)
     let used = |i: i64, j: i64| {
@@ -568,6 +582,9 @@ fn resources(w: &mut World, b: &BounceType, c: CellXY) {
             let mut drew = false;
             let mut k = 0;
             while k < pairs {
+                if capped && !w.consume_scripted_secondary() {
+                    return;
+                }
                 match offer(w, spawn, n) {
                     Offer::NoDraws => break,
                     Offer::Placed => {
@@ -592,6 +609,9 @@ fn resources(w: &mut World, b: &BounceType, c: CellXY) {
         for i in i0..=i1 {
             for j in j0..=j1 {
                 if used(i, j) {
+                    if capped && !w.consume_scripted_secondary() {
+                        return;
+                    }
                     offer(w, spawn, CellXY::new((x + i) as i32, (y + j) as i32));
                 }
             }

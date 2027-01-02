@@ -66,20 +66,58 @@ fn f(n: i64, mode: Rounding) -> F64 {
 }
 
 /// ⌊r(n)⌋ of a squared distance formed exactly (S-0306 Terms, d₃ and d₂).
-fn root_n(w: &World, n: i128) -> i32 {
+/// Only capped matches clamp the length. Legacy railgun lines multiply
+/// the full root by their density before converting the count to i32.
+fn root_length(w: &World, n: i128) -> i64 {
     let r = w.rules();
-    let n = n.max(0) as u64;
-    root_floor(n, r.quirks.table_root_distance, r.mode) as i32
+    if w.object_cap_active() {
+        let n = u64::try_from(n.max(0)).unwrap_or(u64::MAX);
+        root_floor(n, r.quirks.table_root_distance, r.mode).min(i32::MAX as u64) as i64
+    } else {
+        let n = n.max(0) as u64;
+        root_floor(n, r.quirks.table_root_distance, r.mode) as i64
+    }
+}
+
+fn root_n(w: &World, n: i128) -> i32 {
+    root_length(w, n) as i32
+}
+
+/// Widen before subtraction in capped worlds. Legacy differences wrap first.
+pub(crate) fn difference(w: &World, a: i32, b: i32) -> i64 {
+    if w.object_cap_active() {
+        i64::from(a) - i64::from(b)
+    } else {
+        i64::from(a.wrapping_sub(b)) // spec: S-0205 claim 1
+    }
+}
+
+/// Apply an offset to a stored coordinate, preserving the legacy wrap.
+pub(crate) fn offset(w: &World, coordinate: i32, shift: i32) -> i32 {
+    if w.object_cap_active() {
+        coordinate.saturating_add(shift)
+    } else {
+        coordinate.wrapping_add(shift) // spec: S-0205 claim 1
+    }
+}
+
+/// Spatial length before the legacy signed narrowing (S-0306 Terms, S-0616 F12).
+pub(crate) fn spatial_length(w: &World, a: Pos, b: Pos) -> i64 {
+    let capped = w.object_cap_active();
+    let square = |x: i32, y: i32| {
+        let delta = if capped {
+            i128::from(x) - i128::from(y)
+        } else {
+            i128::from(x.wrapping_sub(y)) // spec: S-0205 claim 1
+        };
+        delta * delta
+    };
+    root_length(w, square(a.x, b.x) + square(a.y, b.y) + square(a.z, b.z))
 }
 
 /// d₃ between two points (S-0306 Terms).
 pub fn d3(w: &World, a: Pos, b: Pos) -> i32 {
-    let (dx, dy, dz) = (
-        i128::from(a.x - b.x),
-        i128::from(a.y - b.y),
-        i128::from(a.z - b.z),
-    );
-    root_n(w, dx * dx + dy * dy + dz * dz)
+    spatial_length(w, a, b) as i32
 }
 
 /// The flak distance *D*_f from the fire point `x` to the aim point or
@@ -106,7 +144,8 @@ pub fn flak_distance(w: &World, x: Pos, y: Pos) -> i32 {
 
 /// d₂ between two points (S-0306 Terms).
 pub fn d2(w: &World, a: Pos, b: Pos) -> i32 {
-    let (dx, dy) = (i128::from(a.x - b.x), i128::from(a.y - b.y));
+    let dx = i128::from(difference(w, a.x, b.x));
+    let dy = i128::from(difference(w, a.y, b.y));
     root_n(w, dx * dx + dy * dy)
 }
 
@@ -192,15 +231,33 @@ fn shot_speed(w: &World, weapon: WeaponId, from: Pos, to: Pos) -> i32 {
     if p.rot != 0 {
         return wr.speed;
     }
-    let (dx, dy) = (i64::from(to.x - from.x), i64::from(to.y - from.y));
-    let n = dx * dx + dy * dy;
-    // spec: S-0306 claim 1 (the sum of squares wraps in 32-bit arithmetic, quirks.shot_distance_wrap; d = trunc(r(|n|)))
-    let n = if r.quirks.shot_distance_wrap {
-        i64::from(n as i32).unsigned_abs()
+    let d = if w.object_cap_active() {
+        let (dx, dy) = (
+            i128::from(to.x) - i128::from(from.x),
+            i128::from(to.y) - i128::from(from.y),
+        );
+        let n_sum = dx * dx + dy * dy;
+        // spec: S-0306 claim 1 (the sum of squares wraps in 32-bit arithmetic, quirks.shot_distance_wrap; d = trunc(r(|n|)))
+        let n = if r.quirks.shot_distance_wrap {
+            i64::from(n_sum as i32).unsigned_abs()
+        } else {
+            u64::try_from(n_sum).unwrap_or(u64::MAX)
+        };
+        root_floor(n, r.quirks.table_root_distance, mode).min(i32::MAX as u64) as i32
     } else {
-        n as u64
+        let (dx, dy) = (
+            i64::from(to.x.wrapping_sub(from.x)),
+            i64::from(to.y.wrapping_sub(from.y)),
+        );
+        let n_sum = dx.wrapping_mul(dx).wrapping_add(dy.wrapping_mul(dy));
+        // spec: S-0306 claim 1 (the sum of squares wraps in 32-bit arithmetic, quirks.shot_distance_wrap; d = trunc(r(|n|)))
+        let n = if r.quirks.shot_distance_wrap {
+            i64::from(n_sum as i32).unsigned_abs()
+        } else {
+            n_sum as u64
+        };
+        root_floor(n, r.quirks.table_root_distance, mode) as i32
     };
-    let d = root_floor(n, r.quirks.table_root_distance, mode) as i32;
     ballistics::arc_speed(d, r.combat.general.gravity, p.floater, mode)
 }
 
@@ -259,7 +316,12 @@ fn arc_pitch(w: &World, s: i32, dist: i32, dz: i32, lob: bool, g: F64) -> Option
         th
     } else {
         // spec: S-0306 F4 (the flatter shot compares with the solve for d + 1: −θ when θ′ < θ; a failed d + 1 solve launches at θ, a departure)
-        match solve(dist + 1, false) {
+        let next = if w.object_cap_active() {
+            dist.saturating_add(1)
+        } else {
+            dist.wrapping_add(1)
+        };
+        match solve(next, false) {
             Some(tp) if tp.lt(th) => th.negated(),
             _ => th,
         }
@@ -271,26 +333,50 @@ fn arc_pitch(w: &World, s: i32, dist: i32, dz: i32, lob: bool, g: F64) -> Option
 fn straight_pitch(w: &World, fire: Pos, q: Pos, target_building: bool, hb: i32) -> i32 {
     let r = w.rules();
     let mode = r.mode;
-    let dz = q.z - fire.z;
+    let dz = difference(w, q.z, fire.z);
+    let magnitude = |z: i64| {
+        if w.object_cap_active() {
+            z.abs()
+        } else {
+            i64::from((z as i32).wrapping_abs())
+        }
+    };
     // spec: S-0306 F13 (16383 when |Δz| ≤ 200)
-    if dz.abs() <= 200 {
+    if magnitude(dz) <= 200 {
         return 16383;
     }
     let dprime = d2(w, fire, q);
     // spec: S-0306 F13 (Z = Δz and τ = 20; a building: Z = 200 H_b − world height of F, τ = 20 when |Z| ≥ 20 else 0; quirks.building_pitch_term)
     let (z, tau) = if target_building && r.quirks.building_pitch_term {
-        let z = 200 * hb - fire.z;
-        (z, if z.abs() >= 20 { 20 } else { 0 })
+        let z = if w.object_cap_active() {
+            200 * i64::from(hb) - i64::from(fire.z) // spec: S-0306 F13
+        } else {
+            i64::from(hb.wrapping_mul(200).wrapping_sub(fire.z)) // spec: S-0306 F13
+        };
+        (z, if magnitude(z) >= 20 { 20 } else { 0 }) // spec: S-0306 F13
     } else {
         (dz, 20)
     };
     let x = f(i64::from(dprime), mode).max(crate::consts::TWENTIETH);
-    let y = f(i64::from(z.abs() - tau), mode);
+    let y = f(magnitude(z) - tau, mode);
     let (a, i) = table_angle_real(x, y, mode);
     // spec: S-0306 F13 (θ_c = sgn(Z) × A(|Z| − τ, max(d′, 0.05)))
     let tc = if z < 0 { a.negated() } else { a };
     // spec: S-0204 claim 12 and F6 (the exceptions of F3 apply to the straight launch pitch, by the sign of θ_c after its negation)
     i32::from(glasnost_num::geom::pitch_of_angle(tc, i, mode) as i16)
+}
+
+/// Scale a flak scatter draw by distance and range (S-0306 claims 4 and 9).
+fn flak_radius(w: &World, draw: i32, distance: i32, range: i32) -> i32 {
+    if range == 0 {
+        return 0;
+    }
+    if w.object_cap_active() {
+        let radius = i64::from(draw) * i64::from(distance) / i64::from(range);
+        radius.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+    } else {
+        draw.wrapping_mul(distance).wrapping_div(range) // spec: S-0205 claim 1
+    }
 }
 
 /// The scatter of S-0306 F5: displacement `p` moved by radius `sigma` in the
@@ -349,7 +435,11 @@ fn aim_target_point(w: &World, t: Target) -> Pos {
         let s = w.rules().buildings[o.type_index as usize]
             .building
             .aim_shift;
-        return Pos::new(p.x + s[0], p.y + s[1], p.z + s[2]);
+        return Pos::new(
+            offset(w, p.x, s[0]),
+            offset(w, p.y, s[1]),
+            offset(w, p.z, s[2]), // spec: S-0306 Terms (vertical aim shift)
+        );
     }
     p
 }
@@ -436,7 +526,10 @@ pub fn launch(
     let mut impact = aim;
     let b = rules.combat.general.ballistic_scatter;
     if p.arcing && p.inaccurate {
-        let disp = (aim.x - fire_point.x, aim.y - fire_point.y);
+        let disp = (
+            aim.x.wrapping_sub(fire_point.x),
+            aim.y.wrapping_sub(fire_point.y),
+        );
         let sigma = if !p.flak_scatter || p.inviso {
             // spec: S-0306 claim 4 (σ = R(trunc(B / 2), B))
             w.rng.ranged(b / 2, b, half)
@@ -450,12 +543,16 @@ pub fn launch(
                 .unwrap_or(0);
             let rw = crate::combat::range::firer_weapon_range(w, firer, slot);
             // spec: S-0306 Edge cases (a flak range of 0 gives a radius of 0, a departure)
-            if rw == 0 { 0 } else { rr.wrapping_mul(dd) / rw }
+            flak_radius(w, rr, dd, rw)
         };
         // spec: S-0306 F5 (direction draw R(0, 2147483646))
         let xi = w.rng.ranged(0, 2147483646, half);
         let (qx, qy) = scatter(w, disp, sigma, xi);
-        impact = Pos::new(fire_point.x + qx, fire_point.y + qy, aim.z);
+        impact = Pos::new(
+            fire_point.x.wrapping_add(qx),
+            fire_point.y.wrapping_add(qy),
+            aim.z,
+        );
     }
     // spec: S-0306 claim 2 (capped at half the spatial distance to the impact point)
     let capped = s1.min(d3(w, fire_point, impact) / 2);
@@ -469,12 +566,13 @@ pub fn launch(
         };
     // spec: S-0306 claim 5 (ρ = 0 and not dropping: the direction towards the impact point; else the aiming facing)
     let mut yaw = if p.rot == 0 && !p.dropping {
-        let (dx, dy) = (impact.x - fire_point.x, impact.y - fire_point.y);
+        let dx = difference(w, impact.x, fire_point.x);
+        let dy = difference(w, impact.y, fire_point.y);
         if dx == 0 && dy == 0 && !q.table_direction {
             // spec: S-0306 Formulas (revision 90: the direction of a zero displacement, claim 5 at a planar distance of 0, is 16384, map east on the exact scale, with quirks.table_direction off)
             16384
         } else {
-            i32::from(direction(i64::from(dx), i64::from(dy), q.table_direction))
+            i32::from(direction(dx, dy, q.table_direction))
         }
     } else {
         i32::from(aiming(w, firer))
@@ -488,12 +586,12 @@ pub fn launch(
     // spec: S-0306 claim 6 (the pitch: (a) arcing flag, (b) voxel image, (c) otherwise)
     let target_building = matches!(firer_target, Some(Target::Object(t)) if w.obj(t).is_some_and(|x| x.kind == Kind::Building));
     let pitch = if p.arcing {
-        let dz = impact.z - fire_point.z;
+        let dz = impact.z.wrapping_sub(fire_point.z);
         let dist = d2(w, fire_point, impact);
         let tgt_ref = unaimed_ref;
         let horizontal = d2(w, o_pos, tgt_ref);
         // spec: S-0306 claim 6 a (a lob: the lobber flag, or the target higher above than it is far)
-        let lob = wr.lobber || (tgt_ref.z - o_pos.z) > horizontal;
+        let lob = wr.lobber || difference(w, tgt_ref.z, o_pos.z) > i64::from(horizontal);
         arc_pitch(w, start, dist, dz, lob, g)?
     } else if p.voxel {
         let tgt_z = unaimed_ref.z;
@@ -514,7 +612,10 @@ pub fn launch(
     let mut vel = initial_velocity(w, yaw, pitch, start);
     // spec: S-0306 claim 5 (only a dropping projectile starts from the firer's own position)
     let start_pos = if p.dropping { o_pos } else { fire_point };
-    let id = w.new_id();
+    if !can_spawn_projectile(w) {
+        return None;
+    }
+    let id = w.try_new_id()?;
     // spec: S-0306 claim 9 (the stored target point K; the arm time: 0 against an aircraft)
     let mut stored = shot_tp;
     let arm = if matches!(shot_target, Target::Object(t) if w.obj(t).is_some_and(|x| x.kind == Kind::Aircraft))
@@ -528,11 +629,15 @@ pub fn launch(
     if p.inviso {
         if p.flak_scatter {
             // spec: S-0306 claim 9 (an invisible flak projectile: K scattered by trunc(R(0, 2B) × D / R₀), D the flak distance D_f of F17 from the fire point to the unscattered point; Q-3129)
-            let rr = w.rng.ranged(0, 2 * b, half);
+            let end = if w.object_cap_active() {
+                b.saturating_mul(2) // spec: S-0306 claim 9
+            } else {
+                b.wrapping_mul(2) // spec: S-0205 claim 1
+            };
+            let rr = w.rng.ranged(0, end, half);
             let dd = flak_distance(w, fire_point, stored);
-            let r0 = wr.range;
-            let sigma = if r0 == 0 { 0 } else { rr.wrapping_mul(dd) / r0 };
-            let xi = w.rng.ranged(0, 2147483646, half);
+            let sigma = flak_radius(w, rr, dd, wr.range);
+            let xi = w.rng.ranged(0, 2147483646, half); // spec: S-0306 F5
             let (qx, qy) = scatter(w, (stored.x, stored.y), sigma, xi);
             stored = Pos::new(qx, qy, stored.z);
         }
@@ -596,7 +701,12 @@ pub fn launch(
             .filter(|x| x.vehicle_scalable)
             .count() as i32;
         // spec: S-0306 claim 16 (spawn delay + trunc(max(N − 5, 0) / 3); a value of 0 means the spawn delay field)
-        let v = p.spawn_delay + (n - 5).max(0) / 3;
+        let extra = (n - 5).max(0) / 3;
+        let v = if w.object_cap_active() {
+            p.spawn_delay.saturating_add(extra)
+        } else {
+            p.spawn_delay.wrapping_add(extra)
+        };
         w.scaled_spawn_delay
             .insert(pid, if v == 0 { p.spawn_delay } else { v });
     }
@@ -789,20 +899,30 @@ fn turn_step(w: &World, pr: &Projectile, rot: i32, near: bool) -> i32 {
         i32::from((256 * qs.rem_euclid(256)) as i16)
     } else {
         // spec: S-0306 Edge cases (missile_turn_wrap off: t = 256 × min(q*, 127))
-        256 * qs.min(127)
+        let q_clamped = qs.min(127);
+        if w.object_cap_active() {
+            q_clamped.saturating_mul(256)
+        } else {
+            q_clamped.wrapping_mul(256)
+        }
     }
 }
 
 /// Turns facing `cur` towards `goal` by step `t` (S-0306 F7).
-fn turn_towards(cur: i32, goal: i32, t: i32) -> i32 {
+fn turn_towards(cur: i32, goal: i32, t: i32, capped: bool) -> i32 {
     let d = delta(cur as u16, goal as u16);
     // spec: S-0306 F7 (|t| ≥ |δ|: the goal; else f + t for δ ≥ 0, f − t for δ < 0, 16-bit)
-    if t.abs() >= d.abs() {
+    let reaches = if capped {
+        t.unsigned_abs() >= d.unsigned_abs()
+    } else {
+        t.wrapping_abs() >= d.wrapping_abs()
+    };
+    if reaches {
         goal
     } else if d >= 0 {
-        i32::from((cur + t) as u16)
+        i32::from(cur.wrapping_add(t) as u16)
     } else {
-        i32::from((cur - t) as u16)
+        i32::from(cur.wrapping_sub(t) as u16)
     }
 }
 
@@ -852,12 +972,24 @@ fn steer(w: &World, pr: &mut Projectile, p: &ProjectileRules) -> ([F64; 3], [F64
     };
     // spec: S-0306 F10 (|V| < S: rescaled to min(|V| + a, S); |V| > S: max(|V| − trunc(a / 2), 0))
     let mut v = if speed_before.lt(s_top) {
-        let l = speed_before.add(f(i64::from(a), mode), mode).min(s_top);
+        let mut l = speed_before.add(f(i64::from(a), mode), mode).min(s_top);
+        if w.object_cap_active() {
+            // nocite: design: bounded steering projectile speed in capped scripted matches
+            const MAX_SCRIPTED_STEER_SPEED: i64 = 1_000_000;
+            let lim = f(MAX_SCRIPTED_STEER_SPEED, mode);
+            l = l.max(lim.negated()).min(lim);
+        }
         rescale(w, pr.vel, l)
     } else if speed_before.gt(s_top) {
-        let l = speed_before
+        let mut l = speed_before
             .sub(f(i64::from(a / 2), mode), mode)
             .max(F64::ZERO);
+        if w.object_cap_active() {
+            // nocite: design: bounded steering projectile speed in capped scripted matches
+            const MAX_SCRIPTED_STEER_SPEED: i64 = 1_000_000;
+            let lim = f(MAX_SCRIPTED_STEER_SPEED, mode);
+            l = l.min(lim);
+        }
         rescale(w, pr.vel, l)
     } else {
         pr.vel
@@ -893,15 +1025,19 @@ fn steer(w: &World, pr: &mut Projectile, p: &ProjectileRules) -> ([F64; 3], [F64
             q.table_direction,
             mode,
         ));
-        let wdx = f(i64::from(tp.x - pprime.x), mode);
-        let wdy = f(i64::from(tp.y - pprime.y), mode);
+        let capped = w.object_cap_active();
+        let dx_i = difference(w, tp.x, pprime.x);
+        let dy_i = difference(w, tp.y, pprime.y);
+        let dz_i = difference(w, tp.z, pprime.z);
+        let wdx = f(dx_i, mode);
+        let wdy = f(dy_i, mode);
         let yg = i32::from(glasnost_num::geom::direction_real_b(
             wdx,
             wdy.negated(),
             q.table_direction,
             mode,
         ));
-        let yn = turn_towards(yc, yg, t);
+        let yn = turn_towards(yc, yg, t, capped);
         let zero = F64::ZERO;
         // spec: S-0306 F11 (H = r(RZ₅₃(Vₓ² + V_y²)), r(10000) when both are 0)
         let h = if v[0].eq_num(zero) && v[1].eq_num(zero) {
@@ -917,7 +1053,7 @@ fn steer(w: &World, pr: &mut Projectile, p: &ProjectileRules) -> ([F64; 3], [F64
             v[2],
         ];
         // F12: the pitch.
-        let wv = [wdx, wdy.negated(), f(i64::from(tp.z - pprime.z), mode)];
+        let wv = [wdx, wdy.negated(), f(dz_i, mode)];
         let dp = d2(w, pprime, tp);
         let aircraft = matches!(pr.target, Some(Target::Object(x)) if w.obj(x).is_some_and(|o| o.kind == Kind::Aircraft));
         // spec: S-0306 claim 15 (direct mode: an aircraft target, within 3 cells (6 very high) and not airburst, or t of 0 or 256)
@@ -929,7 +1065,11 @@ fn steer(w: &World, pr: &mut Projectile, p: &ProjectileRules) -> ([F64; 3], [F64
             (0, 0, true)
         } else if direct {
             // spec: S-0306 claim 15 (direct: goal the pitch of the vector to the target point, step trunc((t + 256) / 2))
-            (pitch_of(w, wv), i32::from(((t + 256) / 2) as i16), false)
+            (
+                pitch_of(w, wv),
+                i32::from(((i64::from(t) + 256) / 2) as i16),
+                false,
+            )
         } else {
             // Cruise mode (claim 15): the cruising altitude.
             // spec: S-0306 claim 15 (the terrain height of the cell at P′ + 6 × trunc(V))
@@ -939,7 +1079,8 @@ fn steer(w: &World, pr: &mut Projectile, p: &ProjectileRules) -> ([F64; 3], [F64
                 pprime.z,
             );
             let lc = look.cell();
-            let mut e = w.surface_at(256 * lc.x + 128, 256 * lc.y + 128);
+            let centre = Pos::centre(lc, 0);
+            let mut e = w.surface_at(centre.x, centre.y);
             if w.high_bridge(lc) {
                 e += 416; // spec: S-0306 Constants (high-bridge allowance 416)
             }
@@ -949,8 +1090,9 @@ fn steer(w: &World, pr: &mut Projectile, p: &ProjectileRules) -> ([F64; 3], [F64
             } else {
                 (d3(w, pprime, tp) / 256).min(5)
             };
+            // spec: S-0306 claim 15 (cruise is terrain plus n height levels of 104 leptons)
             let cruise = e + n * 104;
-            let ee = pprime.z - cruise;
+            let ee = difference(w, pprime.z, cruise);
             // spec: S-0306 claim 15 (lifted 18 leptons when e < −20, lowered 18 when e > 20, a direct change of position)
             lift = if ee < -20 {
                 18
@@ -971,16 +1113,22 @@ fn steer(w: &World, pr: &mut Projectile, p: &ProjectileRules) -> ([F64; 3], [F64
         };
         let pc = pitch_of(w, v);
         let m = speed(w, v);
+        let capped = w.object_cap_active();
         let pn = if level_keep {
             pc
         } else {
             let d = i32::from((goal - pc) as i16);
-            if step.abs() >= d.abs() {
+            let reaches = if capped {
+                step.unsigned_abs() >= d.unsigned_abs()
+            } else {
+                step.wrapping_abs() >= d.wrapping_abs()
+            };
+            if reaches {
                 goal
             } else if d >= 0 {
-                pc + step
+                pc.wrapping_add(step)
             } else {
-                pc - step
+                pc.wrapping_sub(step)
             }
         };
         v = rebuild(w, v, pc, pn, m);
@@ -990,12 +1138,17 @@ fn steer(w: &World, pr: &mut Projectile, p: &ProjectileRules) -> ([F64; 3], [F64
         let pc = pitch_of(w, v);
         let m = speed(w, v);
         let d = i32::from((8192 - pc) as i16);
-        let pn = if t.abs() >= d.abs() {
+        let reaches = if w.object_cap_active() {
+            t.unsigned_abs() >= d.unsigned_abs()
+        } else {
+            t.wrapping_abs() >= d.wrapping_abs()
+        };
+        let pn = if reaches {
             8192
         } else if d >= 0 {
-            pc + t
+            pc.wrapping_add(t)
         } else {
-            pc - t
+            pc.wrapping_sub(t)
         };
         v = rebuild(w, v, pc, pn, m);
         (v, v, 0)
@@ -1019,7 +1172,8 @@ fn rebuild(w: &World, v: [F64; 3], pc: i32, pn: i32, m: F64) -> [F64; 3] {
     ]
 }
 
-/// P + trunc(V) componentwise.
+/// P + trunc(V) componentwise. Both steering and the actual move use
+/// this same wrapped position. Height comparisons widen in capped games.
 // spec: S-0306 claim 11 (P + trunc(V), three components)
 fn add_trunc(p: Pos, v: [F64; 3]) -> Pos {
     Pos::new(
@@ -1107,7 +1261,12 @@ pub fn turn(w: &mut World, id: ObjectId) {
         pr.stored = cell_target_point(w, t);
     }
     let start = pr.pos;
-    let h = start.z - w.surface_at(start.x, start.y);
+    let terrain_start = w.surface_at(start.x, start.y);
+    let h = if w.object_cap_active() {
+        start.z.saturating_sub(terrain_start)
+    } else {
+        start.z.wrapping_sub(terrain_start)
+    };
     let speed_start = speed(w, pr.vel);
     // spec: S-0306 claim 16 (a trailer at the start-of-turn position, every turn whose tick number is a multiple of the effective spawn delay)
     // spec: S-0306 claim 16 (the effective spawn delay: the type's raised value after a vehicle's shot, else its field)
@@ -1136,11 +1295,22 @@ pub fn turn(w: &mut World, id: ObjectId) {
             let sw = pr.top_speed;
             // spec: S-0306 F10 (vertical: trunc(|V|) < S_w: rescaled to trunc(|V|) + α; quirks.vertical_speed_uncapped)
             if sp < sw {
-                let mut l = sp + p.acceleration;
-                if !q.vertical_speed_uncapped {
-                    l = l.min(sw);
-                }
-                pr.vel = rescale(w, pr.vel, f(i64::from(l), mode));
+                let l = if w.object_cap_active() {
+                    // nocite: design: bounded vertical projectile speed in capped scripted matches
+                    const MAX_SCRIPTED_VERTICAL_SPEED: i64 = 1_000_000;
+                    let mut v = i64::from(sp) + i64::from(p.acceleration);
+                    if !q.vertical_speed_uncapped {
+                        v = v.min(i64::from(sw));
+                    }
+                    v.clamp(-MAX_SCRIPTED_VERTICAL_SPEED, MAX_SCRIPTED_VERTICAL_SPEED)
+                } else {
+                    let mut v = sp.wrapping_add(p.acceleration);
+                    if !q.vertical_speed_uncapped {
+                        v = v.min(sw);
+                    }
+                    i64::from(v)
+                };
+                pr.vel = rescale(w, pr.vel, f(l, mode));
             }
             (add_trunc(start, pr.vel), pr.vel)
         }
@@ -1154,12 +1324,16 @@ pub fn turn(w: &mut World, id: ObjectId) {
     };
     let _ = disp_v;
     // spec: S-0306 claim 15 and T1 (a steering projectile's new position P′ includes the cruise lift in every row of T1, the closing step, the deck test and T2; only the steering distance is measured before the lift)
-    let newpos = Pos::new(unlifted.x, unlifted.y, unlifted.z.wrapping_add(lift));
+    let newpos = Pos::new(unlifted.x, unlifted.y, offset(w, unlifted.z, lift));
     pr.turns += 1;
-    let hp = newpos.z - w.surface_at(newpos.x, newpos.y);
-    let mut rows = Rows::default();
     let nc = newpos.cell();
     let terrain_new = w.surface_at(newpos.x, newpos.y);
+    let hp = if w.object_cap_active() {
+        newpos.z.saturating_sub(terrain_new)
+    } else {
+        newpos.z.wrapping_sub(terrain_new)
+    };
+    let mut rows = Rows::default();
     let crossing = |a: i32, b: i32, deck: Option<i32>| -> Option<i32> {
         let d = deck?;
         // spec: S-0306 T1 row 1 (revision 89: crossing a bridge deck height going up, from P below it to P′ at or above it, gives 20 below it; going down, from P at or above it to P′ below it, the deck height)
@@ -1185,10 +1359,7 @@ pub fn turn(w: &mut World, id: ObjectId) {
             rows.first = Some(newpos.z);
         } else if let Some(z) = cross {
             rows.first = Some(z);
-        } else if ground
-            && (0..150).contains(&(newpos.z - terrain_new))
-            && building_or_wall(w, &pr, nc, owned)
-        {
+        } else if ground && (0..150).contains(&hp) && building_or_wall(w, &pr, nc, owned) {
             rows.first = Some(terrain_new);
         }
         // spec: S-0306 T1 (reached: the cell of K, or the same building, with h < 208)
@@ -1220,13 +1391,11 @@ pub fn turn(w: &mut World, id: ObjectId) {
         let sd = if has_target {
             let tp = target_pt.unwrap_or_default();
             // spec: S-0306 claim 15 (the steering distance is measured at P′ before the cruise lift)
-            let (dx, dy) = (i128::from(tp.x - unlifted.x), i128::from(tp.y - unlifted.y));
+            let dx = i128::from(difference(w, tp.x, unlifted.x));
+            let dy = i128::from(difference(w, tp.y, unlifted.y));
+            let dz = i128::from(difference(w, tp.z, unlifted.z));
             // spec: S-0306 Terms (steering distance: ζ = trunc(Δz / 4), 0 for airburst)
-            let zeta = if p.airburst {
-                0
-            } else {
-                i128::from((tp.z - unlifted.z) / 4)
-            };
+            let zeta = if p.airburst { 0 } else { dz / 4 };
             root_n(w, dx * dx + dy * dy + zeta * zeta)
         } else {
             speed(w, pr.vel).to_i32_common()
@@ -1240,8 +1409,8 @@ pub fn turn(w: &mut World, id: ObjectId) {
             pr.unlocked += 1;
             let reference = target_pt.unwrap_or_default();
             // spec: S-0306 T1 (closing step c_k = d₃(P, target point) − d₃(P′, target point))
-            let ck = d3(w, start, reference) - d3(w, newpos, reference);
-            let ckd = f(i64::from(ck), mode);
+            let ck = difference(w, d3(w, start, reference), d3(w, newpos, reference));
+            let ckd = f(ck, mode);
             pr.closing = if pr.unlocked <= 60 {
                 pr.closing.add(ckd, mode)
             } else {
@@ -1539,8 +1708,15 @@ fn burst_point(
     let snap = if arrival {
         true
     } else if reached {
-        let zeta = (f9_point.z + pt.z) / 2 - f9_point.z; // spec: S-0306 F9 (ζ = trunc((P_R.z + P.z) / 2) − P_R.z)
-        let (dx, dy) = (i128::from(pt.x - f9_point.x), i128::from(pt.y - f9_point.y));
+        // spec: S-0306 F9 (ζ = trunc((P_R.z + P.z) / 2) − P_R.z)
+        let zeta = if w.object_cap_active() {
+            (i64::from(f9_point.z) + i64::from(pt.z)) / 2 - i64::from(f9_point.z) // spec: S-0306 F9
+        } else {
+            let mid = f9_point.z.wrapping_add(pt.z) / 2; // spec: S-0306 F9
+            i64::from(mid.wrapping_sub(f9_point.z))
+        };
+        let dx = i128::from(difference(w, pt.x, f9_point.x));
+        let dy = i128::from(difference(w, pt.y, f9_point.y));
         let nu = root_n(w, dx * dx + dy * dy + i128::from(zeta) * i128::from(zeta));
         let nup = nu / 3; // spec: S-0306 F9 (ν′ = trunc(ν / 3))
         let thr = speed_start.mul(f(2, mode), mode).max(f(128, mode));
@@ -1567,7 +1743,14 @@ fn detonation_point(w: &World, pr: &Projectile, p: &ProjectileRules) -> Pos {
             .obj(x)
             .filter(|o| o.kind == Kind::Building)
             .map_or(dr, |o| {
-                (dr - 64 * (o.foundation.0 + o.foundation.1)).max(0) // spec: S-0306 Constants (building reduction 64 per cell)
+                let (width, height) = o.foundation;
+                // spec: S-0306 Constants (building reduction 64 per cell)
+                let reduction = 64 * (i64::from(width) + i64::from(height));
+                if w.object_cap_active() {
+                    (i64::from(dr) - reduction).clamp(0, i64::from(i32::MAX)) as i32
+                } else {
+                    dr.wrapping_sub(reduction as i32).max(0)
+                }
             }),
         Target::Cell(_) => dr,
     };
@@ -1661,7 +1844,14 @@ fn explode(w: &mut World, pr: &mut Projectile, p: &ProjectileRules) {
     }
     // spec: S-0306 Edge cases (a cluster count of 0 or less: no detonation, no draw)
     let mut q = point;
-    for _ in 0..p.cluster.max(0) {
+    let mut clusters = p.cluster.max(0);
+    if w.object_cap_active() {
+        clusters = clusters.min(MAX_SCRIPTED_CLUSTER);
+    }
+    for idx in 0..clusters {
+        if idx > 0 && !w.consume_scripted_secondary() {
+            break;
+        }
         // spec: S-0306 claim 21 and S-0302 claim 1 (each detonation carries the firer and its house unless the firer was killed between the shot and that detonation, an earlier detonation of this projectile included)
         drop_killed_firer(w, pr);
         // spec: S-0525 claim 1 (each detonation of a projectile with a cluster count above 1 leaves radiation at its own point; a child of an airburst leaves none)
@@ -1691,6 +1881,16 @@ fn explode(w: &mut World, pr: &mut Projectile, p: &ProjectileRules) {
         let b = w.rng.raw();
         q = crate::combat::death::nearby_point(w, q, lambda, b, false);
     }
+}
+
+/// Maximum cluster detonations per projectile in gameplay-scripted matches.
+const MAX_SCRIPTED_CLUSTER: i32 = 32; // nocite: design: bounded cluster detonations per projectile in gameplay-scripted matches
+/// Maximum live projectiles allowed in capped gameplay-scripted matches.
+pub(crate) const MAX_SCRIPTED_PROJECTILES: usize = 4_096; // nocite: design: bounded live projectiles in gameplay-scripted matches
+
+/// Whether a new projectile can enter play under the capped live-projectile limit.
+pub(crate) fn can_spawn_projectile(w: &World) -> bool {
+    !w.object_cap_active() || w.projectiles.len() < MAX_SCRIPTED_PROJECTILES
 }
 
 /// Drops the firer and its house from the turn's copy of a projectile when
@@ -1778,7 +1978,15 @@ fn airburst_children(w: &mut World, pr: &Projectile, aw: WeaponId) {
         let stored = cell_target_point(w, Target::Cell(cell));
         // spec: S-0306 T1 (Ω at placement is the full spatial distance from the placed position to K, for every placed projectile; claim 21: the children are placed as claim 8 gives)
         let omega = d3(w, at, stored);
-        let id = w.new_id();
+        if !can_spawn_projectile(w) {
+            continue;
+        }
+        if !w.consume_scripted_secondary() {
+            break;
+        }
+        let Some(id) = w.try_new_id() else {
+            continue;
+        };
         let child = Projectile {
             id,
             weapon: aw,
@@ -1984,7 +2192,9 @@ pub(crate) fn inner_rest(
         let u = w.rng.raw();
         anim_at = crate::combat::death::nearby_point(w, point, 32, u & 255, false);
     }
-    if let Some(name) = explosion_anim(w, h, damage, q, res == DetonationResult::Hit) {
+    if let Some(name) = explosion_anim(w, h, damage, q, res == DetonationResult::Hit)
+        && w.consume_scripted_secondary()
+    {
         if res == DetonationResult::Nullified {
             // spec: S-0303 claim 21 (a nullified detonation shows the nullify animation instead)
             if let Some(n) = rules.combat.general.nullify_anim.as_deref() {
@@ -1997,15 +2207,22 @@ pub(crate) fn inner_rest(
     // spec: S-0303 claim 22 (warhead debris whatever the damage amount, not when nullified)
     if res != DetonationResult::Nullified && wh.max_debris > 0 {
         // spec: S-0303 F6 (N = R(Y, X − 1))
-        let n = w.rng.ranged(wh.min_debris, wh.max_debris - 1, half);
+        let mut n = w.rng.ranged(wh.min_debris, wh.max_debris - 1, half);
+        if w.object_cap_active() {
+            n = n.min(crate::combat::death::MAX_SCRIPTED_DEBRIS);
+        }
         if wh.debris_types.is_empty() {
             let list = &rules.combat.general.metallic_debris;
             let c = list.len() as i32;
             for _ in 0..n.max(0) {
+                if !w.consume_scripted_secondary() {
+                    break;
+                }
                 let k = w.rng.ranged(0, c - 1, half);
                 if let Some(name) = list.get(k as usize) {
                     // spec: S-0303 F6 (metallic debris at Q raised by 20 leptons)
-                    effects::anim(w, name, Pos::new(q.x, q.y, q.z + 20));
+                    let z = offset(w, q.z, 20);
+                    effects::anim(w, name, Pos::new(q.x, q.y, z));
                 }
             }
         } else {
@@ -2121,8 +2338,8 @@ fn explosion_anim_with(
     let terrain = w.surface_at(q.x, q.y);
     // spec: S-0303 claim 21 (the land type of Q's cell when its height above the terrain is below 208, else air)
     // spec: S-0506 claim 19 and F9 (a rocket detonation: the land type of the cell containing the nose point, whatever its height; the cell is the nose's x and y divided by 256, truncated toward zero, S-0204 claim 2)
-    let mut land =
-        (any_height || q.z - terrain < 208).then(|| w.cells.cell(qc).map_or(0, |c| c.land));
+    let mut land = (any_height || difference(w, q.z, terrain) < 208)
+        .then(|| w.cells.cell(qc).map_or(0, |c| c.land));
     // spec: S-0303 claim 21 (the area damage hit something and the first object in the ground layer of Q's cell is a naval vehicle, not underwater: L counts as air)
     let naval_first = w
         .cells
@@ -2269,10 +2486,28 @@ pub fn detonate_area(
     house: Option<HouseId>,
     resources: bool,
 ) {
-    if let Some(name) = explosion_anim(w, warhead, damage, at, false) {
+    let _ = detonate_area_in(w, warhead, damage, at, source, house, resources, false);
+}
+
+/// [`detonate_area`] participating in [`crate::combat::death::DeathChain`] when
+/// `chain` is true.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn detonate_area_in(
+    w: &mut World,
+    warhead: WarheadId,
+    damage: i32,
+    at: Pos,
+    source: Option<ObjectId>,
+    house: Option<HouseId>,
+    resources: bool,
+    chain: bool,
+) -> Flow<()> {
+    if let Some(name) = explosion_anim(w, warhead, damage, at, false)
+        && w.consume_scripted_secondary()
+    {
         effects::anim(w, &name, at);
     }
-    area::detonate(
+    match area::detonate_in(
         w,
         Detonation {
             point: at,
@@ -2282,7 +2517,11 @@ pub fn detonate_area(
             house,
             resources,
         },
-    );
+        chain,
+    ) {
+        Flow::Done(_) => Flow::Done(()),
+        Flow::Suspended => Flow::Suspended,
+    }
 }
 
 /// The detonation of a rocket missile at its nose point `at` (S-0506 claim
@@ -2369,7 +2608,7 @@ pub fn target_airborne(w: &World, id: ObjectId) -> bool {
         w.surface_for(id)
     };
     // spec: S-0307 Terms (airborne: height above the surface at least 208 leptons)
-    o.pos.z - surface >= 208
+    difference(w, o.pos.z, surface) >= 208
 }
 
 /// A projectile leaves play (S-0203 claim 5: a removal for claim 10).

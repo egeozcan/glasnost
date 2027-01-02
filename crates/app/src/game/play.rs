@@ -730,10 +730,12 @@ impl Play {
             Fault::Vm(VmFault::Fuel) => "instruction limit".into(),
             Fault::Vm(VmFault::Memory) => "VM memory limit".into(),
             Fault::Vm(VmFault::State) => "invalid memory".into(),
-            Fault::Target => "invalid unit".into(),
-            Fault::Value => "invalid change".into(),
+            Fault::Target => "invalid handle".into(),
+            Fault::Value => "invalid argument".into(),
             Fault::TooMany => "command limit".into(),
             Fault::Message => "invalid notice".into(),
+            Fault::Budget => "budget limit".into(),
+            Fault::Query => "invalid query".into(),
         };
         let brief = format!("Script {i} stopped (tick {tick}, {detail})");
         if fits(&brief) {

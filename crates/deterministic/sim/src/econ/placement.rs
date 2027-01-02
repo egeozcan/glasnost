@@ -265,6 +265,76 @@ pub fn foundation_cells_of(p: &PlaceType, top_left: CellXY) -> Vec<CellXY> {
     cells_of(p, top_left)
 }
 
+/// Maximum foundation dimension enforced under the v2 gameplay allocation budget.
+const MAX_SCRIPTED_FOUNDATION_DIM: i32 = 512; // nocite: design: allocation safety ceiling on foundation dimension in gameplay-scripted matches
+/// Maximum foundation area enforced under the v2 gameplay allocation budget.
+const MAX_SCRIPTED_FOUNDATION_CELLS: i64 = 16_384; // nocite: design: allocation safety ceiling on foundation cell count in gameplay-scripted matches
+
+fn foundation_within_scripted_budget(fw: i32, fh: i32) -> bool {
+    fw >= 0
+        && fh >= 0
+        && fw <= MAX_SCRIPTED_FOUNDATION_DIM
+        && fh <= MAX_SCRIPTED_FOUNDATION_DIM
+        && i64::from(fw) * i64::from(fh) <= MAX_SCRIPTED_FOUNDATION_CELLS
+}
+
+/// Arithmetic safety (always) and v2 allocation budget (when `w.object_cap_active()`
+/// is true) for building foundations. Unscripted and legacy v1 matches only check
+/// non-negative dimensions and checked `i32` arithmetic so valid legacy
+/// `PlaceAnywhere` foundations are preserved untouched.
+pub fn foundation_allocation_safe(w: &World, t: u32, top_left: CellXY) -> bool {
+    let p = place_type(w, t);
+    let (fw, fh) = p.size;
+    if fw < 0 || fh < 0 {
+        return false;
+    }
+    if w.object_cap_active() && !foundation_within_scripted_budget(fw, fh) {
+        return false;
+    }
+    top_left.x.checked_sub(1).is_some()
+        && top_left.y.checked_sub(1).is_some()
+        && top_left
+            .x
+            .checked_add(fw)
+            .and_then(|x| x.checked_add(1))
+            .is_some()
+        && top_left
+            .y
+            .checked_add(fh)
+            .and_then(|y| y.checked_add(1))
+            .is_some()
+}
+
+/// Checks whether every foundation cell of building type `t` at `top_left`
+/// lies inside the map's usable area and within the gameplay allocation budget
+/// without allocating a cell vector.
+pub fn foundation_fits_usable(w: &World, t: u32, top_left: CellXY) -> bool {
+    let p = place_type(w, t);
+    let (fw, fh) = p.size;
+    if fw <= 0
+        || fh <= 0
+        || !foundation_within_scripted_budget(fw, fh)
+        || !foundation_allocation_safe(w, t, top_left)
+    {
+        return false;
+    }
+    for dy in 0..fh {
+        for dx in 0..fw {
+            // spec: S-0406 claim 2 and Constants (the 8-cell 3 × 3 word lacks the cell (2, 1))
+            if p.refinery && (dx, dy) == (2, 1) {
+                continue;
+            }
+            if !w
+                .cells
+                .usable(CellXY::new(top_left.x + dx, top_left.y + dy))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn cells_of(p: &PlaceType, top_left: CellXY) -> Vec<CellXY> {
     let mut v = crate::objects::foundation_cells(top_left, p.size);
     if p.refinery {
@@ -945,10 +1015,21 @@ pub fn factory_could_make(w: &World, house: HouseId, t: u32) -> bool {
 /// one. A caller with no done item of the type (a direct engine call, as in
 /// the claim tests; no order reaches here without one, since S-0404 claim 7
 /// asks for the done item first) gets a new object with its creation draw.
-fn item_object(w: &mut World, house: HouseId, t: TypeRef) -> ObjectId {
-    crate::econ::production::item_object(w, house, t)
-        .filter(|&id| w.obj(id).is_some())
-        .unwrap_or_else(|| crate::objects::create(w, Kind::Building, t.index, Some(house)))
+fn item_object(w: &mut World, house: HouseId, t: TypeRef) -> Option<ObjectId> {
+    if let Some(id) =
+        crate::econ::production::item_object(w, house, t).filter(|&id| w.obj(id).is_some())
+    {
+        return Some(id);
+    }
+    if !w.gameplay_can_create(Kind::Building, t.index) {
+        return None;
+    }
+    Some(crate::objects::create(
+        w,
+        Kind::Building,
+        t.index,
+        Some(house),
+    ))
 }
 
 /// The cue of a placement refused as it is applied: the placement refusal
@@ -988,11 +1069,16 @@ pub fn place_building(w: &mut World, house: HouseId, t: TypeRef, cell: CellXY) -
         add_upgrade(w, target, t.index);
         return true;
     }
-    if !cell_test(w, t.index, cell, &Test::order(house)) {
+    if !foundation_allocation_safe(w, t.index, cell)
+        || !cell_test(w, t.index, cell, &Test::order(house))
+    {
         refused_cue(w, house, t);
         return false;
     }
-    let id = item_object(w, house, t);
+    let Some(id) = item_object(w, house, t) else {
+        refused_cue(w, house, t);
+        return false;
+    };
     put_on_map(w, id, cell, true);
     true
 }
@@ -1018,6 +1104,30 @@ pub fn put_on_map_facing(
 ) {
     // spec: S-0406 claim 17 and S-0415 claim 6 (the place order's own building enters with the ready mark clear; any other insertion here, a deploy, sets it)
     put_with(w, id, cell, by_order, !by_order, facing);
+}
+
+/// Puts a non-wall gameplay-spawned or transformed building on the map
+/// immediately operational (no construction buildup), removing any owned
+/// walls/fences underneath that `cell_test` accepted.
+pub fn put_instant(w: &mut World, id: ObjectId, cell: CellXY) {
+    let Some(o) = w.obj(id) else { return };
+    let (t, house) = (o.type_index, o.owner);
+    let p = place_type(w, t);
+    if p.wall || p.upgrade_of.is_some() || p.to_tile {
+        return;
+    }
+    if let Some(h) = house {
+        remove_underneath(w, t, &p, h, cell);
+    }
+    // spec: S-0406 claim 1 and F4 (the centre of the cell at surface height)
+    let z = w.surface_at(256 * cell.x + 128, 256 * cell.y + 128);
+    crate::objects::place_with(w, id, Pos::centre(cell, z), 0, false);
+    let tick = w.tick;
+    let stale = w.rules().quirks.stale_suspended_revert;
+    if let Some(ob) = w.obj_mut(id) {
+        ob.beh.force(Behaviour::Guard, tick, stale);
+    }
+    crate::econ::body::enter_idle(w, id, true);
 }
 
 /// [`put_on_map_facing`], saying apart whether the building enters as
@@ -1299,7 +1409,7 @@ fn remove_underneath(w: &mut World, t: u32, p: &PlaceType, house: HouseId, cell:
             crate::econ::sell::wall_sale(w, house, cell, true);
         }
     } else if p.gate {
-        // spec: S-0406 claim 9 (a gate-flag type: each foundation cell's own wall of index 0, 2 or 26, and own laser-fence buildings)
+        // spec: S-0406 claim 9 (a gate-flag type: each foundation cell's own wall of index 0, 2 or 26, and own laser-fence buildings; S-0406 claim 3b explicitly does not remove laser fences under a post)
         for c in cells_of(p, cell) {
             if owned(w, c) && matches!(overlay_at(w, c), 0 | 2 | 26) {
                 crate::econ::sell::wall_sale(w, house, c, true);
@@ -1364,6 +1474,9 @@ fn wall_fill(w: &mut World, t: u32, p: &PlaceType, house: HouseId, cell: CellXY,
             continue;
         }
         for c in gap {
+            if !w.gameplay_can_create(Kind::Building, t) {
+                break;
+            }
             // spec: S-0406 claim 11 (each filling wall is a building created under S-0202 claim 10: one creation draw)
             let id = crate::objects::create(w, Kind::Building, t, Some(house));
             // spec: S-0406 claim 11 (a filling building passes no further test; it does not fill further)

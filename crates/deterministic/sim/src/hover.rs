@@ -18,7 +18,7 @@
 
 use glasnost_map::CellXY;
 use glasnost_map::terrain::land;
-use glasnost_num::geom::{delta, direction, root_floor};
+use glasnost_num::geom::{delta, direction};
 use glasnost_num::{F64, Rounding};
 use serde::{Deserialize, Serialize};
 
@@ -199,9 +199,19 @@ fn base_height(w: &World, id: ObjectId) -> i32 {
     w.surface_at(o.pos.x, o.pos.y) + if o.layer == Layer::Deck { DECK } else { 0 }
 }
 
+/// An altitude inherited from before cap activation may already have wrapped.
+fn height_difference(w: &World, z: i32, base: i32) -> i32 {
+    if w.object_cap_active() {
+        z.saturating_sub(base)
+    } else {
+        z.wrapping_sub(base)
+    }
+}
+
 /// The hover height *h* (Terms).
 pub fn hover_height(w: &World, id: ObjectId) -> i32 {
-    w.obj(id).map_or(0, |o| o.pos.z - base_height(w, id))
+    w.obj(id)
+        .map_or(0, |o| height_difference(w, o.pos.z, base_height(w, id)))
 }
 
 /// Powered (Terms): not switched off, or a hover height above 0.
@@ -382,16 +392,8 @@ fn point_for(w: &World, id: ObjectId, c: CellXY) -> Pos {
 }
 
 fn dist(w: &World, a: Pos, b: Pos, height: bool) -> u64 {
-    let dx = i64::from(b.x - a.x);
-    let dy = i64::from(b.y - a.y);
-    let dz = if height { i64::from(b.z - a.z) } else { 0 };
-    let r = w.rules();
-    // spec: S-0503 F1 and F5 (trunc(r(Δx² + Δy² [+ Δz²])), the table square root; squares summed exactly)
-    root_floor(
-        (dx * dx + dy * dy + dz * dz) as u64,
-        r.quirks.table_root_distance,
-        r.mode,
-    )
+    // spec: S-0503 F1 and F5 (trunc(r(Δx² + Δy² [+ Δz²])), the table square root)
+    crate::combat::range::distance(w, a, b, height) as u64
 }
 
 /// The rate of the movement heading: S-0206 claim 6 applied to twice the
@@ -900,7 +902,12 @@ fn at_destination(w: &World, id: ObjectId) -> bool {
         return false;
     };
     // spec: S-0503 claim 7 (the cell of its destination, at a height difference strictly less than 208)
-    o.pos.cell() == d.cell() && (o.pos.z - d.z).abs() < ARRIVAL_HEIGHT
+    o.pos.cell() == d.cell()
+        && if w.object_cap_active() {
+            o.pos.z.abs_diff(d.z) < ARRIVAL_HEIGHT as u32
+        } else {
+            o.pos.z.wrapping_sub(d.z).wrapping_abs() < ARRIVAL_HEIGHT
+        }
 }
 
 /// A fresh search (S-0212 claim 20). For the hovering locomotor every fresh
@@ -1161,7 +1168,7 @@ fn search_and_recheck(w: &mut World, id: ObjectId) -> Choice {
 fn mark_layer(w: &World, p: Pos) -> Layer {
     let c = p.cell();
     // spec: S-0503 claim 13 (deck occupancy only with a high bridge in the cell and the point at least 416 above the surface there; not automatically the listing layer)
-    if w.high_bridge(c) && p.z - w.surface_at(p.x, p.y) >= DECK {
+    if w.high_bridge(c) && height_difference(w, p.z, w.surface_at(p.x, p.y)) >= DECK {
         Layer::Deck
     } else {
         Layer::Ground
@@ -1195,7 +1202,7 @@ fn clear_layer(w: &World, p: Pos) -> Layer {
         return mark_layer(w, p);
     }
     // spec: S-0503 claim 13 (clearing uses the point's height alone: at least 416 above terrain clears deck occupancy even without a high bridge, below that ground occupancy)
-    if p.z - w.surface_at(p.x, p.y) >= DECK {
+    if height_difference(w, p.z, w.surface_at(p.x, p.y)) >= DECK {
         Layer::Deck
     } else {
         Layer::Ground
@@ -1377,7 +1384,7 @@ fn travel(w: &mut World, id: ObjectId, step: crate::upgrades::Step) {
     let mut layer = o.layer;
     if new != old {
         let surface = w.surface_at(x, y);
-        if w.high_bridge(new) && o.pos.z - surface >= DECK {
+        if w.high_bridge(new) && height_difference(w, o.pos.z, surface) >= DECK {
             // spec: S-0503 claim 6 (entering a high-bridge cell with a hover height of 416 or more above its surface: on the deck)
             layer = Layer::Deck;
         } else if !w.high_bridge(new) {
@@ -1504,10 +1511,19 @@ fn height(w: &mut World, id: ObjectId) -> bool {
     };
     let h = hover_height(w, id);
     let off = switched_off(w, id);
+    let capped = w.object_cap_active();
+    // Bound the moving altitude before either conversion can wrap. Keep the
+    // configured height itself for the lift ratio, even above this ceiling.
+    let altitude = |value: F64| {
+        if capped {
+            let limit = F64::from_i64(i64::from(crate::air::MAX_SAFE_ALTITUDE), mode);
+            value.max(limit.negated()).min(limit).to_i32_common()
+        } else {
+            value.to_i32_common()
+        }
+    };
     // spec: S-0503 F6 (A = trunc(h + v))
-    let a = F64::from_i64(i64::from(h), mode)
-        .add(st.v, mode)
-        .to_i32_common();
+    let a = altitude(F64::from_i64(i64::from(h), mode).add(st.v, mode));
     // spec: S-0503 Edge cases (N: our engine's own creation counter, a documented departure)
     let n = o.id.0;
     let (pd, pi) = bob_period(w, n);
@@ -1528,9 +1544,7 @@ fn height(w: &mut World, id: ObjectId) -> bool {
     };
     let bob = F64::from_i64(BOB_AMPLITUDE, mode).mul(crate::table_trig::sin_q(w, arg, mode), mode);
     // spec: S-0503 F6 (u = trunc(2 × sin(...) + A))
-    let u = bob
-        .add(F64::from_i64(i64::from(a), mode), mode)
-        .to_i32_common();
+    let u = altitude(bob.add(F64::from_i64(i64::from(a), mode), mode));
     // spec: S-0503 F6 (resulting height max(0, u); when u < 0 the velocity used next is 0)
     let (new_h, mut v) = if u < 0 { (0, F64::ZERO) } else { (u, st.v) };
     // spec: S-0503 F6 (hₜ = h − Hₕ with a stored step whose neighbour step ahead has a higher surface, else h)
@@ -1539,11 +1553,21 @@ fn height(w: &mut World, id: ObjectId) -> bool {
         // spec: S-0503 F6 (the surface one neighbour step ahead, 256 leptons on each affected axis)
         w.surface_at(o.pos.x + 256 * dx, o.pos.y + 256 * dy) > w.surface_at(o.pos.x, o.pos.y)
     });
-    let ht = if climbing { h - hr.height } else { h };
+    let ht = if climbing {
+        height_difference(w, h, hr.height)
+    } else {
+        h
+    };
     let g = F64::from_i64(i64::from(hr.gravity), mode);
     if ht < hr.height && !off {
+        // spec: S-0503 F6 (the legacy numerator wraps before conversion to double)
+        let numerator = if capped {
+            2 * i64::from(hr.height) - i64::from(ht) // spec: S-0503 F6
+        } else {
+            i64::from(2i32.wrapping_mul(hr.height).wrapping_sub(ht)) // spec: S-0503 F6
+        };
         // spec: S-0503 F6 (gains ((2Hₕ − hₜ) / Hₕ) × g when hₜ < Hₕ and not switched off, in double precision in the order shown)
-        let lift = F64::from_i64(i64::from(2 * hr.height - ht), mode)
+        let lift = F64::from_i64(numerator, mode)
             .div(F64::from_i64(i64::from(hr.height), mode), mode)
             .mul(g, mode);
         v = v.add(lift, mode);
@@ -1557,7 +1581,11 @@ fn height(w: &mut World, id: ObjectId) -> bool {
     let base = base_height(w, id);
     if let Some(ob) = w.obj_mut(id) {
         // spec: S-0503 F6 (the world height becomes the surface height plus the resulting hover height, plus 416 on a deck)
-        ob.pos.z = base + new_h;
+        ob.pos.z = if capped {
+            base.saturating_add(new_h)
+        } else {
+            base.wrapping_add(new_h)
+        };
         if let Some(s) = ob.hover.as_mut() {
             s.v = v;
         }
@@ -1750,7 +1778,7 @@ fn sink_test(w: &mut World, id: ObjectId) {
         .is_some_and(|c| c.land == land::WATER);
     // spec: S-0503 claim 11 (a water cell, world height less than 104 leptons above the surface)
     // The world height above the surface, not the hover height: on a deck the vehicle is 416 or more above it and survives.
-    let above = o.pos.z - w.surface_at(o.pos.x, o.pos.y);
+    let above = height_difference(w, o.pos.z, w.surface_at(o.pos.x, o.pos.y));
     if !water || above >= SINK_LIMIT {
         return;
     }

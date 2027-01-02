@@ -18,6 +18,7 @@ use glasnost_rules::sim::{Decimal, SimData};
 use serde::{Deserialize, Serialize};
 
 use crate::combat::data::WarheadId;
+use crate::combat::projectile::{difference, offset};
 use crate::rules::Kind;
 use crate::world::{HouseId, ObjectId, Pos, Target, World};
 
@@ -511,51 +512,6 @@ pub(crate) fn count_limits(
     out
 }
 
-/// Gives a newly created object its spawn controller (S-0506 claim 1):
-/// N slots, each with a new docked slot object of the spawned type, owned
-/// by the spawner's house and off the map; the first pass 20 ticks later
-/// (claim 2). `chain` holds the creations in progress, the new spawner's
-/// own type last (S-0611 claim 14 and F5).
-pub(crate) fn created_in(w: &mut World, id: ObjectId, chain: &mut crate::objects::Chain) {
-    let Some(r) = spawn_rules(w, id) else { return };
-    let t = w.tick;
-    let mut c = SpawnController {
-        // design: #344 (a spawn count above our engine's limit creates the limit's number of slots)
-        slots: vec![Slot::default(); r.count.min(MAX_CREATED_COUNT) as usize],
-        // spec: S-0506 claim 2 (the first pass 20 ticks after the controller is created)
-        next_pass: t.wrapping_add(20),
-        ..Default::default()
-    };
-    if let Some(o) = w.obj_mut(id) {
-        o.spawn = Some(c.clone());
-    }
-    // A spawn controller now exists (#402, `crate::census`).
-    crate::census::forget(w);
-    let owner = w.obj(id).and_then(|o| o.owner);
-    for i in 0..c.slots.len() {
-        if chain.full() {
-            // design: #344 (once the creation set is full, the spawner keeps only the slots it has filled)
-            if let Some(sc) = w.obj_mut(id).and_then(|o| o.spawn.as_mut()) {
-                sc.slots.truncate(i);
-            }
-            break;
-        }
-        // spec: S-0506 claim 1 (each slot at once receives a new docked slot object; no regeneration time on the first fill)
-        // spec: S-0506 claim 1 and S-0611 F5 (in increasing slot index, each slot object's own creation set before the next slot object)
-        let x = new_slot_object(w, id, r.spawned, owner, chain);
-        c.slots[i] = Slot {
-            state: SlotState::Docked,
-            object: Some(x),
-            until: t,
-        };
-        if let Some(o) = w.obj_mut(id)
-            && let Some(sc) = o.spawn.as_mut()
-        {
-            sc.slots[i] = c.slots[i].clone();
-        }
-    }
-}
-
 /// A new slot object of the spawned type, off the map (S-0506 claims 1
 /// and 9).
 fn new_slot_object(
@@ -980,6 +936,9 @@ fn slot_step(w: &mut World, spawner: ObjectId, i: usize) {
         }
         SlotState::Empty => {
             if t >= slot.until {
+                if !w.gameplay_can_create(Kind::Aircraft, r.spawned) {
+                    return;
+                }
                 // spec: S-0506 claim 9 (regeneration over: a new object for the spawner's current house, off the map, docked)
                 let owner = w.obj(spawner).and_then(|o| o.owner);
                 // A fresh creation, outside any other creation in progress (an empty chain, a set of its own).
@@ -1010,7 +969,7 @@ pub fn docks(w: &World, x: ObjectId, spawner: ObjectId) -> bool {
         return false;
     };
     // spec: S-0506 Slot table and Constants (return height margin 20 leptons, signed)
-    a.on_map && a.pos.cell() == s.pos.cell() && a.pos.z - s.pos.z < 20
+    a.on_map && a.pos.cell() == s.pos.cell() && difference(w, a.pos.z, s.pos.z) < 20
 }
 
 fn set_slot(w: &mut World, spawner: ObjectId, i: usize, state: SlotState, until: i32) {
@@ -1023,7 +982,7 @@ fn set_slot(w: &mut World, spawner: ObjectId, i: usize, state: SlotState, until:
 }
 
 /// Makes a slot empty with its countdown ending at `until`.
-fn empty_slot(w: &mut World, spawner: ObjectId, i: usize, until: i32) {
+pub(crate) fn empty_slot(w: &mut World, spawner: ObjectId, i: usize, until: i32) {
     if let Some(c) = controller_mut(w, spawner)
         && let Some(s) = c.slots.get_mut(i)
     {
@@ -1107,11 +1066,11 @@ fn launch(w: &mut World, spawner: ObjectId, i: usize) {
     };
     let fp = crate::combat::position::fire_point(w, spawner, wslot, k);
     // spec: S-0506 claim 7 and Constants (raised by 10 leptons)
-    let mut pos = Pos::new(fp.x, fp.y, fp.z + 10);
+    let mut pos = Pos::new(fp.x, fp.y, offset(w, fp.z, 10));
     let set = rocket_type(w, x);
     if set == Some(RocketSetId::C) {
         // spec: S-0506 claim 7 and Constants (the set-C type: 40 leptons towards map north and map west)
-        pos = Pos::new(pos.x - 40, pos.y - 40, pos.z);
+        pos = Pos::new(offset(w, fp.x, -40), offset(w, fp.y, -40), pos.z);
         // The take-off animation here is cosmetic and no import key names it (S-0506 Import mapping).
     }
     let facing = placement_facing(s.body.value(t));
@@ -1210,7 +1169,7 @@ const REORDER_INTERVAL: i32 = 30;
 /// Releases a slot object (S-0506 claim 12): a missile becomes a kamikaze
 /// with its release cell; an object without the missile-spawn flag starts
 /// to crash at once.
-fn release_object(w: &mut World, x: ObjectId, target: Option<Target>) {
+pub(crate) fn release_object(w: &mut World, x: ObjectId, target: Option<Target>) {
     if !missile_type(w, x) {
         // spec: S-0506 claim 12 (a released object without the missile-spawn flag starts to crash at once, S-0312 claim 16)
         start_crash(w, x);
@@ -1319,51 +1278,40 @@ pub fn reset(w: &mut World, spawner: ObjectId) {
     }
 }
 
-/// The controller clears its slots (S-0506 claim 13), in descending slot
-/// index. The controller target is left as it is (S-0506 r20 claim 13:
-/// clearing the slots does not change it, and the controller's passes go
-/// on while the spawner is seized).
-pub fn clear_slots(w: &mut World, spawner: ObjectId) {
+/// Prepared descending slot list and metadata for iterative slot clearing.
+pub(crate) struct ClearSlotsPlan {
+    pub(crate) slots: Vec<(usize, Slot)>,
+    pub(crate) until: i32,
+    pub(crate) target: Option<Target>,
+}
+
+/// Prepares the descending slot list, regen deadline, and target for
+/// iterative slot clearing ([`crate::objects::clear_slots_iter`]).
+pub(crate) fn prepare_clear_slots(w: &World, spawner: ObjectId) -> Option<ClearSlotsPlan> {
     let t = w.tick;
-    let q = w.rules().quirks;
-    let Some(c) = controller(w, spawner).cloned() else {
-        return;
-    };
+    let c = controller(w, spawner)?;
     let r = spawn_rules(w, spawner).unwrap_or_default();
     // spec: S-0506 claim 13 (regeneration time when the spawner has health below 1 or is out of play, else 0)
     let out = w.obj(spawner).is_none_or(|o| o.health < 1 || !o.on_map);
     let until = if out { t.wrapping_add(r.regen) } else { t };
     // spec: S-0506 claim 13 (crash-start draws in descending slot index); claim 26 (enrollment in descending slot index, without replacing the shared deadline)
-    for i in (0..c.slots.len()).rev() {
-        let slot = c.slots[i].clone();
-        let Some(x) = slot.object else { continue };
-        // The slot is emptied first, so the removals below find no slot.
-        empty_slot(w, spawner, i, until);
-        match slot.state {
-            SlotState::Empty => {}
-            SlotState::Docked | SlotState::Reloading => {
-                // spec: S-0506 claim 13 (docked, reloading: removed silently)
-                remove_silently(w, x);
-            }
-            SlotState::OnRail if q.rail_missile_vanishes_with_spawner => {
-                // spec: S-0506 claim 13 (on the rail: removed silently, no detonation; quirks.rail_missile_vanishes_with_spawner)
-                remove_silently(w, x);
-            }
-            SlotState::OnRail
-            | SlotState::Preparing
-            | SlotState::Attacking
-            | SlotState::Returning => {
-                // spec: S-0506 claim 13 (preparing, attacking, returning, and on the rail with the quirk off: released with the controller target)
-                release_object(w, x, c.target);
-            }
-        }
-    }
+    let slots = (0..c.slots.len())
+        .rev()
+        .map(|i| (i, c.slots[i].clone()))
+        .collect();
+    Some(ClearSlotsPlan {
+        slots,
+        until,
+        target: c.target,
+    })
 }
 
-/// Removes a slot object silently (S-0506 claim 13).
-fn remove_silently(w: &mut World, x: ObjectId) {
-    crate::combat::flying::unregister(w, x);
-    crate::objects::remove(w, x);
+/// The controller clears its slots (S-0506 claim 13), in descending slot
+/// index, iteratively without call-stack recursion. The controller target
+/// is left as it is (S-0506 r20 claim 13: clearing the slots does not
+/// change it, and the controller's passes go on while the spawner is seized).
+pub fn clear_slots(w: &mut World, spawner: ObjectId) {
+    crate::objects::clear_slots_iter(w, spawner);
 }
 
 /// The spawner changed house (S-0506 claim 13: mind control, capture).
@@ -1387,15 +1335,20 @@ pub fn killed(w: &mut World, id: ObjectId) {
 }
 
 /// An object is about to be removed from play (S-0506 claims 9, 11 and
-/// 13): a spawner clears its slots; a slot object is announced as lost;
-/// controllers whose target it is clear it, and reset unless a pending
-/// target waits (then their next pass decides, claims 5 and 11).
+/// 13): a spawner clears its slots iteratively; a slot object is announced
+/// as lost; controllers whose target it is clear it, and reset unless a
+/// pending target waits (then their next pass decides, claims 5 and 11).
 pub fn removing(w: &mut World, id: ObjectId) {
     settle_waiting(w);
     if w.obj(id).is_some_and(|o| o.spawn.is_some()) {
         // spec: S-0506 claim 13 (the spawner removed)
         clear_slots(w, id);
     }
+    finish_removing(w, id);
+}
+
+/// Finishes `removing` after any spawner slots have been cleared iteratively.
+pub(crate) fn finish_removing(w: &mut World, id: ObjectId) {
     lost(w, id);
     w.spawned.launcher.remove(&id);
     // spec: S-0506 claim 26 (removing an enrolled aircraft keeps the others' relative order)
@@ -1419,7 +1372,7 @@ pub fn target_leaves_play(w: &mut World, id: ObjectId) {
 
 /// Clear requests recorded earlier are settled before the loss rules read
 /// pending and controller targets.
-fn settle_waiting(w: &mut World) {
+pub(crate) fn settle_waiting(w: &mut World) {
     // No spawn controller anywhere: the walk below would find none (#402).
     if crate::census::none(w, crate::census::Held::Spawner) {
         return;
@@ -1496,6 +1449,16 @@ pub fn lost(w: &mut World, x: ObjectId) {
     let Some(spawner) = w.spawned.launcher.get(&x).copied() else {
         return;
     };
+    let Some(o) = w.obj(x) else { return };
+    // spec: S-0506 claim 9 (health below 1, a kamikaze, or a rocket type: empty with the regeneration countdown; otherwise unchanged)
+    if o.health < 1 || kamikaze(w, x) || rocket_type(w, x).is_some() {
+        regenerate_slot(w, spawner, x);
+    }
+}
+
+/// Start regeneration only if the launcher still holds this exact object.
+/// A script can permanently remove even a healthy aircraft without a kill.
+pub(crate) fn regenerate_slot(w: &mut World, spawner: ObjectId, x: ObjectId) {
     let Some(c) = controller(w, spawner) else {
         return;
     };
@@ -1506,12 +1469,9 @@ pub fn lost(w: &mut World, x: ObjectId) {
     else {
         return;
     };
-    let Some(o) = w.obj(x) else { return };
-    // spec: S-0506 claim 9 (health below 1, a kamikaze, or a rocket type: empty with the regeneration countdown; otherwise unchanged)
-    if o.health < 1 || kamikaze(w, x) || rocket_type(w, x).is_some() {
-        let r = spawn_rules(w, spawner).unwrap_or_default();
-        empty_slot(w, spawner, i, w.tick.wrapping_add(r.regen));
-    }
+    // spec: S-0506 claim 9 (empty with the spawner type's regeneration countdown)
+    let r = spawn_rules(w, spawner).unwrap_or_default();
+    empty_slot(w, spawner, i, w.tick.wrapping_add(r.regen));
 }
 
 // ---------------------------------------------------------------------

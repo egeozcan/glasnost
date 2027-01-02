@@ -116,18 +116,33 @@ pub fn house_colours(house: Colour, spread: Colour) -> Colours {
     [house, house.map(|c| c / 2), spread]
 }
 
+/// Maximum live disc lasers allowed in capped gameplay-scripted matches.
+pub const MAX_SCRIPTED_DISCS: usize = 512; // nocite: design: bounded live disc lasers in capped scripted matches
+
 /// A shot with a disc-laser weapon (claim 12): the disc laser is made, newest
-/// first, holding the start ring point of F4.
-pub fn shot(w: &mut World, firer: ObjectId, weapon: WeaponId, target: Target, damage: i32) {
+/// first, holding the start ring point of F4. Returns `false` if refused by
+/// capped gameplay resource limits.
+pub fn shot(w: &mut World, firer: ObjectId, weapon: WeaponId, target: Target, damage: i32) -> bool {
+    let capped = w.object_cap_active();
+    if capped && (w.discs.len() >= MAX_SCRIPTED_DISCS || !w.consume_scripted_secondary()) {
+        return false;
+    }
     let q = w.rules().quirks;
     let from = w.reference_point(firer);
     let to = crate::combat::range::target_point(w, target);
     // spec: S-0615 F4 (f, the direction from the firer to the target at the shot, S-0204 claim 8)
-    let f = direction(
-        i64::from(to.x - from.x),
-        i64::from(to.y - from.y),
-        q.table_direction,
-    );
+    let (dx, dy) = if capped {
+        (
+            i64::from(to.x) - i64::from(from.x),
+            i64::from(to.y) - i64::from(from.y),
+        )
+    } else {
+        (
+            i64::from(to.x.wrapping_sub(from.x)),
+            i64::from(to.y.wrapping_sub(from.y)),
+        )
+    };
+    let f = direction(dx, dy, q.table_direction);
     let disc = Disc {
         firer,
         target,
@@ -145,6 +160,7 @@ pub fn shot(w: &mut World, firer: ObjectId, weapon: WeaponId, target: Target, da
         event: DiscEvent::Shot,
         pos: from,
     });
+    true
 }
 
 /// Whether an object is still held by a disc laser (claim 14): it exists

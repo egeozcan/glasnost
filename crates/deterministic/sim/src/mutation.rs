@@ -301,6 +301,17 @@ pub struct MutationWorld {
     /// Refused victims still playing die-2, with the position their removal
     /// frees again (`quirks.refused_mutation_frees_position`).
     pub refused: BTreeMap<ObjectId, Freed>,
+    /// Number of infantry-making animations temporarily removed from `makers`
+    /// while their turn runs, so live-animation capacity checks count them.
+    #[serde(skip)]
+    in_turn: usize,
+}
+
+impl MutationWorld {
+    /// Total live infantry-making animations, including any temporarily popped for `turn`.
+    pub(crate) fn live_count(&self) -> usize {
+        self.makers.len().saturating_add(self.in_turn)
+    }
 }
 
 /// What became of an infantry-making animation (presentation and
@@ -489,10 +500,16 @@ pub fn start(
         }
         return Some(id);
     }
+    if w.object_cap_active() && crate::anims::live_cap_reached(w) {
+        return None;
+    }
     // spec: S-0109 claim 29 and S-0202 claim 10 (the creation and start-event draws at the creation)
     let drawn = crate::load::anim_created(w, &a.name, Some((pos.x, pos.y, pos.z)), true);
+    if w.object_cap_active() && crate::anims::live_cap_reached(w) {
+        return None;
+    }
     let play = playback(w, a);
-    let id = w.new_id();
+    let id = w.try_new_id()?;
     let aq = AnimQuirks::from(&w.rules().quirks);
     let t = w.tick;
     let mut env = SimEnv {
@@ -875,6 +892,9 @@ pub(crate) fn try_make(
     };
     // spec: S-0611 claim 10 (a fresh object of the made type: full health, starting experience under S-0311 claim 11, no passengers, no inherited order)
     // spec: S-0611 claim 14 and F5 (the attempt creates the whole creation set, refused or not, every member owned by the attempt's house; the position-choice draw comes after the whole set)
+    if !w.gameplay_can_create(Kind::Infantry, ty) {
+        return Attempt::Refused;
+    }
     let unit = crate::objects::create(w, Kind::Infantry, ty, Some(house));
     if !place(w, unit, pos) {
         // spec: S-0611 claims 11 and 14 (no unit appears; our engine builds none of the creation set, a documented departure; the set's creation draws, then the position-choice draw where claim 10's choice applies, are not undone)
@@ -894,9 +914,15 @@ pub(crate) fn try_make(
 /// An infantry-making animation's turn (claims 8 to 12; S-0109 claims 5,
 /// 15 and 16).
 pub fn turn(w: &mut World, id: ObjectId) {
-    let Some(mut m) = w.mutation.makers.remove(&id) else {
+    let Some(m) = w.mutation.makers.remove(&id) else {
         return;
     };
+    w.mutation.in_turn += 1;
+    turn_body(w, id, m);
+    w.mutation.in_turn -= 1;
+}
+
+fn turn_body(w: &mut World, id: ObjectId, mut m: Maker) {
     let rules = w.rules_arc();
     let seize = rules.quirks.infantry_animation_occupancy;
     let making = |m: &Maker| {

@@ -88,18 +88,69 @@
         "required": ["file"],
         "properties": {
           "file": { "$ref": "#/$defs/lua" },
+          "api_version": {
+            "description": "Gameplay Lua API profile (1 for legacy, 2 for full custom game-mode engine; inferred as 2 when v2 events or flags are declared).",
+            "type": "integer",
+            "enum": [1, 2]
+          },
           "events": {
             "type": "array",
             "uniqueItems": true,
-            "items": { "enum": ["start", "entered", "captured", "damaged", "destroyed"] }
+            "items": {
+              "enum": [
+                "start",
+                "entered",
+                "captured",
+                "damaged",
+                "destroyed",
+                "building_constructed",
+                "building_sold",
+                "building_captured",
+                "building_damaged",
+                "building_destroyed",
+                "production_queued",
+                "production_completed",
+                "production_cancelled",
+                "weapon_fired",
+                "superweapon_launched",
+                "house_defeated",
+                "victory"
+              ]
+            }
           },
           "every": {
             "description": "Append a timer event at each multiple of this many completed ticks.",
             "type": "integer", "minimum": 1, "maximum": 1000000
           },
           "units": {
-            "description": "Include a bounded roster of both sides in each batch.",
+            "description": "Include a bounded roster of live units in each batch.",
             "type": "boolean", "default": false
+          },
+          "buildings": {
+            "description": "Include a bounded roster of live buildings in each batch (v2).",
+            "type": "boolean", "default": false
+          },
+          "houses": {
+            "description": "Include the houses snapshot in each batch (v2).",
+            "type": "boolean", "default": false
+          },
+          "override_victory": {
+            "description": "Suppress default elimination checks so scripts control match outcomes (v2).",
+            "type": "boolean", "default": false
+          }
+        },
+        "if": {
+          "required": ["api_version"],
+          "properties": { "api_version": { "const": 1 } }
+        },
+        "then": {
+          "properties": {
+            "events": {
+              "items": { "enum": ["start", "entered", "captured", "damaged", "destroyed"] }
+            },
+            "buildings": { "const": false },
+            "houses": { "const": false },
+            "override_victory": { "const": false }
           }
         },
         "anyOf": [

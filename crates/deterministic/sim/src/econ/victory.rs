@@ -542,6 +542,21 @@ pub fn house_update(w: &mut World, h: HouseId) {
     if !w.econ.end.active || crate::deathmatch::active(w) {
         return;
     }
+    if w.override_victory() {
+        // Under gameplay victory override, suppress automatic elimination while
+        // keeping explicit player surrender working (checked after tick/contender
+        // guards so a tick-0 surrender executes on tick 1 instead of being lost).
+        if w.tick < 1 || w.econ.end.finished || !contender(w, h) {
+            return;
+        }
+        if result(w, h).is_some_and(|r| r.doomed) {
+            if let Some(r) = result_mut(w, h) {
+                r.doomed = false;
+            }
+            defeat(w, h);
+        }
+        return;
+    }
     if result(w, h).is_some_and(|r| r.doomed) {
         if let Some(r) = result_mut(w, h) {
             r.doomed = false;
@@ -580,7 +595,36 @@ pub fn commit(w: &mut World) {
 /// The defeat of a house (claim 5): its objects destroyed, the house marked
 /// defeated, its reveal and radar, then the end test.
 pub fn defeat(w: &mut World, h: HouseId) {
-    destroy_all(w, h);
+    defeat_with_destroy(w, h, true);
+}
+
+/// Scripted defeat of a player house from gameplay Lua. Marks the house
+/// defeated, reveals its map/radar, optionally destroys its objects, and
+/// only runs the automatic `no_hostile_pair` end test when `override_victory`
+/// is not active.
+pub fn defeat_scripted(w: &mut World, h: HouseId, destroy_units: bool) {
+    if w.econ.end.committed || w.econ.end.finished || !contender(w, h) {
+        return;
+    }
+    defeat_with_destroy(w, h, destroy_units);
+    // Lock external unit/building control for houses defeated via gameplay script
+    // (critical when `destroy_units == false` preserves surviving objects) without
+    // altering legacy non-scripted S-0213 claim 11/15 order semantics.
+    w.gameplay_ext_mut().defeated_locked.insert(h);
+    let hi = usize::from(h.0);
+    if hi < w.houses.len() {
+        let pending = std::mem::take(&mut w.houses[hi].pending);
+        w.houses[hi].pending = pending
+            .into_iter()
+            .filter(|o| crate::orders::keep_pending_when_defeated(w, o))
+            .collect();
+    }
+}
+
+fn defeat_with_destroy(w: &mut World, h: HouseId, destroy_units: bool) {
+    if destroy_units {
+        destroy_all(w, h);
+    }
     let tick = w.tick;
     let q = w.rules().quirks;
     let delay = rules(w).delay;
@@ -592,6 +636,9 @@ pub fn defeat(w: &mut World, h: HouseId) {
     }
     // spec: S-0414 claim 5, S-0409 claim 15 and S-0410 claim 1 (the whole map explored and radar on, at once)
     crate::econ::radar::on_defeat(w, h);
+    if w.gameplay_events.is_some() {
+        crate::gameplay::house_defeated(w, h);
+    }
     if ended(w) {
         // spec: S-0414 claim 16 (a defeat tested in the final tick changes neither the committed result nor the expiry, whatever quirks.defeat_during_end_delay)
         if w.econ.end.committed {
@@ -609,9 +656,37 @@ pub fn defeat(w: &mut World, h: HouseId) {
         }
         return;
     }
+    if w.override_victory() {
+        return;
+    }
     // spec: S-0414 claims 5 and 6 (the end test of the same defeat)
     if no_hostile_pair(w) {
         end(w);
+    }
+}
+
+/// Commits a custom gameplay match outcome. Every player house in `winners`
+/// receives `Verdict::Win`; all other non-removed, non-observer player houses
+/// receive `Verdict::Loss` (pass `&[]` for a draw). Finalizes on the next tick
+/// (or at the end of tick 0 when called during the `start` batch).
+pub fn declare_outcome(w: &mut World, winners: &[HouseId]) {
+    if w.econ.end.committed || w.econ.end.finished {
+        return;
+    }
+    let tick = w.tick;
+    w.econ.end.ended = Some(tick);
+    w.econ.end.over = Some(tick);
+    w.econ.end.committed = true;
+    for (i, h) in w.houses.iter_mut().enumerate() {
+        if h.role != HouseRole::Player || h.removed || h.econ.setup.observer {
+            continue;
+        }
+        let hid = HouseId(i as u8);
+        h.econ.result.verdict = Some(if winners.contains(&hid) {
+            Verdict::Win
+        } else {
+            Verdict::Loss
+        });
     }
 }
 
@@ -645,6 +720,9 @@ pub(crate) fn end(w: &mut World) {
         } else {
             Verdict::Win
         });
+    }
+    if w.gameplay_events.is_some() {
+        crate::gameplay::victory_ended(w);
     }
 }
 
@@ -864,6 +942,44 @@ pub fn alliance(w: &mut World, house: HouseId, other: HouseId) {
     }
     // spec: S-0409 claim 2 and Edge cases (the sights follow the new alliances)
     crate::econ::shroud::alliance_changed(w);
+}
+
+/// Gameplay-scripted alliance change between two distinct non-removed houses.
+/// When `mutual` is true, updates both directions.
+pub fn set_ally_scripted(w: &mut World, a: HouseId, b: HouseId, allied: bool, mutual: bool) {
+    if a == b
+        || usize::from(a.0) >= w.houses.len()
+        || usize::from(b.0) >= w.houses.len()
+        || w.houses[usize::from(a.0)].removed
+        || w.houses[usize::from(b.0)].removed
+    {
+        return;
+    }
+    let pairs: &[(HouseId, HouseId)] = if mutual { &[(a, b), (b, a)] } else { &[(a, b)] };
+    let mut changed = false;
+    for &(from, to) in pairs {
+        if allied {
+            let list = &mut w.houses[usize::from(from.0)].allies;
+            if let Err(pos) = list.binary_search(&to) {
+                list.insert(pos, to);
+                changed = true;
+                crate::combat::acquire::alliance_anger(w, from, to, true);
+                drop_allied_targets(w, from);
+                crate::threat::rebuild(w, from);
+            }
+        } else {
+            let list = &mut w.houses[usize::from(from.0)].allies;
+            if let Ok(pos) = list.binary_search(&to) {
+                list.remove(pos);
+                changed = true;
+                crate::combat::acquire::alliance_anger(w, from, to, false);
+                crate::threat::rebuild(w, from);
+            }
+        }
+    }
+    if changed {
+        crate::econ::shroud::alliance_changed(w);
+    }
 }
 
 /// Claim 12: A's objects on the map whose current target belongs to a

@@ -599,7 +599,7 @@ impl Brain {
                 let n = crate::power::plant_first_with(
                     w,
                     self.house(),
-                    self.script.plant_output(w),
+                    self.script.own_summary(w).plants,
                     plant,
                     lost,
                     &mut out,

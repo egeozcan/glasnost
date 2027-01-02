@@ -114,7 +114,7 @@ pub struct SlaveState {
     pub recalled: bool,
 }
 
-fn group_type(w: &World, id: ObjectId) -> Option<harvest::GroupType> {
+pub(crate) fn group_type(w: &World, id: ObjectId) -> Option<harvest::GroupType> {
     let o = w.obj(id)?;
     w.rules().econ.harvest.group_of(o.kind, o.type_index)
 }
@@ -225,47 +225,7 @@ pub fn created(w: &mut World, id: ObjectId) {
     let Some(t) = w.obj(id).map(|o| (o.kind, o.type_index)) else {
         return;
     };
-    created_in(w, id, &mut crate::objects::Chain::rooted(t));
-}
-
-/// [`created`] inside a creation set whose enclosing creations, the new
-/// master's own type last, are `chain` (S-0611 claim 14 and F5).
-pub(crate) fn created_in(w: &mut World, id: ObjectId, chain: &mut crate::objects::Chain) {
-    let Some(g) = group_type(w, id) else { return };
-    // spec: S-0402 claim 19 (owned by the miner's house)
-    let owner = w.obj(id).and_then(|o| o.owner);
-    let t = w.tick;
-    let mut members = Vec::new();
-    // spec: S-0402 claim 19 (a positive count N creates N infantry of the named type; 0 or less creates none)
-    // design: #344 (a slave count above our engine's limit creates the limit's number of slaves)
-    for _ in 0..g.count.clamp(0, crate::spawn::MAX_CREATED_COUNT) {
-        if chain.full() {
-            // design: #344 (once the creation set is full, the master keeps only the slaves it has made)
-            break;
-        }
-        // spec: S-0402 claim 19 and S-0611 F5 (in place order, each slave's own creation set before the next slave)
-        let s = new_slave(w, id, g.slave, owner, chain);
-        // spec: S-0402 claim 19 (they start ready, inside and off the map)
-        members.push(Member {
-            id: Some(s),
-            inside: true,
-            ready: true,
-            since: t,
-        });
-    }
-    if let Some(o) = w.obj_mut(id) {
-        o.econ.group = Some(SlaveGroup {
-            slave_type: g.slave,
-            regen: g.regen,
-            reload: g.reload,
-            members,
-            // spec: S-0402 claim 21 (a new group is at rest, with last-rest tick 0)
-            state: GroupState::AtRest,
-            last_rest: 0,
-            // spec: S-0402 claim 21 (its first group update becomes due 10 ticks after creation)
-            next_update: t.wrapping_add(PERIOD),
-        });
-    }
+    crate::objects::fill_slaves(w, id, &mut crate::objects::Chain::rooted(t));
 }
 
 /// A conversion hands the group of `from` to `to` (S-0415 claims 6 and
@@ -369,71 +329,103 @@ enum End<'a> {
     Removed,
 }
 
-/// Ends a detached group (S-0312 claims 30 and 31; S-0408 claim 10a).
-fn end_group(w: &mut World, g: SlaveGroup, how: End<'_>) {
-    let hit = match how {
-        End::Killed(h) => Some(h),
-        End::Sold | End::Removed => None,
+/// Owned representation of how a detached slave group ends, for iterative
+/// stack-safe removal in [`crate::objects::end_slave_group_iter`].
+#[derive(Clone, Copy)]
+pub(crate) enum EndKind {
+    /// A killing hit on the master (S-0312 claim 30), with pre-resolved attacker.
+    Killed {
+        hit: Hit,
+        attacker: Option<ObjectId>,
+        attacker_house: Option<HouseId>,
+    },
+    /// A true sale of a building master (S-0408 claim 10a).
+    Sold,
+    /// Any other removal of the master without a killing hit, a failed
+    /// pack-up included (S-0312 claim 31; S-0415 claim 11).
+    Removed,
+}
+
+/// Processes one member `s` of an ending slave group. Returns `Some(s)` when
+/// `s` was off-map (inside) and must be removed iteratively by the caller.
+pub(crate) fn end_group_member(w: &mut World, s: ObjectId, how: EndKind) -> Option<ObjectId> {
+    let so = w.obj(s).cloned()?;
+    // spec: S-0312 claims 30 and 31 and S-0408 claim 10a (every existing slave loses its master; the group makes no further replacements)
+    if let Some(ob) = w.obj_mut(s) {
+        ob.econ.slave = None;
+    }
+    if !so.on_map {
+        match how {
+            EndKind::Killed {
+                hit,
+                attacker,
+                attacker_house,
+            } => {
+                // spec: S-0312 claim 30 (a slave inside is destroyed, credited to the killing hit's known attacker; claim 29's common group of notifications)
+                crate::combat::death::destruction_raises(w, s, &hit);
+                // spec: S-0312 claim 30 (credited to the killing hit's known attacker, if any) and S-0414 claim 21 (a destruction that is not a hit counts for the house of the credited object)
+                crate::upgrades::destroyed(w, s, attacker_house);
+                super::stats::destruction(w, s, super::stats::Credit::object(attacker));
+            }
+            // spec: S-0312 claim 31 (destroyed without attacker credit, with claim 30's common destruction notifications; no death effects of its own)
+            // spec: S-0408 claim 10a (a sold master's slave inside is destroyed without being placed: a loss for its current house without attacker credit, S-0414 claim 21, and claim 29's common group without an attacker; no death effects of its own; Q-0440)
+            EndKind::Removed | EndKind::Sold => {
+                crate::combat::death::destruction_raises(w, s, &no_attacker_hit(w, 0));
+                super::stats::destruction(w, s, super::stats::Credit::Nobody);
+            }
+        }
+        // spec: S-0312 claims 30 and 31 and S-0408 claim 10a (a slave inside is destroyed and removed without being placed; the notifications' actions finish first)
+        return Some(s);
+    }
+    // spec: S-0312 claim 30 (with a known attacker: the attacker's current house, even an ally of the master's; otherwise the first civilian-side house); claim 31 and S-0408 claim 10a (the first civilian-side house)
+    let recipient = match how {
+        EndKind::Killed {
+            attacker_house: Some(h),
+            ..
+        } => Some(h),
+        _ => civilian_recipient(w),
     };
-    // spec: S-0312 claim 30 (an attacking house supplied without an attacker object does not stand in for it)
-    let attacker = hit.and_then(|h| h.attacker).filter(|&a| w.obj(a).is_some());
-    let attacker_house = attacker.and_then(|a| w.obj(a)).and_then(|a| a.owner);
-    for m in &g.members {
-        let Some(s) = m.id else { continue };
-        let Some(so) = w.obj(s).cloned() else {
-            continue;
-        };
-        // spec: S-0312 claims 30 and 31 and S-0408 claim 10a (every existing slave loses its master; the group makes no further replacements)
-        if let Some(ob) = w.obj_mut(s) {
-            ob.econ.slave = None;
+    match recipient {
+        Some(h) => {
+            // spec: S-0312 claims 30 and 31 and S-0408 claim 10a (a transferred slave: target and destination cleared, guard queued)
+            free_to_guard(w, s);
+            if so.owner != Some(h) {
+                // spec: S-0601 claim 11 (the switch-off release comes first, from the house the controller still has)
+                crate::mind::owner_changing(w, s);
+                if let Some(ob) = w.obj_mut(s) {
+                    ob.owner = Some(h);
+                }
+                super::events::owner_changed(w, s, so.owner);
+            }
+            // spec: S-0312 claims 30 and 31 and S-0408 claim 10a (a successful transfer requests cheer, S-0107 claim 21, after the target and destination reset; not forced, S-0107 claim 6)
+            crate::infantry::request(w, s, crate::infantry::Seq::Cheer, false);
         }
-        if !so.on_map {
-            match how {
-                End::Killed(h) => {
-                    // spec: S-0312 claim 30 (a slave inside is destroyed, credited to the killing hit's known attacker; claim 29's common group of notifications)
-                    crate::combat::death::destruction_raises(w, s, h);
-                    // spec: S-0312 claim 30 (credited to the killing hit's known attacker, if any) and S-0414 claim 21 (a destruction that is not a hit counts for the house of the credited object)
-                    crate::upgrades::destroyed(w, s, attacker_house);
-                    super::stats::destruction(w, s, super::stats::Credit::object(attacker));
-                }
-                // spec: S-0312 claim 31 (destroyed without attacker credit, with claim 30's common destruction notifications; no death effects of its own)
-                // spec: S-0408 claim 10a (a sold master's slave inside is destroyed without being placed: a loss for its current house without attacker credit, S-0414 claim 21, and claim 29's common group without an attacker; no death effects of its own; Q-0440)
-                End::Removed | End::Sold => {
-                    crate::combat::death::destruction_raises(w, s, &no_attacker_hit(w, 0));
-                    super::stats::destruction(w, s, super::stats::Credit::Nobody);
-                }
-            }
-            // spec: S-0312 claims 30 and 31 and S-0408 claim 10a (a slave inside is destroyed and removed without being placed; the notifications' actions finish first)
-            crate::objects::remove(w, s);
-            continue;
-        }
-        // spec: S-0312 claim 30 (with a known attacker: the attacker's current house, even an ally of the master's; otherwise the first civilian-side house); claim 31 and S-0408 claim 10a (the first civilian-side house)
-        let recipient = match (hit, attacker_house) {
-            (Some(_), Some(h)) => Some(h),
-            _ => civilian_recipient(w),
-        };
-        match recipient {
-            Some(h) => {
-                // spec: S-0312 claims 30 and 31 and S-0408 claim 10a (a transferred slave: target and destination cleared, guard queued)
-                free_to_guard(w, s);
-                if so.owner != Some(h) {
-                    // spec: S-0601 claim 11 (the switch-off release comes first, from the house the controller still has)
-                    crate::mind::owner_changing(w, s);
-                    if let Some(ob) = w.obj_mut(s) {
-                        ob.owner = Some(h);
-                    }
-                    super::events::owner_changed(w, s, so.owner);
-                }
-                // spec: S-0312 claims 30 and 31 and S-0408 claim 10a (a successful transfer requests cheer, S-0107 claim 21, after the target and destination reset; not forced, S-0107 claim 6)
-                crate::infantry::request(w, s, crate::infantry::Seq::Cheer, false);
-            }
-            None => {
-                let health = w.obj(s).map_or(0, |o| o.health);
-                // spec: S-0312 claims 30 and 31 and S-0408 claim 10a (no recipient: instead a hit of its current health with the demolition warhead, no attacker, neither marker; no target or destination reset, guard or cheer)
-                crate::combat::damage::apply(w, s, no_attacker_hit(w, health));
-            }
+        None => {
+            let health = w.obj(s).map_or(0, |o| o.health);
+            // spec: S-0312 claims 30 and 31 and S-0408 claim 10a (no recipient: instead a hit of its current health with the demolition warhead, no attacker, neither marker; no target or destination reset, guard or cheer)
+            crate::combat::damage::apply(w, s, no_attacker_hit(w, health));
         }
     }
+    None
+}
+
+/// Ends a detached group iteratively (S-0312 claims 30 and 31; S-0408 claim 10a).
+fn end_group(w: &mut World, g: SlaveGroup, how: End<'_>) {
+    let kind = match how {
+        End::Killed(h) => {
+            // spec: S-0312 claim 30 (an attacking house supplied without an attacker object does not stand in for it)
+            let attacker = h.attacker.filter(|&a| w.obj(a).is_some());
+            let attacker_house = attacker.and_then(|a| w.obj(a)).and_then(|a| a.owner);
+            EndKind::Killed {
+                hit: *h,
+                attacker,
+                attacker_house,
+            }
+        }
+        End::Sold => EndKind::Sold,
+        End::Removed => EndKind::Removed,
+    };
+    crate::objects::end_slave_group_iter(w, g, kind);
 }
 
 /// A hit of `amount` with the demolition warhead, no attacker and neither
@@ -575,6 +567,9 @@ fn place_effects(w: &mut World, id: ObjectId, i: usize) {
     let Some(s) = m.id else {
         // spec: S-0402 claims 21 and 26 (every place whose loss timer has expired, t − a ≥ r, gets a replacement attempt)
         if t.wrapping_sub(m.since) >= g.regen {
+            if !w.gameplay_can_create(Kind::Infantry, g.slave_type) {
+                return;
+            }
             // spec: S-0402 claim 23 (a replacement belongs to the master's current house)
             let owner = w.obj(id).and_then(|o| o.owner);
             // A fresh creation, outside any other creation in progress (an empty chain, a set of its own).

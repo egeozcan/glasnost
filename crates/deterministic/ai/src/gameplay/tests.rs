@@ -1,6 +1,6 @@
 //! Original scenarios for the gameplay API. See also the native/wasm gate.
 use super::*;
-use crate::{fixture, game::Game, lua_host::Scalar};
+use crate::{fixture, game::Game};
 use glasnost_sim::combat::{
     damage::{self, Hit},
     weapon,
@@ -113,9 +113,9 @@ fn roster_and_event_handles_expose_current_combat_state_without_granting_writes(
     ])
     .unwrap();
     let before = glasnost_sim::save::state_hash(&w);
-    scripts.before_tick(&mut w);
+    scripts.before_tick(&mut w, 193);
     assert_eq!(scripts.faults().next(), None);
-    assert_eq!(scripts.states[0].memory["saw_unit"], Scalar::Bool(true));
+    assert_eq!(scripts.states[0].memory.0["saw_unit"], MemValue::Bool(true));
     assert_eq!(glasnost_sim::save::state_hash(&w), before);
 
     // Sample existing handles at dispatch, even if fields changed since the hit.
@@ -128,9 +128,9 @@ fn roster_and_event_handles_expose_current_combat_state_without_granting_writes(
         c.rearm_until = rearm;
     }
     w.tick = 2;
-    scripts.after_tick(&mut w);
+    scripts.after_tick(&mut w, 193);
     assert_eq!(scripts.faults().next(), None);
-    assert_eq!(scripts.states[1].memory["saw_hit"], Scalar::Bool(true));
+    assert_eq!(scripts.states[1].memory.0["saw_hit"], MemValue::Bool(true));
 }
 
 // spec: S-0302 F1 and F2, S-0520 claims 19–20, S-0207 F2, S-0208.
@@ -168,10 +168,13 @@ fn a_real_handle_controls_the_unit_even_after_mutating_its_lua_copy() {
     "#,
     )])
     .unwrap();
-    scripts.before_tick(&mut w);
+    scripts.before_tick(&mut w, 193);
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(scripts.notices, ["Boost ready"]);
-    assert_eq!(scripts.states[0].memory["id"], Scalar::Int(i64::from(id.0)));
+    assert_eq!(
+        scripts.states[0].memory.0["id"],
+        MemValue::Int(i64::from(id.0))
+    );
     assert_eq!(w.obj(id).unwrap().health, 78);
     assert!(shot > 0 && walk > 0);
     assert_eq!(damage::shot_damage(&w, id, gun), 2 * shot);
@@ -224,7 +227,7 @@ fn entry_capture_and_hits_are_a_single_ordered_batch_with_live_handles() {
     .unwrap()])
     .unwrap();
     let source = cart(&w);
-    scripts.before_tick(&mut w);
+    scripts.before_tick(&mut w, 193);
     let id = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 0, testkit::cell(0, 0), 0);
     w.obj_mut(id).unwrap().owner = Some(HouseId(1));
     econ::events::owner_changed(&mut w, id, Some(HouseId(0)));
@@ -235,18 +238,18 @@ fn entry_capture_and_hits_are_a_single_ordered_batch_with_live_handles() {
     hit(&mut w, id, Some(source), 500);
     w.effects.clear();
     w.tick = 1;
-    scripts.after_tick(&mut w);
+    scripts.after_tick(&mut w, 193);
     assert!(w.gameplay_events.is_none());
     assert_eq!(scripts.faults().next(), None);
-    let m = &scripts.states[0].memory;
+    let m = &scripts.states[0].memory.0;
     assert_eq!(
         m["names"],
-        Scalar::Text("entered captured captured damaged destroyed timer ".into())
+        MemValue::Text("entered captured captured damaged destroyed timer ".into())
     );
-    assert_eq!(m["calls"], Scalar::Int(1));
+    assert_eq!(m["calls"], MemValue::Int(1));
     assert_eq!(scripts.activations(), [1]); // Many events and a timer, one committed batch.
-    assert_eq!(m["owners"], Scalar::Bool(true));
-    assert_eq!(m["facts"], Scalar::Bool(true));
+    assert_eq!(m["owners"], MemValue::Bool(true));
+    assert_eq!(m["facts"], MemValue::Bool(true));
     assert_eq!(
         percent(w.obj(source).unwrap().combat.firepower_mult, w.rules().mode),
         180
@@ -260,21 +263,21 @@ fn quiet_ticks_and_unsubscribed_events_do_not_invoke_lua() {
     let mut scripts =
         Scripts::new(&[Program::compile("missing()", &["damaged"], None, true).unwrap()]).unwrap();
     for _ in 0..5 {
-        scripts.before_tick(&mut w);
+        scripts.before_tick(&mut w, 193);
         hit(&mut w, id, None, -10);
         w.tick += 1;
-        scripts.after_tick(&mut w);
+        scripts.after_tick(&mut w, 193);
         assert_eq!(scripts.faults().next(), None);
     }
-    scripts.before_tick(&mut w);
+    scripts.before_tick(&mut w, 193);
     hit(&mut w, id, None, 2);
     w.tick += 1;
-    scripts.after_tick(&mut w);
+    scripts.after_tick(&mut w, 193);
     assert_eq!(
         scripts.faults().next(),
         Some((1, 6, Fault::Vm(VmFault::Runtime(Some(1)))))
     );
-    scripts.before_tick(&mut w);
+    scripts.before_tick(&mut w, 193);
     assert!(w.gameplay_events.is_none());
 }
 
@@ -308,7 +311,7 @@ fn no_access_and_no_leaks_across_scripts_or_ticks() {
         .unwrap(),
     ])
     .unwrap();
-    scripts.before_tick(&mut w);
+    scripts.before_tick(&mut w, 193);
     let id = w
         .objects
         .values()
@@ -317,10 +320,10 @@ fn no_access_and_no_leaks_across_scripts_or_ticks() {
         .id;
     assert_eq!(w.obj(id).unwrap().health, 12);
     w.tick += 1;
-    scripts.after_tick(&mut w);
+    scripts.after_tick(&mut w, 193);
     assert_eq!(scripts.faults().next(), None);
-    assert_eq!(scripts.states[0].memory["runs"], Scalar::Int(2));
-    assert_eq!(scripts.states[1].memory["hp"], Scalar::Int(9));
+    assert_eq!(scripts.states[0].memory.0["runs"], MemValue::Int(2));
+    assert_eq!(scripts.states[1].memory.0["hp"], MemValue::Int(9));
     assert_eq!(w.obj(id).unwrap().health, 12);
 }
 
@@ -337,7 +340,7 @@ fn rejected_batches_commit_neither_early_commands_notices_nor_memory() {
         ("memory = {}", Fault::Vm(VmFault::State)),
         ("memory.k = '\\255'", Fault::Vm(VmFault::State)),
         (
-            "for i in range(1,65) do memory['v' .. i] = true end",
+            "for i in range(1,257) do memory['v' .. i] = true end",
             Fault::Vm(VmFault::State),
         ),
         ("unit.set_health({id=game.units[1].id}, 1)", Fault::Target),
@@ -367,7 +370,7 @@ fn rejected_batches_commit_neither_early_commands_notices_nor_memory() {
             program("game.notify('ok')"),
         ])
         .unwrap();
-        scripts.before_tick(&mut w);
+        scripts.before_tick(&mut w, 193);
         assert_eq!(
             scripts.faults().collect::<Vec<_>>(),
             [(1, 0, fault)],
@@ -384,7 +387,7 @@ fn notices_are_bounded_and_unsupported_movement_has_no_speed_handle() {
     let mut w = testkit::combat_game(193);
     for text in ["''", "'\\n'", "'é'", "42", &format!("'{}'", "x".repeat(97))] {
         let mut scripts = Scripts::new(&[program(&format!("game.notify({text})"))]).unwrap();
-        scripts.before_tick(&mut w);
+        scripts.before_tick(&mut w, 193);
         assert_eq!(
             scripts.faults().next(),
             Some((1, 0, Fault::Message)),
@@ -406,7 +409,7 @@ fn notices_are_bounded_and_unsupported_movement_has_no_speed_handle() {
         id.0
     ))])
     .unwrap();
-    scripts.before_tick(&mut w);
+    scripts.before_tick(&mut w, 193);
     assert_eq!(scripts.faults().next(), Some((1, 0, Fault::Value)));
 }
 
@@ -473,13 +476,13 @@ fn bursts_preserve_the_matching_prefix_independent_subscriptions_and_the_timer()
         "#, &["entered"], None, false).unwrap(),
     ]).unwrap();
     let before = w.obj(id).unwrap().health;
-    scripts.before_tick(&mut w);
+    scripts.before_tick(&mut w, 193);
     for _ in 0..140 {
         hit(&mut w, id, None, 1);
     }
     testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 0, testkit::cell(0, 0), 0);
     w.tick += 1;
-    scripts.after_tick(&mut w);
+    scripts.after_tick(&mut w, 193);
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(scripts.notices, ["fresh"]);
     assert_eq!(w.obj(id).unwrap().health, before - 12);
@@ -510,10 +513,10 @@ fn the_roster_is_bounded_and_event_subjects_outside_it_still_work() {
     )
     .unwrap()])
     .unwrap();
-    scripts.before_tick(&mut w);
+    scripts.before_tick(&mut w, 193);
     let extra = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 0, testkit::cell(0, 0), 0);
     w.tick += 1;
-    scripts.after_tick(&mut w);
+    scripts.after_tick(&mut w, 193);
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(w.obj(extra).unwrap().health, 5);
 }
@@ -551,12 +554,12 @@ fn combat_snapshots_fit_the_vm_budget_at_both_observation_limits() {
     )
     .unwrap()])
     .unwrap();
-    scripts.before_tick(&mut w);
+    scripts.before_tick(&mut w, 193);
     for &[subject, attacker] in ids[256..].as_chunks::<2>().0 {
         hit(&mut w, subject, Some(attacker), 1);
     }
     w.tick += 1;
-    scripts.after_tick(&mut w);
+    scripts.after_tick(&mut w, 193);
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(scripts.activations(), [1]);
 }
@@ -586,10 +589,10 @@ fn a_sparse_map_caps_the_scan_even_when_the_roster_is_not_full() {
     )
     .unwrap()])
     .unwrap();
-    scripts.before_tick(&mut w);
+    scripts.before_tick(&mut w, 193);
     let id = testkit::spawn(&mut w, Kind::Vehicle, "BUGGY", 0, testkit::cell(0, 0), 0);
     w.tick += 1;
-    scripts.after_tick(&mut w);
+    scripts.after_tick(&mut w, 193);
     assert_eq!(scripts.faults().next(), None);
     assert_eq!(w.obj(id).unwrap().health, 8);
 }
@@ -739,12 +742,15 @@ fn program_inputs_and_saved_memory_are_checked_before_execution() {
     extra.push(0);
     assert!(load(&extra, &scripts).is_err());
     let mut bad = Scripts::new(&scripts).unwrap();
-    bad.states[0].memory.insert("a".repeat(129), Scalar::Int(1));
-    assert!(Scripts::restore(&scripts, &bad.encode(Vec::new()), 1).is_err());
-    bad.states[0].memory.clear();
+    bad.states[0]
+        .memory
+        .0
+        .insert("a".repeat(129), MemValue::Int(1));
+    assert!(Scripts::restore(&scripts, &bad.encode(Vec::new()), 1, false).is_err());
+    bad.states[0].memory.0.clear();
     bad.states[0].fault = Some((2, Fault::TooMany));
-    assert!(Scripts::restore(&scripts, &bad.encode(Vec::new()), 1).is_err());
-    assert!(Scripts::restore(&scripts, &[0; 40000], 1).is_err());
+    assert!(Scripts::restore(&scripts, &bad.encode(Vec::new()), 1, false).is_err());
+    assert!(Scripts::restore(&scripts, &[0; 60000], 1, false).is_err());
 }
 
 #[test]
@@ -760,18 +766,25 @@ fn restored_batches_must_be_possible_at_the_saved_tick() {
     assert!(load(&g.save_and_state_hash().0, &start).is_err());
 
     let valid = |scripts: &Scripts, ticks| {
-        Scripts::restore(&scripts.programs, &scripts.encode(Vec::new()), ticks).is_ok()
+        Scripts::restore(
+            &scripts.programs,
+            &scripts.encode(Vec::new()),
+            ticks,
+            scripts.has_ext_state(),
+        )
+        .is_ok()
     };
     let mut scripts = Scripts::new(&start).unwrap();
     assert!(valid(&scripts, 0));
     scripts.states[0]
         .memory
-        .insert("started".into(), Scalar::Int(1));
+        .0
+        .insert("started".into(), MemValue::Int(1));
     assert!(!valid(&scripts, 0));
     assert!(valid(&scripts, 1));
     scripts.states[0].fault = Some((0, Fault::Value));
     assert!(!valid(&scripts, 1)); // A failed start cannot commit memory.
-    scripts.states[0].memory.clear();
+    scripts.states[0].memory.0.clear();
     assert!(!valid(&scripts, 0));
     assert!(valid(&scripts, 1));
     scripts.states[0].fault = Some((1, Fault::Value));
@@ -779,7 +792,10 @@ fn restored_batches_must_be_possible_at_the_saved_tick() {
 
     let timer = Program::compile("memory.n = game.tick", &[], Some(5), false).unwrap();
     let mut scripts = Scripts::new(&[timer]).unwrap();
-    scripts.states[0].memory.insert("n".into(), Scalar::Int(5));
+    scripts.states[0]
+        .memory
+        .0
+        .insert("n".into(), MemValue::Int(5));
     assert!(!valid(&scripts, 4));
     assert!(valid(&scripts, 5));
     scripts.states[0].fault = Some((5, Fault::TooMany));

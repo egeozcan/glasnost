@@ -205,6 +205,9 @@ fn place_survivor(
     c: CellXY,
     top: i32,
 ) -> Option<ObjectId> {
+    if !w.gameplay_can_create(Kind::Infantry, ty) {
+        return None;
+    }
     let id = crate::objects::create(w, Kind::Infantry, ty, owner);
     // spec: S-0312 claims 18 and 24 (the desired point 36 leptons from the cell centre along y: the centre class; S-0208 claim 3 on the ground record, R(0, 3) unless the first row refuses; the building-present flag plays no part)
     let Some(k) =
@@ -378,6 +381,9 @@ pub fn sold(w: &mut World, id: ObjectId) -> i32 {
         let Some(Some(t)) = ty else { continue };
         let owner = src.owner;
         // spec: S-0408 claim 7 (the creation draw once the type is chosen)
+        if !w.gameplay_can_create(Kind::Infantry, t) {
+            continue;
+        }
         let uid = crate::objects::create(w, Kind::Infantry, t, owner);
         // spec: S-0408 claim 7 (R(0, n − 1): one of the foundation cells)
         let k = w.rng.ranged(0, n - 1, half);

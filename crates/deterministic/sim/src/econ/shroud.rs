@@ -521,8 +521,42 @@ fn sight_point(w: &World, id: ObjectId) -> Pos {
 // nocite: our own input validation (#338): far above any field the game data uses; it bounds the cells of one field (about 205 000) and keeps the squares of F4 in range
 pub const MAX_GAP_RADIUS: i32 = 255;
 
-/// A gap field's cells around a centre (claims 11 and 14, F4).
-fn gap_cells(w: &World, centre: CellXY, field: i32) -> Vec<u32> {
+/// Maximum retained cell indices across running gaps and their exploration snapshots.
+// nocite: design: bound gap memory and serialized state across a scripted match
+pub const MAX_SCRIPTED_GAP_CELLS: usize = 65_536;
+
+/// Reserve a full exploration snapshot per player, including houses that
+/// might become hostile later. The cover and hostile counts are fixed grids.
+fn gap_cell_limit(w: &World) -> usize {
+    if w.rules().quirks.gap_end_keeps_cover {
+        MAX_SCRIPTED_GAP_CELLS
+    } else {
+        MAX_SCRIPTED_GAP_CELLS / (1 + player_houses_iter(w).count())
+    }
+}
+
+/// Keep existing fields that fit, in object order, on the first v2 mutation.
+/// Stop the rest normally so the shroud counts stay balanced.
+pub(crate) fn limit_running_gaps(w: &mut World) {
+    let mut remaining = gap_cell_limit(w);
+    let mut stop = Vec::new();
+    for o in w.objects.values() {
+        if let Some(gap) = &o.econ.sight.gap {
+            if gap.cells.len() <= remaining {
+                remaining -= gap.cells.len();
+            } else {
+                stop.push(o.id);
+            }
+        }
+    }
+    for id in stop {
+        stop_gap(w, id);
+    }
+}
+
+/// A gap field's cells around a centre (claims 11 and 14, F4). Refuse a
+/// field as a whole before changing any house's cover or revealed mark.
+fn gap_cells(w: &World, centre: CellXY, field: i32) -> Option<Vec<u32>> {
     let q = w.rules().quirks;
     // spec: S-0409 claim 11 (the gap radius wrapped into −128 … 127, quirks.gap_radius_wrap)
     let r = if q.gap_radius_wrap {
@@ -531,10 +565,23 @@ fn gap_cells(w: &World, centre: CellXY, field: i32) -> Vec<u32> {
         // design: #338 (with the wrap off, a radius past our engine's bound is used as the bound)
         field.min(MAX_GAP_RADIUS)
     };
-    let mut out = Vec::new();
     if r < 0 {
-        return out;
+        return Some(Vec::new());
     }
+    if w.object_cap_active() {
+        // Every point in the bounding square contributes at most one entry,
+        // even when many off-map points map to the same shared index.
+        let side = r as usize * 2 + 1; // spec: S-0409 F4 (offsets −R through R)
+        let mut remaining = gap_cell_limit(w).checked_sub(side * side)?;
+        // Read the serialized fields directly so stopping, ownership changes
+        // and save/load need no separate bookkeeping.
+        for o in w.objects.values() {
+            if let Some(gap) = &o.econ.sight.gap {
+                remaining = remaining.checked_sub(gap.cells.len())?;
+            }
+        }
+    }
+    let mut out = Vec::new();
     let lim = (i64::from(r) + 1) * (i64::from(r) + 1);
     for dy in -r..=r {
         for dx in -r..=r {
@@ -564,7 +611,7 @@ fn gap_cells(w: &World, centre: CellXY, field: i32) -> Vec<u32> {
             }
         }
     }
-    out
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1227,6 +1274,59 @@ pub fn area_reveal(w: &mut World, made_for: HouseId, p: Pos, r: i32) {
     reveal_for(w, made_for, &cells);
 }
 
+/// Re-shrouds cells in `shape(r)` around `cell` for a single player house `h`
+/// (gameplay-mod action), preserving S-0409 S1 invariants (`k`, `g`, marks,
+/// and clearing `SURROUNDED` on the 8 adjacent legal neighbours). Does nothing
+/// while the house has an active spy satellite.
+pub fn area_shroud(w: &mut World, h: HouseId, cell: CellXY, r: i32) {
+    if r <= 0 || hs(w, h).is_none_or(|st| st.spy_sat) {
+        return;
+    }
+    // nocite: design: 8 adjacent cell neighbours per shrouded cell
+    let mut targets: Vec<(usize, [Option<usize>; 8])> = Vec::new();
+    for (dx, dy) in shape_iter(r.min(MAX_RADIUS)) {
+        let c = CellXY::new(cell.x + dx, cell.y + dy);
+        if let Some(i) = idx(w, c) {
+            // nocite: design: 8 adjacent cell neighbours around c
+            let mut nbs = [None; 8];
+            let mut k = 0;
+            for ndy in -1..=1 {
+                for ndx in -1..=1 {
+                    if ndx == 0 && ndy == 0 {
+                        continue;
+                    }
+                    nbs[k] = w.cells.idx(CellXY::new(c.x + ndx, c.y + ndy));
+                    k += 1;
+                }
+            }
+            targets.push((i as usize, nbs));
+        }
+    }
+    let Some(st) = hs_mut(w, h) else {
+        return;
+    };
+    if st.spy_sat {
+        return;
+    }
+    let mut cleared_any = false;
+    for &(i, nbs) in &targets {
+        if st.g[i] == 0 && (st.k[i] == 0 || (st.k[i] == 1 && st.has(i, EXPLORED))) {
+            st.k[i] = 1;
+            st.set(i, EXPLORED, false);
+            st.set(i, SEEN, false);
+            st.set(i, PENDING, false);
+            st.set(i, SURROUNDED, false);
+            cleared_any = true;
+            for ni in nbs.into_iter().flatten() {
+                st.set(ni, SURROUNDED, false);
+            }
+        }
+    }
+    if cleared_any {
+        st.revealed = false;
+    }
+}
+
 /// The psychic reveal's area reveal (claim 17 and S-0610 claim 14): as
 /// [`area_reveal`], but claim 7's high-ground test is not made, so every
 /// legal cell of the shape is explored and seen whatever the
@@ -1374,7 +1474,9 @@ fn start_gap(w: &mut World, id: ObjectId) {
     let owner = w.obj(id).and_then(|o| o.owner);
     let (c, _) = centre(w, sight_point(w, id));
     // spec: S-0409 claim 14 (a gap field is applied even when its centre is not a legal cell)
-    let cells = gap_cells(w, c, field);
+    let Some(cells) = gap_cells(w, c, field) else {
+        return;
+    };
     for s in w.econ.shroud.houses.iter_mut().flatten() {
         // spec: S-0409 claim 11 (every gap field that starts clears H's whole-map-revealed mark)
         s.revealed = false;

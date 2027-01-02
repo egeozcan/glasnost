@@ -43,6 +43,8 @@ pub const GAME_FORMAT_VERSION: u32 = 212;
 // nocite: design: gameplay saves have an ordered state suffix. An older
 // reader must reject the prefix rather than silently dropping the suffix.
 const SCRIPTED_FORMAT: u32 = GAME_FORMAT_VERSION | (1 << 31);
+// nocite: design: bit 30 announces trailing extended gameplay script state (e.g. PRNG)
+const SCRIPTED_EXT_FORMAT: u32 = SCRIPTED_FORMAT | (1 << 30);
 
 /// Bytes reserved beyond the world's save for the rest of a game save: a
 /// first guess at the brains and the replay, not a limit.
@@ -157,7 +159,8 @@ impl Game {
     /// Attach the same seats and replay as [`Game::new`] to the fresh
     /// world returned by [`new_game`] for this map and setup. The client
     /// already has that world for the initial drawing (design: #557).
-    pub fn from_start(world: World, map: &Map, map_name: &str, setup: GameSetup) -> Self {
+    pub fn from_start(mut world: World, map: &Map, map_name: &str, setup: GameSetup) -> Self {
+        world.v2_id_reserve = false;
         let seats = active_ai_seats(&world, &setup)
             .map(|(h, choice)| Seat::start(choice, &world, map, h))
             .collect();
@@ -372,7 +375,7 @@ impl Game {
         }
         self.apply_strategies(ai, named_ais)?;
         if !programs.is_empty() {
-            self.gameplay = Some(Box::new(Scripts::new(programs)?));
+            self.bind_gameplay_scripts(programs)?;
         }
         self.record_lua_inputs();
         Ok(())
@@ -398,8 +401,35 @@ impl Game {
                 "gameplay scripts changed after game start".into(),
             ));
         }
-        self.gameplay = Some(Box::new(Scripts::new(programs)?));
+        self.bind_gameplay_scripts(programs)?;
         self.record_lua_inputs();
+        Ok(())
+    }
+
+    fn bind_gameplay_scripts(&mut self, programs: &[gameplay::Program]) -> Result<(), SaveError> {
+        let scripts = Box::new(Scripts::new(programs)?);
+        Self::reserve_gameplay_ids(&mut self.world, &scripts)?;
+        let override_v = scripts.override_victory();
+        self.gameplay = Some(scripts);
+        if override_v {
+            self.world.gameplay_ext_mut().override_victory = true;
+        } else if let Some(ext) = self.world.gameplay_ext.as_deref_mut() {
+            ext.override_victory = false;
+            self.world.prune_gameplay_ext();
+        }
+        Ok(())
+    }
+
+    // The reservation follows the approved programs, including on restore.
+    // Only the first successful v2 mutation enables the other simulation limits.
+    fn reserve_gameplay_ids(world: &mut World, scripts: &Scripts) -> Result<(), SaveError> {
+        let reserve = scripts.has_v2();
+        if reserve && world.next_id == u32::MAX {
+            return Err(SaveError::Format(
+                "v2 gameplay requires next_id below u32::MAX".into(),
+            ));
+        }
+        world.v2_id_reserve = reserve;
         Ok(())
     }
 
@@ -418,6 +448,14 @@ impl Game {
     /// for each stopped script.
     pub fn gameplay_faults(&self) -> impl Iterator<Item = (usize, i32, gameplay::Fault)> + '_ {
         self.gameplay.iter().flat_map(|scripts| scripts.faults())
+    }
+
+    /// Optional non-serialized diagnostic detail (e.g. exhausted budget
+    /// category and limit) for 1-based gameplay script `index`.
+    pub fn gameplay_fault_detail(&self, index: usize) -> Option<&str> {
+        self.gameplay
+            .as_ref()
+            .and_then(|scripts| scripts.fault_detail(index))
     }
 
     /// Short presentation-only messages from the most recent tick.
@@ -494,8 +532,10 @@ impl Game {
         if self.outcome().is_some() {
             return;
         }
+        self.world.reset_scripted_secondary();
+        let seed = self.replay.setup.seed;
         if let Some(scripts) = &mut self.gameplay {
-            scripts.before_tick(&mut self.world);
+            scripts.before_tick(&mut self.world, seed);
         }
         let on = p.on();
         // design: own AI (AP1's seam): one pass over the objects builds a
@@ -571,9 +611,9 @@ impl Game {
         }
         // spec: S-0213 claims 1 and 2 (pending orders, including their limit)
         observe(&self.world);
-        tick::step_with(&mut self.world, p);
+        tick::step_with_continued_budget(&mut self.world, p);
         if let Some(scripts) = &mut self.gameplay {
-            scripts.after_tick(&mut self.world);
+            scripts.after_tick(&mut self.world, seed);
         }
         self.replay.ticks = tick::ticks_run(&self.world);
     }
@@ -698,15 +738,19 @@ impl Game {
         if let Some(scripts) = &self.gameplay {
             h.update(b"\0gameplay\0");
             h.update(scripts.encode(Vec::new()));
+            if scripts.has_v2() {
+                h.update(b"\0seed\0");
+                h.update(self.replay.setup.seed.to_le_bytes());
+            }
         }
         hex(&h.finalize())
     }
 
     fn format_version(&self) -> u32 {
-        if self.gameplay.is_some() {
-            SCRIPTED_FORMAT
-        } else {
-            GAME_FORMAT_VERSION
+        match &self.gameplay {
+            Some(scripts) if scripts.has_ext_state() => SCRIPTED_EXT_FORMAT,
+            Some(_) => SCRIPTED_FORMAT,
+            None => GAME_FORMAT_VERSION,
         }
     }
 
@@ -917,7 +961,8 @@ impl Game {
     /// supply them can explain this before looking for a mod's map or rules.
     /// The full save is still validated by [`Game::load_with_scripts`].
     pub fn save_requires_gameplay(bytes: &[u8]) -> bool {
-        postcard::take_from_bytes::<u32>(bytes).is_ok_and(|(version, _)| version == SCRIPTED_FORMAT)
+        postcard::take_from_bytes::<u32>(bytes)
+            .is_ok_and(|(version, _)| matches!(version, SCRIPTED_FORMAT | SCRIPTED_EXT_FORMAT))
     }
 
     /// Inspect a saved game's seats without reconstructing the world, returning
@@ -1111,10 +1156,16 @@ impl Game {
             postcard::take_from_bytes(bytes).map_err(|e| SaveError::Format(e.to_string()))?;
         let gameplay = match s.version {
             GAME_FORMAT_VERSION if scripts.is_empty() && tail.is_empty() => None,
-            SCRIPTED_FORMAT if !scripts.is_empty() => {
-                Some(Box::new(Scripts::restore(scripts, tail, s.replay.ticks)?))
+            SCRIPTED_FORMAT | SCRIPTED_EXT_FORMAT if !scripts.is_empty() => {
+                let has_ext = s.version == SCRIPTED_EXT_FORMAT;
+                Some(Box::new(Scripts::restore(
+                    scripts,
+                    tail,
+                    s.replay.ticks,
+                    has_ext,
+                )?))
             }
-            GAME_FORMAT_VERSION | SCRIPTED_FORMAT => {
+            GAME_FORMAT_VERSION | SCRIPTED_FORMAT | SCRIPTED_EXT_FORMAT => {
                 return Err(SaveError::Format(
                     "expected the original gameplay scripts and save data".into(),
                 ));
@@ -1126,7 +1177,42 @@ impl Game {
                 )));
             }
         };
-        let world = save::load(&s.world, rules, catalogue)?;
+        let mut world = save::load(&s.world, rules, catalogue)?;
+        // Validate the saved extension and restore the program-derived ID reservation.
+        match &gameplay {
+            None => {
+                if world.gameplay_ext.as_ref().is_some_and(|g| !g.is_empty()) {
+                    return Err(SaveError::Format(
+                        "unexpected gameplay extension in non-scripted save".into(),
+                    ));
+                }
+            }
+            Some(scripts) => {
+                if !scripts.has_v2() && world.gameplay_ext.as_ref().is_some_and(|g| !g.is_empty()) {
+                    return Err(SaveError::Format(
+                        "unexpected gameplay extension in v1-only scripted save".into(),
+                    ));
+                }
+                Self::reserve_gameplay_ids(&mut world, scripts)?;
+                if world.override_victory() != scripts.override_victory() {
+                    return Err(SaveError::Format(
+                        "gameplay victory override disagrees with saved world".into(),
+                    ));
+                }
+                if !scripts.any_v2_could_commit(s.replay.ticks)
+                    && world.gameplay_ext.as_ref().is_some_and(|g| {
+                        g.object_cap
+                            || !g.power_offsets.is_empty()
+                            || !g.tags.is_empty()
+                            || !g.defeated_locked.is_empty()
+                    })
+                {
+                    return Err(SaveError::Format(
+                        "unexpected gameplay world state before any v2 script could commit".into(),
+                    ));
+                }
+            }
+        }
         // Start and the timer phase follow the simulation's completed ticks.
         // The script states above were validated against the replay's count.
         if gameplay.is_some() && s.replay.ticks != tick::ticks_run(&world) {
@@ -1299,11 +1385,17 @@ impl Game {
             .seats
             .iter()
             .any(|s| crate::scripts::mod_ai_index(s.choice().script).is_some());
-        if program.is_some() || !named_ais.is_empty() || has_named_seat {
-            g.set_lua_programs(program, named_ais)?;
-        }
-        if !scripts.is_empty() {
-            g.set_gameplay_scripts(scripts)?;
+        if replay.setup.skirmish.network {
+            if program.is_some() || !named_ais.is_empty() || has_named_seat || !scripts.is_empty() {
+                g.install_room_scripts_with_named(program, named_ais, scripts)?;
+            }
+        } else {
+            if program.is_some() || !named_ais.is_empty() || has_named_seat {
+                g.set_lua_programs(program, named_ais)?;
+            }
+            if !scripts.is_empty() {
+                g.set_gameplay_scripts(scripts)?;
+            }
         }
         if g.replay.rules_hash != replay.rules_hash {
             return Err(SaveError::Format(

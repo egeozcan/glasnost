@@ -46,12 +46,34 @@ pub struct AnimWorld {
     /// [`AnimWorld::anims`] then). Never set between turns.
     #[serde(skip)]
     current: Option<Current>,
+    /// Number of animations temporarily removed from [`AnimWorld::anims`]
+    /// while their turn runs (including trailer creation before `current` is
+    /// set), so live-animation capacity checks count them accurately.
+    #[serde(skip)]
+    in_turn: usize,
     /// Each nuclear strike missile's warning marker, by the missile's
     /// number (S-0513 claim 11): the marker leaves play inside its
     /// missile's removal ([`missile_left`]). An entry whose marker has
     /// ended by its own playback stays until its missile leaves.
     #[serde(default)]
     pub markers: BTreeMap<ObjectId, ObjectId>,
+}
+
+impl AnimWorld {
+    /// Total live ordinary animations, including any temporarily popped for `turn`.
+    pub(crate) fn live_count(&self) -> usize {
+        self.anims.len().saturating_add(self.in_turn)
+    }
+}
+
+/// Ordinary and domination animations, infantry makers and burning walkers share one live ceiling.
+pub(crate) fn live_cap_reached(w: &World) -> bool {
+    w.anims
+        .live_count()
+        .saturating_add(w.domination.live_count())
+        .saturating_add(w.mutation.live_count())
+        .saturating_add(w.walkers.len())
+        >= crate::combat::projectile::MAX_SCRIPTED_PROJECTILES
 }
 
 /// The animation taking its turn.
@@ -195,6 +217,9 @@ pub fn spawn(w: &mut World, name: &str, at: Option<Pos>, s: Spawn) -> Spawned {
 /// [`spawn`] for the type with registration index `index` (`None`: no
 /// such type), already looked up by name.
 pub fn spawn_index(w: &mut World, index: Option<u32>, at: Option<Pos>, s: Spawn) -> Spawned {
+    if w.object_cap_active() && live_cap_reached(w) {
+        return Spawned::default();
+    }
     let rules = w.rules_arc();
     let Some(index) = index else {
         return Spawned::default();
@@ -236,7 +261,18 @@ pub fn spawn_index(w: &mut World, index: Option<u32>, at: Option<Pos>, s: Spawn)
     } else {
         F64::ZERO
     };
-    let id = w.new_id();
+    if w.object_cap_active() && live_cap_reached(w) {
+        return Spawned {
+            id: None,
+            delay: drawn,
+        };
+    }
+    let Some(id) = w.try_new_id() else {
+        return Spawned {
+            id: None,
+            delay: drawn,
+        };
+    };
     // spec: S-0319 claim 11 and Edge cases (a bouncing animation whose placement point is exactly (0, 0, 0) is not placed: its creation draws are taken, but it never takes a turn, never moves, lands or ends by itself and is never drawn; design rule, no switch)
     // design: as for a debris piece at that point (`pieces::create`), its start event is still made at its creation when it has no loop delay (a deferred one never comes: it takes no turn) and its number is still its own; no record of it is kept, as nothing reads it again.
     if flight.is_some() && at == Some(Pos::new(0, 0, 0)) {
@@ -594,6 +630,16 @@ impl Env for AnimEnv<'_> {
     }
 }
 
+// spec: S-0109 claim 22 and S-0205 claim 1 (undo the wrapping displacement
+// at attachment, including when a muzzle crossed the coordinate boundary)
+fn attached_position(owner: Pos, offset: Pos) -> Pos {
+    Pos::new(
+        owner.x.wrapping_add(offset.x),
+        owner.y.wrapping_add(offset.y),
+        owner.z.wrapping_add(offset.z),
+    )
+}
+
 /// An ordinary animation's turn (S-0109 claims 5, 11 and 13 to 22; the
 /// state table).
 pub fn turn(w: &mut World, id: ObjectId) {
@@ -616,7 +662,7 @@ pub fn turn(w: &mut World, id: ObjectId) {
             Some((owner, d)) => w
                 .objects
                 .get(&owner)
-                .map(|o| Some(Pos::new(o.pos.x + d.x, o.pos.y + d.y, o.pos.z + d.z))),
+                .map(|o| Some(attached_position(o.pos, d))),
         };
         if let Some(new_pos) = owner_pos
             && let Some(r) = w.rules.as_deref()
@@ -638,9 +684,15 @@ pub fn turn(w: &mut World, id: ObjectId) {
             }
         }
     }
-    let Some(mut a) = w.anims.anims.remove(&id) else {
+    let Some(a) = w.anims.anims.remove(&id) else {
         return;
     };
+    w.anims.in_turn += 1;
+    turn_body(w, id, a, skip);
+    w.anims.in_turn -= 1;
+}
+
+fn turn_body(w: &mut World, id: ObjectId, mut a: Anim, skip: bool) {
     // spec: S-0611 claim 15 (a bouncing animation's point is its position in play from its last motion step, attached to an owner or not)
     let flown = a.pos;
     let mut factor = 1;
@@ -657,7 +709,7 @@ pub fn turn(w: &mut World, id: ObjectId) {
         };
         // spec: S-0109 claim 22 (its position is the owner's plus its displacement at attachment, height included)
         // spec: S-0109 Open questions (an owner its own detonation removes: the update goes on at the owner's last position; our engine's design)
-        a.pos = Some(Pos::new(o.pos.x + d.x, o.pos.y + d.y, o.pos.z + d.z));
+        a.pos = Some(attached_position(o.pos, d));
         if o.kind == Kind::Terrain {
             // spec: S-0109 claim 17 and F5 (c = 5 when attached to a terrain object)
             factor = TERRAIN_FACTOR;

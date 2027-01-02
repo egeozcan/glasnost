@@ -753,6 +753,13 @@ pub fn trigger_owner_change(w: &mut World, id: ObjectId) {
     release_all(w, id);
 }
 
+/// Detaches `id` from any mind-control victim link silently without reverting
+/// its owner, for scripted gameplay ownership transfers.
+pub fn detach_victim_silently(w: &mut World, id: ObjectId) {
+    drop_silently(w, id);
+    w.mind.permanent.remove(&id);
+}
+
 /// Any other owner change of object `id` (claim 11), before the new owner
 /// is written and before every other consumer of the change: with
 /// `quirks.mind_control_owner_change_keeps_victims` on (the original)

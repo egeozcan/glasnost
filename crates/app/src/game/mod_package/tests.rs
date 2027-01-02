@@ -651,6 +651,159 @@ fn matching_gameplay_programs_warn_but_still_run_in_order() {
 }
 
 #[test]
+fn documented_gameplay_patterns_parse_via_production_manifest_validator() {
+    let guide = include_str!("../../../../../docs/dev/lua-gameplay.md");
+    let schema_val: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../../data/schema/mod.schema.json"))
+            .expect("data/schema/mod.schema.json must be valid JSON");
+    let item = &schema_val["properties"]["scripts"]["items"];
+    let script_props = item["properties"]
+        .as_object()
+        .expect("mod.schema.json must define scripts.items.properties");
+    for prop in [
+        "file",
+        "api_version",
+        "events",
+        "every",
+        "units",
+        "buildings",
+        "houses",
+        "override_victory",
+    ] {
+        assert!(
+            script_props.contains_key(prop),
+            "mod.schema.json missing script property {prop}"
+        );
+    }
+    let schema_events: std::collections::BTreeSet<&str> = script_props["events"]["items"]["enum"]
+        .as_array()
+        .expect("mod.schema.json must define scripts.items.properties.events.items.enum")
+        .iter()
+        .map(|v| v.as_str().expect("event enum entry must be string"))
+        .collect();
+    for ev in [
+        "start",
+        "entered",
+        "captured",
+        "damaged",
+        "destroyed",
+        "building_constructed",
+        "building_sold",
+        "building_captured",
+        "building_damaged",
+        "building_destroyed",
+        "production_queued",
+        "production_completed",
+        "production_cancelled",
+        "weapon_fired",
+        "superweapon_launched",
+        "house_defeated",
+        "victory",
+    ] {
+        assert!(
+            schema_events.contains(ev),
+            "mod.schema.json missing gameplay event {ev}"
+        );
+    }
+    // The guard must require an explicit version. Omission permits v2 inference.
+    assert_eq!(
+        item["if"],
+        json!({"required":["api_version"],"properties":{"api_version":{"const":1}}})
+    );
+    let v1 = &item["then"]["properties"];
+    let legacy = ["start", "entered", "captured", "damaged", "destroyed"];
+    assert_eq!(v1["events"]["items"]["enum"], json!(legacy));
+    let parse = |entry: serde_json::Value| {
+        let manifest = json!({"schema":1,"name":"Profiles","scripts":[entry]});
+        ModPackage::parse(&zip(&[
+            ("mod.json", manifest.to_string().as_bytes()),
+            ("profile.lua", b"memory.ready = true"),
+        ]))
+    };
+    for &event in &schema_events {
+        let entry = json!({"file":"profile.lua","api_version":1,"events":[event]});
+        assert_eq!(parse(entry).is_ok(), legacy.contains(&event), "{event}");
+    }
+    for flag in ["buildings", "houses", "override_victory"] {
+        assert_eq!(v1[flag]["const"], json!(false), "{flag}");
+        let mut entry = json!({"file":"profile.lua","events":["start"],(flag):true});
+        assert_eq!(parse(entry.clone()).unwrap().scripts[0].api_version(), 2);
+        entry["api_version"] = json!(1);
+        assert!(parse(entry.clone()).unwrap_err().contains("api_version 1"));
+        entry[flag] = json!(false);
+        assert_eq!(parse(entry).unwrap().scripts[0].api_version(), 1);
+    }
+
+    let mut parsed = 0usize;
+    let mut in_lua = false;
+    let mut buf = String::new();
+    for line in guide.lines() {
+        if !in_lua && line.trim() == "```lua" {
+            in_lua = true;
+            buf.clear();
+        } else if in_lua && line.trim() == "```" {
+            in_lua = false;
+            let Some(first) = buf.lines().next() else {
+                continue;
+            };
+            let Some(raw_manifest) = first.strip_prefix("-- manifest:") else {
+                continue;
+            };
+            let entry: serde_json::Value = serde_json::from_str(raw_manifest.trim())
+                .unwrap_or_else(|e| panic!("invalid JSON manifest in docs: {e}: {raw_manifest}"));
+            // Verify every documented manifest key & event is permitted by mod.schema.json.
+            for (k, _) in entry
+                .as_object()
+                .expect("documented manifest entry must be JSON object")
+            {
+                assert!(
+                    script_props.contains_key(k),
+                    "documented manifest key {k} not allowed by mod.schema.json"
+                );
+            }
+            if let Some(evs) = entry.get("events").and_then(|v| v.as_array()) {
+                for ev in evs {
+                    let s = ev.as_str().expect("event must be string");
+                    assert!(
+                        schema_events.contains(s),
+                        "documented manifest event {s} not allowed by mod.schema.json"
+                    );
+                }
+            }
+            let file = entry["file"]
+                .as_str()
+                .expect("documented manifest must include string file")
+                .to_owned();
+            let manifest = json!({
+                "schema": 1,
+                "name": format!("doc-pattern-{parsed}"),
+                "scripts": [entry],
+            });
+            let bytes = zip(&[
+                ("mod.json", manifest.to_string().as_bytes()),
+                (&file, buf.as_bytes()),
+            ]);
+            let pkg = ModPackage::parse(&bytes)
+                .unwrap_or_else(|e| panic!("production ModPackage::parse failed for {file}: {e}"));
+            assert_eq!(pkg.scripts.len(), 1, "{file} must parse 1 gameplay script");
+            assert_eq!(
+                pkg.scripts[0].api_version(),
+                2,
+                "{file} must resolve to API v2 via its published manifest"
+            );
+            parsed += 1;
+        } else if in_lua {
+            buf.push_str(line);
+            buf.push('\n');
+        }
+    }
+    assert_eq!(
+        parsed, 6,
+        "expected all 6 documented game-mode patterns to parse via production ModPackage::parse"
+    );
+}
+
+#[test]
 fn duplicate_notices_compare_the_entire_program_and_use_global_script_numbers() {
     let make = |name: &str, events: &[&str], every: u32, units: bool, source: &[u8]| {
         let file = format!("{name}.lua");
@@ -3432,5 +3585,63 @@ mod split_declarations {
             .set_len(archive::MAX_MANIFEST + 1)
             .unwrap();
         rejected(&tmp, "manifest.json", "exceeds the remaining limit");
+    }
+}
+
+#[test]
+fn gameplay_v2_manifest_options_and_events_parse_and_validate() {
+    let manifest = json!({
+        "schema": 1,
+        "name": "KingOfTheHill",
+        "scripts": [{
+            "file": "koth.lua",
+            "events": [
+                "start",
+                "building_constructed",
+                "building_sold",
+                "building_captured",
+                "building_damaged",
+                "building_destroyed",
+                "production_queued",
+                "production_completed",
+                "production_cancelled",
+                "weapon_fired",
+                "superweapon_launched",
+                "house_defeated",
+                "victory"
+            ],
+            "every": 15,
+            "units": true,
+            "buildings": true,
+            "houses": true,
+            "override_victory": true
+        }]
+    });
+    let pkg = ModPackage::parse(&zip(&[
+        ("mod.json", manifest.to_string().as_bytes()),
+        ("koth.lua", b"memory.ready = true"),
+    ]))
+    .unwrap();
+    assert_eq!(pkg.scripts.len(), 1);
+    assert!(pkg.scripts[0].override_victory());
+    assert!(pkg.is_shared_eligible());
+    let mut local = manifest;
+    local["client_only"] = json!(true);
+    let why = error(&[
+        ("mod.json", local.to_string().as_bytes()),
+        ("koth.lua", b"memory.ready = true"),
+    ]);
+    assert!(why.contains("cannot be combined with gameplay"), "{why}");
+
+    // Invalid types or unknown event names are rejected clearly.
+    for bad_scripts in [
+        json!([{"file":"k.lua","every":1,"buildings":1}]),
+        json!([{"file":"k.lua","every":1,"houses":"yes"}]),
+        json!([{"file":"k.lua","every":1,"override_victory":0}]),
+        json!([{"file":"k.lua","events":["not_an_event"]}]),
+        json!([{"file":"k.lua","events":["victory","victory"]}]),
+    ] {
+        let m = json!({"schema":1,"name":"Bad","scripts":bad_scripts});
+        error(&[("mod.json", m.to_string().as_bytes()), ("k.lua", SIMPLE)]);
     }
 }

@@ -14,6 +14,7 @@ use glasnost_num::{F64, Rounding};
 
 use super::{Cloud, StormState, SwEvent};
 use crate::combat::area::{Detonation, detonate};
+use crate::combat::projectile::offset;
 use crate::rules::{Kind, nearest_double};
 use crate::world::{HouseId, Layer, ObjectId, Pos, World};
 
@@ -194,7 +195,15 @@ pub(crate) fn stage_delay(w: &World, a: &crate::rules::AnimRules, drawn: Option<
 
 /// A cloud over `cell` (claim 17).
 fn make_cloud(w: &mut World, cell: CellXY) {
-    let list = w.rules().superweapons.storm.clouds.clone();
+    // nocite: design: bounded live lightning storm clouds in gameplay-scripted matches
+    const MAX_SCRIPTED_CLOUDS: usize = 512;
+    if w.object_cap_active()
+        && (w.sw.clouds.len() >= MAX_SCRIPTED_CLOUDS || !w.consume_scripted_secondary())
+    {
+        return;
+    }
+    let rules = w.rules_arc();
+    let list = &rules.superweapons.storm.clouds;
     if list.is_empty() {
         // spec: S-0513 claim 21 (an empty cloud animation list: no cloud is made)
         return;
@@ -202,8 +211,7 @@ fn make_cloud(w: &mut World, cell: CellXY) {
     // spec: S-0513 claim 17 (one raw value of the scenario stream modulo the cloud list's length)
     let k = w.rng.list_pick(list.len() as u32) as usize;
     let name = list[k].clone();
-    let mode = w.rules().mode;
-    let rules = w.rules_arc();
+    let mode = rules.mode;
     let Some(anim) = rules.animation(&name).filter(|a| a.frames.is_some()) else {
         // spec: S-0513 claim 21 (a selected cloud type with no image: no cloud is made, a bad-data departure; the importer's warning is the type's missing art)
         w.note(format!(
@@ -228,7 +236,7 @@ fn make_cloud(w: &mut World, cell: CellXY) {
     };
     let mut pos = level_point(w, cell, BRIDGE_LIFT);
     // spec: S-0513 F4 (z = h_level + b₄ + h_c)
-    pos.z += h_c;
+    pos.z = offset(w, pos.z, h_c);
     // spec: S-0513 claim 17 (its creation then takes the animation's own creation draws, S-0109)
     // The cloud's playback is the storm's model (claim 46, `Cloud`), so it is not an ordinary animation in play here.
     let delay = crate::load::anim_created(w, &name, Some((pos.x, pos.y, pos.z)), true);
@@ -259,10 +267,19 @@ fn make_cloud(w: &mut World, cell: CellXY) {
 /// sprite.
 fn frames(w: &World, c: &Cloud) -> i32 {
     // spec: S-0513 claim 46 (F is the frame count of the cloud's current image, not twice a middle field)
-    w.rules()
+    let count = w
+        .rules()
         .animation(&c.anim)
         .and_then(|a| a.frames)
-        .unwrap_or(0)
+        .unwrap_or(0);
+    // spec: S-0513 claim 18 (a short forward cloud never strikes).
+    // Treat a malformed negative count as zero in scripted worlds, so
+    // neither the strike nor the removal threshold can underflow.
+    if w.object_cap_active() {
+        count.max(0)
+    } else {
+        count
+    }
 }
 
 /// A cloud's stage as the weather update of tick `t` finds it (claim 46):
@@ -314,7 +331,7 @@ pub fn update(w: &mut World) {
     let keep: Vec<bool> =
         w.sw.clouds
             .iter()
-            .map(|c| stage(c, t) < frames(w, c) - 1)
+            .map(|c| stage(c, t) < frames(w, c).wrapping_sub(1)) // spec: S-0205 claim 1
             .collect();
     let mut it = keep.into_iter();
     w.sw.clouds.retain(|_| it.next().unwrap_or(false));
@@ -498,6 +515,9 @@ fn strike(w: &mut World, cell: CellXY) {
         let n = w.rng.ranged(2, 4, half);
         let list = w.rules().combat.general.metallic_debris.clone();
         for _ in 0..n {
+            if !w.consume_scripted_secondary() {
+                break;
+            }
             // spec: S-0513 claim 18 (each chosen by R(0, n − 1) over the metallic debris list, then its animation-creation draws)
             let k = w.rng.ranged(0, list.len() as i32 - 1, half);
             if let Some(name) = list.get(k as usize) {

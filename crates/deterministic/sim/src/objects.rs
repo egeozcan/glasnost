@@ -90,6 +90,104 @@ impl Chain {
     }
 }
 
+/// Only spawners and slave masters can create more than the root.
+pub(crate) type CreationSetSizes = std::collections::BTreeMap<(Kind, u32), usize>;
+
+#[cfg(test)]
+std::thread_local! {
+    static CREATION_SET_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Iterative, work-bounded creation-set size computation, capped at `limit`.
+/// Because every productive step adds at least 1 to `total`, the loop executes
+/// at most `limit` productive steps without call-stack recursion while
+/// preserving exact legacy semantics up to [`MAX_CREATION_SET`].
+fn creation_set_size_bounded(
+    missiles: &crate::spawn::MissileRules,
+    harvest: &crate::econ::harvest::Rules,
+    kind: Kind,
+    type_index: u32,
+    limit: usize,
+) -> usize {
+    #[cfg(test)]
+    CREATION_SET_WALKS.set(CREATION_SET_WALKS.get() + 1);
+
+    type Ty = (Kind, u32);
+    enum Step {
+        Enter(Ty, usize),
+        Exit(Ty),
+    }
+    let cap = |n: i32| n.clamp(0, crate::spawn::MAX_CREATED_COUNT) as usize;
+    let mut total: usize = 0;
+    // Track only the active path. Sibling branches may reuse a type, and
+    // a deep chain should not rescan all ancestors at every level.
+    let mut path = std::collections::BTreeSet::new();
+    let mut stack: Vec<Step> = vec![Step::Enter((kind, type_index), 1)];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Exit(t) => {
+                path.remove(&t);
+            }
+            Step::Enter(t, mult) => {
+                total = total.saturating_add(mult).min(limit);
+                if total >= limit {
+                    return limit;
+                }
+                if !path.insert(t) {
+                    continue;
+                }
+                stack.push(Step::Exit(t));
+                if let Some(g) = harvest.group_of(t.0, t.1)
+                    && g.count >= 1
+                {
+                    let c = cap(g.count);
+                    if c > 0 {
+                        stack.push(Step::Enter(
+                            (Kind::Infantry, g.slave),
+                            mult.saturating_mul(c).min(limit),
+                        ));
+                    }
+                }
+                if let Some(s) = missiles.spawners.get(&t) {
+                    let c = cap(s.count);
+                    if c > 0 {
+                        stack.push(Step::Enter(
+                            (Kind::Aircraft, s.spawned),
+                            mult.saturating_mul(c).min(limit),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
+/// The total number of objects [`create`] allocates for `(kind, type_index)`,
+/// including recursive initial spawn slots and slaves, capped at [`MAX_CREATION_SET`].
+pub(crate) fn creation_set_size(w: &World, kind: Kind, type_index: u32) -> usize {
+    // spec: S-0611 F5 (a type without initial slots or slaves creates only itself)
+    w.rules()
+        .creation_set_sizes
+        .get(&(kind, type_index))
+        .copied()
+        .unwrap_or(1)
+}
+
+/// A converted vehicle fills only its slave group. Each worker still
+/// creates its complete set, including any aircraft it carries.
+pub(crate) fn pack_up_creation_size(w: &World, vehicle: u32) -> usize {
+    // spec: S-0415 claims 10–11, S-0402 claim 19a and S-0611 F5 (temporary slave sets)
+    // Only aircraft and infantry can be descendants. The vehicle can
+    // never close a cycle, so each worker costs the same as a fresh root.
+    let Some(g) = w.rules().econ.harvest.group_of(Kind::Vehicle, vehicle) else {
+        return 1;
+    };
+    let count = g.count.clamp(0, crate::spawn::MAX_CREATED_COUNT) as usize;
+    let worker = creation_set_size(w, Kind::Infantry, g.slave);
+    (1 + count * worker).min(MAX_CREATION_SET)
+}
+
 /// [`create`] inside a creation set whose enclosing creations are `chain`.
 pub(crate) fn create_in(
     w: &mut World,
@@ -122,80 +220,253 @@ pub fn discard_unplaced(w: &mut World, unit: ObjectId) {
     // spec: S-0611 claim 14 (one creation number reserved per member of the creation set, a refused attempt included, without reuse: the counter is not rolled back)
 }
 
+/// Stack frame for iterative, stack-safe creation-set construction.
+enum FillFrame {
+    Enter(ObjectId),
+    SpawnLoop {
+        spawner: ObjectId,
+        spawned_type: u32,
+        owner: Option<HouseId>,
+        next_slot: usize,
+        total_slots: usize,
+    },
+    FinishSlot {
+        spawner: ObjectId,
+        slot_idx: usize,
+        child: ObjectId,
+    },
+    StartSlaves(ObjectId),
+    SlaveLoop {
+        master: ObjectId,
+        slave_type: u32,
+        regen: i32,
+        reload: i32,
+        owner: Option<HouseId>,
+        remaining: usize,
+        members: Vec<crate::econ::slaves::Member>,
+    },
+    FinishSlave {
+        master: ObjectId,
+        slave: ObjectId,
+    },
+    Exit,
+}
+
+/// Runs an iterative creation-set fill from `initial` frames without Rust
+/// call-stack recursion, preserving exact depth-first creation order, RNG
+/// draws, IDs, cycle-closing semantics, and [`MAX_CREATION_SET`] bounds.
+fn fill_iter(w: &mut World, mut stack: Vec<FillFrame>, chain: &mut Chain) {
+    while let Some(frame) = stack.pop() {
+        match frame {
+            FillFrame::Enter(id) => {
+                let Some(t) = w.obj(id).map(|o| (o.kind, o.type_index)) else {
+                    continue;
+                };
+                if chain.types.contains(&t) {
+                    // spec: S-0611 claim 14 and F5, S-0402 claim 19 (revision 4 and 34, Q-1530 answered: the object that closes a cycle of spawned and slave types within its own chain keeps its creation draw and number but gets neither a spawn controller nor a slave group, so no slots or places to fill later; only that object, not every object of its type; the importer warns)
+                    continue;
+                }
+                chain.types.push(t);
+                stack.push(FillFrame::Exit);
+                // spec: S-0611 claim 14 and F5, S-0402 claim 19 (the group is created as part of the object's own creation; its slaves' draws and numbers follow the master's and those of all initial slot objects and their descendants, in place order)
+                stack.push(FillFrame::StartSlaves(id));
+                // spec: S-0611 claim 14 and F5, S-0506 claim 1 (a spawner gets its spawn controller and its full slots when it is created; the slot objects' draws and numbers come after the spawner's own, in increasing slot index)
+                if let Some(r) = crate::spawn::spawn_rules(w, id) {
+                    let tick = w.tick;
+                    let total_slots = r.count.min(crate::spawn::MAX_CREATED_COUNT) as usize;
+                    let c = crate::spawn::SpawnController {
+                        // design: #344 (a spawn count above our engine's limit creates the limit's number of slots)
+                        slots: vec![crate::spawn::Slot::default(); total_slots],
+                        // spec: S-0506 claim 2 (the first pass 20 ticks after the controller is created)
+                        next_pass: tick.wrapping_add(20),
+                        ..Default::default()
+                    };
+                    if let Some(o) = w.obj_mut(id) {
+                        o.spawn = Some(c);
+                    }
+                    // A spawn controller now exists (#402, `crate::census`).
+                    crate::census::forget(w);
+                    let owner = w.obj(id).and_then(|o| o.owner);
+                    stack.push(FillFrame::SpawnLoop {
+                        spawner: id,
+                        spawned_type: r.spawned,
+                        owner,
+                        next_slot: 0,
+                        total_slots,
+                    });
+                }
+            }
+            FillFrame::SpawnLoop {
+                spawner,
+                spawned_type,
+                owner,
+                next_slot,
+                total_slots,
+            } => {
+                if next_slot >= total_slots {
+                    continue;
+                }
+                if chain.full() {
+                    // design: #344 (once the creation set is full, the spawner keeps only the slots it has filled)
+                    if let Some(sc) = w.obj_mut(spawner).and_then(|o| o.spawn.as_mut()) {
+                        sc.slots.truncate(next_slot);
+                    }
+                    continue;
+                }
+                // spec: S-0506 claim 1 and S-0611 F5 (in increasing slot index, each slot object's own creation set before the next slot object)
+                let child = create_converted(w, Kind::Aircraft, spawned_type, owner);
+                chain.made += 1;
+                stack.push(FillFrame::SpawnLoop {
+                    spawner,
+                    spawned_type,
+                    owner,
+                    next_slot: next_slot + 1,
+                    total_slots,
+                });
+                stack.push(FillFrame::FinishSlot {
+                    spawner,
+                    slot_idx: next_slot,
+                    child,
+                });
+                stack.push(FillFrame::Enter(child));
+            }
+            FillFrame::FinishSlot {
+                spawner,
+                slot_idx,
+                child,
+            } => {
+                w.spawned.launcher.insert(child, spawner);
+                let tick = w.tick;
+                if let Some(sc) = w.obj_mut(spawner).and_then(|o| o.spawn.as_mut())
+                    && slot_idx < sc.slots.len()
+                {
+                    sc.slots[slot_idx] = crate::spawn::Slot {
+                        state: crate::spawn::SlotState::Docked,
+                        object: Some(child),
+                        until: tick,
+                    };
+                }
+            }
+            FillFrame::StartSlaves(master) => {
+                if let Some(g) = crate::econ::slaves::group_type(w, master) {
+                    let owner = w.obj(master).and_then(|o| o.owner);
+                    // spec: S-0402 claim 19 (a positive count N creates N infantry of the named type; 0 or less creates none)
+                    // design: #344 (a slave count above our engine's limit creates the limit's number of slaves)
+                    let remaining = g.count.clamp(0, crate::spawn::MAX_CREATED_COUNT) as usize;
+                    stack.push(FillFrame::SlaveLoop {
+                        master,
+                        slave_type: g.slave,
+                        regen: g.regen,
+                        reload: g.reload,
+                        owner,
+                        remaining,
+                        members: Vec::new(),
+                    });
+                }
+            }
+            FillFrame::SlaveLoop {
+                master,
+                slave_type,
+                regen,
+                reload,
+                owner,
+                remaining,
+                mut members,
+            } => {
+                let tick = w.tick;
+                if remaining == 0 || chain.full() {
+                    if let Some(o) = w.obj_mut(master) {
+                        o.econ.group = Some(crate::econ::slaves::SlaveGroup {
+                            slave_type,
+                            regen,
+                            reload,
+                            members,
+                            // spec: S-0402 claim 21 (a new group is at rest, with last-rest tick 0)
+                            state: crate::econ::slaves::GroupState::AtRest,
+                            last_rest: 0,
+                            // spec: S-0402 claim 21 (its first group update becomes due 10 ticks after creation)
+                            next_update: tick.wrapping_add(crate::econ::slaves::PERIOD),
+                        });
+                    }
+                    continue;
+                }
+                // spec: S-0402 claim 19 and S-0611 F5 (in place order, each slave's own creation set before the next slave)
+                let slave = create_converted(w, Kind::Infantry, slave_type, owner);
+                chain.made += 1;
+                // spec: S-0402 claim 19 (they start ready, inside and off the map)
+                members.push(crate::econ::slaves::Member {
+                    id: Some(slave),
+                    inside: true,
+                    ready: true,
+                    since: tick,
+                });
+                stack.push(FillFrame::SlaveLoop {
+                    master,
+                    slave_type,
+                    regen,
+                    reload,
+                    owner,
+                    remaining: remaining - 1,
+                    members,
+                });
+                stack.push(FillFrame::FinishSlave { master, slave });
+                stack.push(FillFrame::Enter(slave));
+            }
+            FillFrame::FinishSlave { master, slave } => {
+                let n = w.rules().econ.resource.tiberiums.len();
+                if let Some(o) = w.obj_mut(slave) {
+                    o.econ.slave = Some(crate::econ::slaves::SlaveState {
+                        master: Some(master),
+                        load: vec![0; n],
+                        ..crate::econ::slaves::SlaveState::default()
+                    });
+                }
+            }
+            FillFrame::Exit => {
+                chain.types.pop();
+            }
+        }
+    }
+}
+
 /// The initial fill of a new object `id` (S-0611 claim 14 and F5): its
 /// slot objects in slot order, then its slaves in place order, each with
 /// its own creation set before the next.
 pub(crate) fn fill(w: &mut World, id: ObjectId, chain: &mut Chain) {
-    let Some(t) = w.obj(id).map(|o| (o.kind, o.type_index)) else {
-        return;
-    };
-    if chain.types.contains(&t) {
-        // spec: S-0611 claim 14 and F5, S-0402 claim 19 (revision 4 and 34, Q-1530 answered: the object that closes a cycle of spawned and slave types within its own chain keeps its creation draw and number but gets neither a spawn controller nor a slave group, so no slots or places to fill later; only that object, not every object of its type; the importer warns)
-        return;
-    }
-    chain.types.push(t);
-    // spec: S-0611 claim 14 and F5, S-0506 claim 1 (a spawner gets its spawn controller and its full slots when it is created; the slot objects' draws and numbers come after the spawner's own, in increasing slot index)
-    crate::spawn::created_in(w, id, chain);
-    // spec: S-0611 claim 14 and F5, S-0402 claim 19 (the group is created as part of the object's own creation; its slaves' draws and numbers follow the master's and those of all initial slot objects and their descendants, in place order)
-    crate::econ::slaves::created_in(w, id, chain);
-    chain.types.pop();
+    fill_iter(w, vec![FillFrame::Enter(id)], chain);
 }
 
-/// The warnings of #344: each spawner or slave master type whose full
-/// creation set, by the counts it names (each capped at
-/// [`crate::spawn::MAX_CREATED_COUNT`]), is above [`MAX_CREATION_SET`]. A
-/// type that closes a cycle within its chain counts as one member, as
-/// [`fill`] makes it.
+/// Iterative initial slave-group fill for an existing master `id` (e.g.
+/// pack-up return vehicle, S-0402 claim 19a).
+pub(crate) fn fill_slaves(w: &mut World, id: ObjectId, chain: &mut Chain) {
+    fill_iter(w, vec![FillFrame::StartSlaves(id)], chain);
+}
+
+/// Retain the cost of each spawner and slave master while checking #344.
+/// Count one past the cap to distinguish a warning from an exact fit.
+/// Each walk starts with an empty path because a cycle can close on a
+/// different type depending on the root (S-0611 F5).
 pub(crate) fn creation_set_limits(
     missiles: &crate::spawn::MissileRules,
     harvest: &crate::econ::harvest::Rules,
-) -> Vec<String> {
-    // A type, and the types it creates with their (capped) counts.
-    type Ty = (Kind, u32);
-    type Children<'a> = dyn Fn(Ty) -> Vec<(Ty, usize)> + 'a;
-    let cap = |n: i32| n.clamp(0, crate::spawn::MAX_CREATED_COUNT) as usize;
-    let children = |t: Ty| -> Vec<(Ty, usize)> {
-        let mut v = Vec::new();
-        if let Some(s) = missiles.spawners.get(&t) {
-            v.push(((Kind::Aircraft, s.spawned), cap(s.count)));
-        }
-        if let Some(g) = harvest.group_of(t.0, t.1)
-            && g.count >= 1
-        {
-            v.push(((Kind::Infantry, g.slave), cap(g.count)));
-        }
-        v
-    };
-    // The members of a creation set rooted at `t` inside the chain `path`,
-    // saturating just above the limit (so the search stays small).
-    fn size(t: Ty, path: &mut Vec<Ty>, children: &Children<'_>) -> usize {
-        let over = MAX_CREATION_SET + 1;
-        if path.contains(&t) {
-            return 1;
-        }
-        path.push(t);
-        let mut n: usize = 1;
-        for (k, count) in children(t) {
-            if n >= over {
-                break;
-            }
-            let each = size(k, path, children);
-            n = n.saturating_add(each.saturating_mul(count)).min(over);
-        }
-        path.pop();
-        n
-    }
+) -> (CreationSetSizes, Vec<String>) {
+    let over = MAX_CREATION_SET + 1;
+    let mut sizes = CreationSetSizes::new();
     let mut roots: Vec<(Kind, u32)> = missiles.spawners.keys().copied().collect();
     roots.extend(harvest.masters());
     roots.sort();
     roots.dedup();
-    roots
-        .into_iter()
-        .filter(|&r| size(r, &mut Vec::new(), &children) > MAX_CREATION_SET)
-        .map(|(kind, i)| {
-            format!("the {kind:?} type at index {i} has a creation set of more than {MAX_CREATION_SET} objects; our engine creates at most {MAX_CREATION_SET} (#344)")
-        })
-        .collect()
+    let mut warnings = Vec::new();
+    for (kind, i) in roots {
+        let size = creation_set_size_bounded(missiles, harvest, kind, i, over);
+        sizes.insert((kind, i), size.min(MAX_CREATION_SET));
+        if size > MAX_CREATION_SET {
+            warnings.push(format!(
+                "the {kind:?} type at index {i} has a creation set of more than {MAX_CREATION_SET} objects; our engine creates at most {MAX_CREATION_SET} (#344)"
+            ));
+        }
+    }
+    (sizes, warnings)
 }
 
 /// The warnings of S-0611 F5: each spawned or slave type that closes a
@@ -772,154 +1043,337 @@ impl Removed {
     }
 }
 
+/// Stack frame for iterative, stack-safe object removal across nested
+/// spawner slots and inside slave groups.
+enum RemoveFrame {
+    Start {
+        id: ObjectId,
+        recalc: bool,
+    },
+    SlaveGroup {
+        members: Vec<crate::econ::slaves::Member>,
+        idx: usize,
+        how: crate::econ::slaves::EndKind,
+    },
+    AfterSlaves {
+        id: ObjectId,
+        o: Removed,
+        recalc: bool,
+    },
+    SpawnClearSlots {
+        spawner: ObjectId,
+        slots: Vec<(usize, crate::spawn::Slot)>,
+        idx: usize,
+        until: i32,
+        target: Option<crate::world::Target>,
+    },
+    Finish {
+        id: ObjectId,
+        o: Removed,
+        recalc: bool,
+    },
+}
+
+/// Clears a spawner's slots iteratively without call-stack recursion.
+pub(crate) fn clear_slots_iter(w: &mut World, spawner: ObjectId) {
+    if let Some(plan) = crate::spawn::prepare_clear_slots(w, spawner) {
+        remove_iter(
+            w,
+            vec![RemoveFrame::SpawnClearSlots {
+                spawner,
+                slots: plan.slots,
+                idx: 0,
+                until: plan.until,
+                target: plan.target,
+            }],
+        );
+    }
+}
+
+/// Ends a detached slave group iteratively without call-stack recursion.
+pub(crate) fn end_slave_group_iter(
+    w: &mut World,
+    g: crate::econ::slaves::SlaveGroup,
+    how: crate::econ::slaves::EndKind,
+) {
+    remove_iter(
+        w,
+        vec![RemoveFrame::SlaveGroup {
+            members: g.members,
+            idx: 0,
+            how,
+        }],
+    );
+}
+
 fn remove_with(w: &mut World, id: ObjectId, recalc: bool) {
-    // The fields read below, as they are before the hooks run.
-    let Some(o) = w.obj(id).map(Removed::of) else {
-        return;
-    };
-    if !o.on_map && o.kind == Kind::Infantry && crate::superweapons::warp::departed(w, id) {
-        // spec: S-0208 Open questions (a warp member of claim 19 removed before it appears: our engine releases the standing position it reserved while its warp was pending, a provisional rule) and claim 19 (Appearance of a teleporting infantry warp member: the entries it holds off the map are the ones its appearance would free, #363)
-        crate::teleport::warp_appear_free(w, id);
-    }
-    // spec: S-0109 claim 22 (End with the owner: it is removed)
-    crate::anims::owner_ended(w, id);
-    // spec: S-0309 claim 27 and S-0501 claim 32 (every holder drops as its target an object that is removed, a crush included, at that moment); S-0415 r22 claim 13 (before the foundation cells are recalculated)
-    crate::combat::held::holders_drop(w, id, crate::combat::held::Leaving::Removed);
-    // spec: S-0306 claim 17 (a projectile whose target is removed from the map: the cell it stood in when not airborne, else nothing; a killed target was dealt with at the kill)
-    crate::combat::projectile::target_leaves(w, id);
-    // spec: S-0615 claim 14 (removed or taken off the map, a transport or building entered included: lost to its disc lasers at once)
-    crate::disc::object_lost(w, id);
-    // spec: S-0519 claims 7 and 8 (a removed carrier loses its bomb silently; a bomb whose planter leaves forgets it)
-    crate::bomb::removed(w, id);
-    // spec: S-0601 claims 10 and 12 (a removed controller releases its victims; a removed victim leaves its controller's list silently)
-    crate::mind::removing(w, id);
-    // spec: S-0608 claim 13 (a drainer or a drained building removed from the game in any other way ends its links at once)
-    crate::drain::removing(w, id);
-    // spec: S-0519 claims 19 and 20 (a strike aircraft leaving play is unlinked, a designator ends its strike, a marked building cancels)
-    crate::strike::leaving(w, id);
-    // spec: S-0518 claim 12 (a charger that leaves play leaves every charger list at once)
-    crate::linked::leaving(w, id);
-    // spec: S-0514 claims 12 and 14 (a removed target invalidates all attached beams and its attackers idle; a removed attacker's beam lets go)
-    crate::temporal::leaving(w, id);
-    // spec: S-0614 claim 15 (a host removed while a parasite is attached releases it at once)
-    crate::parasite::leaving(w, id);
-    // spec: S-0607 claims 12 and 14 (a lifter leaving play drops its gripped unit just before; a gripped unit leaving play ends the grip and clears its lifter's target; a dropper leaving play leaves its dropped units their dropper house)
-    crate::lift::removing(w, id);
-    // spec: S-0502 claims 4, 7, 13, 14 and 18 (a jumpjet leaving the map releases its marks, its landing reservation and its hover slot)
-    crate::jump::leaving(w, id);
-    // spec: S-0507 claim 16 (a transport removed with passengers inside: they die without attacker credit; a removed passenger leaves its transport's passenger order)
-    crate::transport::removing(w, id);
-    // spec: S-0508 claim 15 (a building that leaves play with occupants still inside removes them with it, without death and without putting them out)
-    crate::structures::garrison::removing(w, id);
-    // spec: S-0605 claim 15 (a passenger removed inside leaves the passenger order; a building removed with passengers deletes them; a waiting actor stops waiting)
-    crate::structures::absorb::removing(w, id);
-    // spec: S-0606 claims 15 and 19 (another removal: our engine ends the bunker link on both sides silently; a surviving bunker returns to clearing and queues guard)
-    crate::structures::bunker::removing(w, id);
-    // spec: S-0603 claim 15 (a recycling building that leaves the game: its entrants' destinations are cleared)
-    crate::structures::grinder::removing(w, id);
-    // spec: S-0402 claim 14 (a lost slave starts its master's regeneration delay) and S-0408 claim 10a (a removed master's slaves are dealt with)
-    crate::econ::slaves::removing(w, id);
-    // spec: S-0506 claims 9, 11 and 13 (a removed spawner clears its slots; a removed slot object or controller target is announced)
-    crate::spawn::removing(w, id);
-    if o.kind == Kind::Building {
-        // spec: S-0501 claim 21 (r176, Q-2866: the recorded building removed from the game leaves no pad recorded)
-        crate::air::heading_pad_gone(w, id);
-    }
-    // spec: S-0616 claim 4 (every particle system whose owner object is removed loses it and is marked)
-    crate::particles::owner_removed(w, id);
-    crate::econ::events::leaving_map(w, id, true);
-    // spec: S-0609 claims 11 and 13 (leaving the map ends the spin sound's loop and clears the playing mark)
-    crate::gattling::leaving_map(w, id);
-    // spec: S-0011 claim 2 and Edge cases (a removed object keeps its tag and its place in the tag's carrier count, not given back when it stops existing; quirks.removed_carrier_keeps_tag off: the removal detaches the tag, one fewer carrier)
-    if !w.rules().quirks.removed_carrier_keeps_tag {
-        crate::triggers::detach_object(w, id);
-    }
-    let skip = w.rules().quirks.update_order_removal_skip;
-    w.update.leave(id, skip);
-    let q = occ_quirks(w);
-    let cell = o.pos.cell();
-    // spec: S-0202 claim 14 (taking an object out of its occupied ground cells recalculates them; removing one that occupies no ground cell implies no ground-cell recalculation)
-    let on_ground = o.on_map
-        && o.layer == Layer::Ground
-        && !(o.kind == Kind::Aircraft && crate::combat::weapon::in_air(w, id));
-    let mut touched = if o.on_map { vec![cell] } else { Vec::new() };
-    match o.kind {
-        // An object off the map (an item in production, S-0414 claim 15) holds no cell.
-        _ if !o.on_map => {}
-        Kind::Building => {
-            // spec: S-0314 claim 10 (a building removed or destroyed subtracts its counts, flooring at 0)
-            crate::combat::heal::building_counts(w, id, o.owner, false);
-            // spec: S-0406 claim 2 (a building is in its foundation cells only)
-            touched = crate::econ::placement::foundation_cells(w, o.type_index, cell);
-            for &c in &touched {
-                w.cells.leave(c, Layer::Ground, id);
-                w.cells.claim_building(c, false);
-            }
-        }
-        Kind::Terrain => {
-            w.cells.leave(cell, Layer::Ground, id);
-            w.cells.clear_terrain(cell, id, q);
-        }
-        Kind::Infantry => {
-            w.cells.leave(cell, o.layer, id);
-            // spec: S-0611 claim 7 (a refused mutation victim's removal frees its standing position again)
-            crate::mutation::removing(w, id);
-            if let Some(wt) = o.walk_target {
-                w.cells.clear_infantry(wt.cell(), o.layer, id, q);
-            }
-            // spec: S-0208 claim 19 (a teleporting unit's reserved standing position)
-            if let Some((c, ml)) = o.teleport_mark {
-                w.cells.clear_infantry(c, ml, id, q);
-            }
-            w.cells.clear_infantry(cell, o.layer, id, q);
-        }
-        Kind::Vehicle => {
-            w.cells.leave(cell, o.layer, id);
-            crate::drive::release_claims(w, id);
-        }
-        // spec: S-0506 claim 23 (a rocket missile is in no cell list and marks no occupancy)
-        Kind::Aircraft if o.rocket => {}
-        Kind::Aircraft => {
-            // spec: S-0209 claim 13 (an aircraft is listed in the ground layer, the deck layer or neither, by its listing height)
-            w.cells.leave_both(cell, id);
-            // spec: S-0207 claim 20 (a) and (e) (a teleporting aircraft's object-present mark is on its landing point's cell until the jump; on the deck its removal clears the deck flag only)
-            for (mc, ml) in crate::teleport::removal_marks(w, id) {
-                if let Some(rec) = w.cells.occ_mut(mc, ml) {
-                    rec.others = rec.others.saturating_sub(1);
+    remove_iter(w, vec![RemoveFrame::Start { id, recalc }]);
+}
+
+fn remove_iter(w: &mut World, mut stack: Vec<RemoveFrame>) {
+    while let Some(frame) = stack.pop() {
+        match frame {
+            RemoveFrame::Start { id, recalc } => {
+                // The fields read below, as they are before the hooks run.
+                let Some(o) = w.obj(id).map(Removed::of) else {
+                    continue;
+                };
+                w.prune_gameplay_object(id);
+                if !o.on_map
+                    && o.kind == Kind::Infantry
+                    && crate::superweapons::warp::departed(w, id)
+                {
+                    // spec: S-0208 Open questions (a warp member of claim 19 removed before it appears: our engine releases the standing position it reserved while its warp was pending, a provisional rule) and claim 19 (Appearance of a teleporting infantry warp member: the entries it holds off the map are the ones its appearance would free, #363)
+                    crate::teleport::warp_appear_free(w, id);
+                }
+                // spec: S-0109 claim 22 (End with the owner: it is removed)
+                crate::anims::owner_ended(w, id);
+                // spec: S-0309 claim 27 and S-0501 claim 32 (every holder drops as its target an object that is removed, a crush included, at that moment); S-0415 r22 claim 13 (before the foundation cells are recalculated)
+                crate::combat::held::holders_drop(w, id, crate::combat::held::Leaving::Removed);
+                // spec: S-0306 claim 17 (a projectile whose target is removed from the map: the cell it stood in when not airborne, else nothing; a killed target was dealt with at the kill)
+                crate::combat::projectile::target_leaves(w, id);
+                // spec: S-0615 claim 14 (removed or taken off the map, a transport or building entered included: lost to its disc lasers at once)
+                crate::disc::object_lost(w, id);
+                // spec: S-0519 claims 7 and 8 (a removed carrier loses its bomb silently; a bomb whose planter leaves forgets it)
+                crate::bomb::removed(w, id);
+                // spec: S-0601 claims 10 and 12 (a removed controller releases its victims; a removed victim leaves its controller's list silently)
+                crate::mind::removing(w, id);
+                // spec: S-0608 claim 13 (a drainer or a drained building removed from the game in any other way ends its links at once)
+                crate::drain::removing(w, id);
+                // spec: S-0519 claims 19 and 20 (a strike aircraft leaving play is unlinked, a designator ends its strike, a marked building cancels)
+                crate::strike::leaving(w, id);
+                // spec: S-0518 claim 12 (a charger that leaves play leaves every charger list at once)
+                crate::linked::leaving(w, id);
+                // spec: S-0514 claims 12 and 14 (a removed target invalidates all attached beams and its attackers idle; a removed attacker's beam lets go)
+                crate::temporal::leaving(w, id);
+                // spec: S-0614 claim 15 (a host removed while a parasite is attached releases it at once)
+                crate::parasite::leaving(w, id);
+                // spec: S-0607 claims 12 and 14 (a lifter leaving play drops its gripped unit just before; a gripped unit leaving play ends the grip and clears its lifter's target; a dropper leaving play leaves its dropped units their dropper house)
+                crate::lift::removing(w, id);
+                // spec: S-0502 claims 4, 7, 13, 14 and 18 (a jumpjet leaving the map releases its marks, its landing reservation and its hover slot)
+                crate::jump::leaving(w, id);
+                // spec: S-0507 claim 16 (a transport removed with passengers inside: they die without attacker credit; a removed passenger leaves its transport's passenger order)
+                crate::transport::removing(w, id);
+                // spec: S-0508 claim 15 (a building that leaves play with occupants still inside removes them with it, without death and without putting them out)
+                crate::structures::garrison::removing(w, id);
+                // spec: S-0605 claim 15 (a passenger removed inside leaves the passenger order; a building removed with passengers deletes them; a waiting actor stops waiting)
+                crate::structures::absorb::removing(w, id);
+                // spec: S-0606 claims 15 and 19 (another removal: our engine ends the bunker link on both sides silently; a surviving bunker returns to clearing and queues guard)
+                crate::structures::bunker::removing(w, id);
+                // spec: S-0603 claim 15 (a recycling building that leaves the game: its entrants' destinations are cleared)
+                crate::structures::grinder::removing(w, id);
+                // spec: S-0402 claim 14 (a lost slave starts its master's regeneration delay) and S-0408 claim 10a (a removed master's slaves are dealt with)
+                stack.push(RemoveFrame::AfterSlaves { id, o, recalc });
+                if let Some(g) = crate::econ::slaves::detach(w, id) {
+                    stack.push(RemoveFrame::SlaveGroup {
+                        members: g.members,
+                        idx: 0,
+                        how: crate::econ::slaves::EndKind::Removed,
+                    });
                 }
             }
-        }
-    }
-    // S-0309 claim 23 (d)'s memory conversion was made at the start, in `held::holders_drop` (r140).
-    // The census `held::holders_drop` took for this removal ends here (#402).
-    crate::census::forget(w);
-    crate::upgrades::forget_carry(w, id);
-    let gone = w.objects.remove(&id);
-    if recalc && let Some(left) = gone {
-        // spec: S-0203 claim 13 (a) and (b) (a removed object is kept to the end of the tick, out of play and off the map, with its owner and health; our arena's Removal before the groups, S-0216 claim 8, runs before play and keeps none)
-        crate::leftover::keep(w, left);
-    }
-    if on_ground && recalc {
-        crate::load::recalc_cells(w, &touched);
-    }
-    for c in touched {
-        crate::regions::cell_changed(w, c);
-    }
-    if o.kind == Kind::Building
-        && o.health <= 0
-        && let Some(j) = crate::walls::joiner(w, o.type_index)
-    {
-        // spec: S-0112 claim 7 (a destroyed gate or tower that leaves the map recomputes its fixed cells, without it)
-        crate::walls::joiner_changed(w, j, cell, o.foundation);
-        if j == crate::walls::Joiner::Tower {
-            // spec: S-0112 claim 7 (a destroyed wall tower: each wall of any type in an edge neighbour of its top-left cell, at stage 0 when its hit is dealt, takes a wall hit of 200, map north, east, south, west)
-            for (dx, dy) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
-                let n = CellXY::new(cell.x + dx, cell.y + dy);
-                let stage0 = w.cells.cell(n).is_some_and(|x| {
-                    crate::walls::is_wall(w, x.overlay) && x.overlay_data / 16 == 0 // spec: S-0210 claim 8 (s = ⌊v / 16⌋)
-                });
-                if stage0 {
-                    crate::combat::area::wall_hit(w, n, 200, false); // spec: S-0112 claim 7 (a wall hit of 200; what it does is S-0303 F4)
+            RemoveFrame::SlaveGroup {
+                members,
+                mut idx,
+                how,
+            } => {
+                while idx < members.len() {
+                    let s = members[idx].id;
+                    idx += 1;
+                    let Some(s) = s else { continue };
+                    if let Some(to_remove) = crate::econ::slaves::end_group_member(w, s, how) {
+                        if idx < members.len() {
+                            stack.push(RemoveFrame::SlaveGroup { members, idx, how });
+                        }
+                        stack.push(RemoveFrame::Start {
+                            id: to_remove,
+                            recalc: true,
+                        });
+                        break;
+                    }
+                }
+            }
+            RemoveFrame::AfterSlaves { id, o, recalc } => {
+                crate::econ::slaves::lost(w, id);
+                // spec: S-0506 claims 9, 11 and 13 (a removed spawner clears its slots; a removed slot object or controller target is announced)
+                crate::spawn::settle_waiting(w);
+                stack.push(RemoveFrame::Finish { id, o, recalc });
+                if let Some(plan) = crate::spawn::prepare_clear_slots(w, id) {
+                    stack.push(RemoveFrame::SpawnClearSlots {
+                        spawner: id,
+                        slots: plan.slots,
+                        idx: 0,
+                        until: plan.until,
+                        target: plan.target,
+                    });
+                }
+            }
+            RemoveFrame::SpawnClearSlots {
+                spawner,
+                slots,
+                mut idx,
+                until,
+                target,
+            } => {
+                let q = w.rules().quirks;
+                while idx < slots.len() {
+                    let (slot_i, slot) = slots[idx].clone();
+                    idx += 1;
+                    let Some(x) = slot.object else { continue };
+                    // The slot is emptied first, so the removals below find no slot.
+                    crate::spawn::empty_slot(w, spawner, slot_i, until);
+                    match slot.state {
+                        crate::spawn::SlotState::Empty => {}
+                        crate::spawn::SlotState::Docked | crate::spawn::SlotState::Reloading => {
+                            // spec: S-0506 claim 13 (docked, reloading: removed silently)
+                            crate::combat::flying::unregister(w, x);
+                            if idx < slots.len() {
+                                stack.push(RemoveFrame::SpawnClearSlots {
+                                    spawner,
+                                    slots,
+                                    idx,
+                                    until,
+                                    target,
+                                });
+                            }
+                            stack.push(RemoveFrame::Start {
+                                id: x,
+                                recalc: true,
+                            });
+                            break;
+                        }
+                        crate::spawn::SlotState::OnRail if q.rail_missile_vanishes_with_spawner => {
+                            // spec: S-0506 claim 13 (on the rail: removed silently, no detonation; quirks.rail_missile_vanishes_with_spawner)
+                            crate::combat::flying::unregister(w, x);
+                            if idx < slots.len() {
+                                stack.push(RemoveFrame::SpawnClearSlots {
+                                    spawner,
+                                    slots,
+                                    idx,
+                                    until,
+                                    target,
+                                });
+                            }
+                            stack.push(RemoveFrame::Start {
+                                id: x,
+                                recalc: true,
+                            });
+                            break;
+                        }
+                        crate::spawn::SlotState::OnRail
+                        | crate::spawn::SlotState::Preparing
+                        | crate::spawn::SlotState::Attacking
+                        | crate::spawn::SlotState::Returning => {
+                            // spec: S-0506 claim 13 (preparing, attacking, returning, and on the rail with the quirk off: released with the controller target)
+                            crate::spawn::release_object(w, x, target);
+                        }
+                    }
+                }
+            }
+            RemoveFrame::Finish { id, o, recalc } => {
+                crate::spawn::finish_removing(w, id);
+                if o.kind == Kind::Building {
+                    // spec: S-0501 claim 21 (r176, Q-2866: the recorded building removed from the game leaves no pad recorded)
+                    crate::air::heading_pad_gone(w, id);
+                }
+                // spec: S-0616 claim 4 (every particle system whose owner object is removed loses it and is marked)
+                crate::particles::owner_removed(w, id);
+                crate::econ::events::leaving_map(w, id, true);
+                // spec: S-0609 claims 11 and 13 (leaving the map ends the spin sound's loop and clears the playing mark)
+                crate::gattling::leaving_map(w, id);
+                // spec: S-0011 claim 2 and Edge cases (a removed object keeps its tag and its place in the tag's carrier count, not given back when it stops existing; quirks.removed_carrier_keeps_tag off: the removal detaches the tag, one fewer carrier)
+                if !w.rules().quirks.removed_carrier_keeps_tag {
+                    crate::triggers::detach_object(w, id);
+                }
+                let skip = w.rules().quirks.update_order_removal_skip;
+                w.update.leave(id, skip);
+                let q = occ_quirks(w);
+                let cell = o.pos.cell();
+                // spec: S-0202 claim 14 (taking an object out of its occupied ground cells recalculates them; removing one that occupies no ground cell implies no ground-cell recalculation)
+                let on_ground = o.on_map
+                    && o.layer == Layer::Ground
+                    && !(o.kind == Kind::Aircraft && crate::combat::weapon::in_air(w, id));
+                let mut touched = if o.on_map { vec![cell] } else { Vec::new() };
+                match o.kind {
+                    // An object off the map (an item in production, S-0414 claim 15) holds no cell.
+                    _ if !o.on_map => {}
+                    Kind::Building => {
+                        // spec: S-0314 claim 10 (a building removed or destroyed subtracts its counts, flooring at 0)
+                        crate::combat::heal::building_counts(w, id, o.owner, false);
+                        // spec: S-0406 claim 2 (a building is in its foundation cells only)
+                        touched = crate::econ::placement::foundation_cells(w, o.type_index, cell);
+                        for &c in &touched {
+                            w.cells.leave(c, Layer::Ground, id);
+                            w.cells.claim_building(c, false);
+                        }
+                    }
+                    Kind::Terrain => {
+                        w.cells.leave(cell, Layer::Ground, id);
+                        w.cells.clear_terrain(cell, id, q);
+                    }
+                    Kind::Infantry => {
+                        w.cells.leave(cell, o.layer, id);
+                        // spec: S-0611 claim 7 (a refused mutation victim's removal frees its standing position again)
+                        crate::mutation::removing(w, id);
+                        if let Some(wt) = o.walk_target {
+                            w.cells.clear_infantry(wt.cell(), o.layer, id, q);
+                        }
+                        // spec: S-0208 claim 19 (a teleporting unit's reserved standing position)
+                        if let Some((c, ml)) = o.teleport_mark {
+                            w.cells.clear_infantry(c, ml, id, q);
+                        }
+                        w.cells.clear_infantry(cell, o.layer, id, q);
+                    }
+                    Kind::Vehicle => {
+                        w.cells.leave(cell, o.layer, id);
+                        crate::drive::release_claims(w, id);
+                    }
+                    // spec: S-0506 claim 23 (a rocket missile is in no cell list and marks no occupancy)
+                    Kind::Aircraft if o.rocket => {}
+                    Kind::Aircraft => {
+                        // spec: S-0209 claim 13 (an aircraft is listed in the ground layer, the deck layer or neither, by its listing height)
+                        w.cells.leave_both(cell, id);
+                        // spec: S-0207 claim 20 (a) and (e) (a teleporting aircraft's object-present mark is on its landing point's cell until the jump; on the deck its removal clears the deck flag only)
+                        for (mc, ml) in crate::teleport::removal_marks(w, id) {
+                            if let Some(rec) = w.cells.occ_mut(mc, ml) {
+                                rec.others = rec.others.saturating_sub(1);
+                            }
+                        }
+                    }
+                }
+                // S-0309 claim 23 (d)'s memory conversion was made at the start, in `held::holders_drop` (r140).
+                // The census `held::holders_drop` took for this removal ends here (#402).
+                crate::census::forget(w);
+                crate::upgrades::forget_carry(w, id);
+                let gone = w.objects.remove(&id);
+                if recalc && let Some(left) = gone {
+                    // spec: S-0203 claim 13 (a) and (b) (a removed object is kept to the end of the tick, out of play and off the map, with its owner and health; our arena's Removal before the groups, S-0216 claim 8, runs before play and keeps none)
+                    crate::leftover::keep(w, left);
+                }
+                if on_ground && recalc {
+                    crate::load::recalc_cells(w, &touched);
+                }
+                for c in touched {
+                    crate::regions::cell_changed(w, c);
+                }
+                if o.kind == Kind::Building
+                    && o.health <= 0
+                    && let Some(j) = crate::walls::joiner(w, o.type_index)
+                {
+                    // spec: S-0112 claim 7 (a destroyed gate or tower that leaves the map recomputes its fixed cells, without it)
+                    crate::walls::joiner_changed(w, j, cell, o.foundation);
+                    if j == crate::walls::Joiner::Tower {
+                        // spec: S-0112 claim 7 (a destroyed wall tower: each wall of any type in an edge neighbour of its top-left cell, at stage 0 when its hit is dealt, takes a wall hit of 200, map north, east, south, west)
+                        for (dx, dy) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
+                            let n = CellXY::new(cell.x + dx, cell.y + dy);
+                            let stage0 = w.cells.cell(n).is_some_and(|x| {
+                                crate::walls::is_wall(w, x.overlay) && x.overlay_data / 16 == 0 // spec: S-0210 claim 8 (s = ⌊v / 16⌋)
+                            });
+                            if stage0 {
+                                crate::combat::area::wall_hit(w, n, 200, false); // spec: S-0112 claim 7 (a wall hit of 200; what it does is S-0303 F4)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1296,4 +1750,85 @@ pub fn place_map_objects(w: &mut World, map: &Map, sandbox: bool) {
     if bad_sub {
         w.note("S-0208 claim 5: an infantry sub-cell value outside 0 … 4 was placed at the centre");
     }
+}
+
+#[test]
+fn r32_repeated_creation_refusals_do_not_walk_sets() {
+    use crate::superweapons::{PARA_PLANE, planes::paradrop_creation_cost};
+
+    // spec: S-0611 F5, S-0506 claim 1, S-0402 claim 19. Each of 27 slots
+    // creates 36 aircraft plus the one closing the last type's self-cycle.
+    // WALKER fits exactly (1 + 27 × 37). CART's extra root exceeds #344.
+    let mut r = crate::testkit::ruleset();
+    let mut child = "WING0".to_owned();
+    for i in 0..36 {
+        let name = format!("WING{i}");
+        let mut wing = glasnost_rules::sim::UnitType::default();
+        wing.combat.spawns = Some(child);
+        wing.combat.spawns_number = Some(1);
+        r.sim.aircraft.insert(name.clone(), wing);
+        r.registries
+            .entry("aircraft".into())
+            .or_default()
+            .push(name.clone());
+        child = name;
+    }
+    let walker = &mut r.sim.infantry.get_mut("WALKER").unwrap().combat;
+    walker.spawns = Some(child);
+    walker.spawns_number = Some(27);
+    let cart = &mut r.sim.vehicles.get_mut("CART").unwrap().econ;
+    cart.enslaves = Some("WALKER".into());
+    cart.slaves_number = Some(1);
+    // spec: S-0522 claims 2–3 (two planes carrying one WALKER each)
+    r.registries
+        .get_mut("aircraft")
+        .unwrap()
+        .push(PARA_PLANE.into());
+    r.sim.aircraft.insert(PARA_PLANE.into(), Default::default());
+    let sw = &mut r.sim.general.superweapons;
+    sw.amer_para_drop_inf = Some(vec!["WALKER".into(); 2]);
+    sw.amer_para_drop_num = Some(vec![1; 2]);
+
+    CREATION_SET_WALKS.set(0);
+    let mut w = crate::testkit::game_with(&r, 30, 7);
+    w.activate_object_cap();
+    let walks = CREATION_SET_WALKS.get();
+    assert_eq!(walks, 36 + 2, "one import walk per root");
+    let warnings = &w.rules().missiles.warnings;
+    assert_eq!(warnings.len(), 2);
+    assert!(warnings[0].contains("closes a cycle"));
+    assert!(warnings[1].contains("Vehicle type at index 0 has a creation set"));
+    assert_eq!(creation_set_size(&w, Kind::Vehicle, 0), MAX_CREATION_SET);
+    assert_eq!(pack_up_creation_size(&w, 0), MAX_CREATION_SET);
+    assert_eq!(creation_set_size(&w, Kind::Vehicle, 1), 1);
+    assert_eq!(
+        paradrop_creation_cost(&w, HouseId(0), true),
+        Some(2 * (1 + MAX_CREATION_SET))
+    );
+
+    // Every limit independently leaves room for 999 objects. Repeated
+    // deferred makers must neither recompute the cost nor consume capacity.
+    let short = MAX_CREATION_SET - 1;
+    let first = w.next_id;
+    let live = crate::gameplay::MAX_WORLD_OBJECTS - w.objects.len();
+    let ids = u32::MAX - 1 - short as u32;
+    for (used, reserve, next) in [
+        (4_096 - short, None, first),
+        (0, Some(live - short), first),
+        (0, None, ids),
+    ] {
+        w.scripted_creations = used;
+        w.gameplay_object_cap = reserve;
+        w.next_id = next;
+        for _ in 0..256 {
+            assert!(!w.gameplay_can_create(Kind::Infantry, 0));
+            assert_eq!(paradrop_creation_cost(&w, HouseId(0), true), None);
+        }
+        assert_eq!((w.scripted_creations, w.next_id), (used, next));
+    }
+    w.next_id = first;
+    w.scripted_creations = 4_096 - MAX_CREATION_SET;
+    assert!(w.gameplay_can_create(Kind::Infantry, 0));
+    assert_eq!(w.scripted_creations, 4_096);
+    assert_eq!(CREATION_SET_WALKS.get(), walks);
 }
